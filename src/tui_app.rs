@@ -1,24 +1,26 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::future::Future;
 use std::hash::{Hash, Hasher};
 use std::io::{self, Stdout};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use base64::Engine as _;
 use bot_core::{
     model_profile_key_status, preserves_multiline_summary, tool_success, CatEvent, Content,
-    ContentPart, ContextCompactionEvent, ContextCompactionSource, ContextCompactionStatus, Message,
+    ContentPart, ContextCompactionEvent, ContextCompactionSource, ContextCompactionStatus,
     ModelProfileConfig, PrettyToolCall, PrettyToolStatus, ReasoningEffort, SteerSubmitResult,
     SupervisorTraceEvent, ThreadHistoryMessage, TokenUsage, ToolApprovalDecision,
     ToolApprovalRequest, UserQuestionRequest, UserQuestionResponse, UserQuestionStatus,
     WorkflowReport, WorkflowStatus,
 };
 #[cfg(test)]
-use bot_core::{AgentModelBindings, AgentProfile};
+use bot_core::{AgentModelBindings, AgentProfile, Message};
 use crossterm::cursor::Show;
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
@@ -63,9 +65,10 @@ use crate::workspace_files::{
     default_file_search_limit, search_workspace_files, WorkspaceFileMatch,
 };
 use crate::{
-    Application, ApplicationCatalog, ApplicationEvent, ChannelConfig, ChannelHandle, CliConfig,
-    CommandPreprocessResult, RunControl, RunOptions, RunRequest, SessionPatch,
-    SESSION_AGENT_ID_METADATA_KEY, SESSION_INPUT_HISTORY_METADATA_KEY,
+    A2aConversationContext, Application, ApplicationCatalog, ApplicationEvent, ChannelConfig,
+    ChannelHandle, CliConfig, CommandPreprocessResult, OutputCapabilities, OutputCapability,
+    OutputEntity, OutputEntityKind, OutputProtocolContext, RunControl, RunOptions, RunRequest,
+    SessionPatch, SESSION_AGENT_ID_METADATA_KEY, SESSION_INPUT_HISTORY_METADATA_KEY,
     SESSION_MODEL_PROFILE_METADATA_KEY,
 };
 
@@ -711,7 +714,12 @@ fn effective_tui_model_status(
                     .and_then(|id| catalog.models.iter().find(|model| model.id == id))
             })?
         })
-        .or_else(|| catalog.models.first());
+        .or_else(|| {
+            catalog
+                .default_model_profile_id
+                .as_deref()
+                .and_then(|id| catalog.models.iter().find(|model| model.id == id))
+        });
     let model_id = model
         .map(|model| model.id.clone())
         .unwrap_or_else(|| "default".to_string());
@@ -790,6 +798,8 @@ struct TuiApp {
     interrupt_requested: bool,
     exit_after_run: bool,
     run_control: Option<RunControl>,
+    handoff_cancel: Option<HandoffCancellation>,
+    handoff_active: bool,
     queued_inputs: VecDeque<SubmittedInput>,
     pending_steers: VecDeque<PendingSteer>,
     input_history: Vec<String>,
@@ -836,6 +846,102 @@ struct PendingSteer {
     display_text: String,
     content: Content,
     next_turn: bool,
+}
+
+#[derive(Debug, Clone)]
+struct TuiMentionAgent {
+    reference: String,
+    profile_reference: Option<String>,
+    profile_id: String,
+    label: String,
+}
+
+#[derive(Debug, Clone)]
+struct TuiOutputProtocol {
+    context: OutputProtocolContext,
+    agents: HashMap<String, TuiMentionAgent>,
+    workspace: PathBuf,
+}
+
+impl TuiOutputProtocol {
+    fn render(&self, text: &str) -> String {
+        let document = crate::parse_output(text, &self.context);
+        let with_resources = document.render_resources(|path, image, label| {
+            Some(
+                match if image {
+                    crate::resolve_image_resource_path(path, &self.workspace)
+                } else {
+                    crate::resolve_resource_path(path, &self.workspace, &[])
+                } {
+                    Ok(path) if image => {
+                        format!("![{}](<{}>)", markdown_label(label), path.display())
+                    }
+                    Ok(path) => format!("[{}](<{}>)", markdown_label(label), path.display()),
+                    Err(_) => format!("**⚠ 资源不可用：{}**", markdown_label(label)),
+                },
+            )
+        });
+        crate::parse_output(&with_resources, &self.context).render_mentions(
+            |reference, kind, _| {
+                let label = self
+                    .context
+                    .entity(reference)
+                    .map(|entity| entity.label.as_str())
+                    .unwrap_or(reference);
+                Some(match kind {
+                    OutputEntityKind::User => format!("**@{}**", markdown_label(label)),
+                    OutputEntityKind::Agent => format!("`@{}`", markdown_code(label)),
+                })
+            },
+            |_| Some("**@所有人**".into()),
+        )
+    }
+}
+
+fn markdown_label(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('[', "\\[")
+        .replace(']', "\\]")
+}
+
+fn markdown_code(value: &str) -> String {
+    value.replace('`', "'")
+}
+
+#[derive(Debug, Clone)]
+struct PendingAgentHandoff {
+    handoff_id: String,
+    parent_handoff_id: Option<String>,
+    sequence: u64,
+    caller_reference: String,
+    target_reference: String,
+    source_message_id: String,
+    text: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct HandoffCancellation {
+    cancelled: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl HandoffCancellation {
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        self.notify.notified().await;
+    }
 }
 
 /// Update the terminal window title with the current workspace and agent state.
@@ -913,6 +1019,8 @@ impl TuiApp {
             interrupt_requested: false,
             exit_after_run: false,
             run_control: None,
+            handoff_cancel: None,
+            handoff_active: false,
             queued_inputs: VecDeque::new(),
             pending_steers: VecDeque::new(),
             input_history: Vec::new(),
@@ -957,6 +1065,7 @@ impl TuiApp {
             app.session_id
         )));
         app.load_thread_history().await;
+        app.restore_context_usage().await;
         app
     }
 
@@ -1081,55 +1190,23 @@ impl TuiApp {
                     return Ok(false);
                 }
                 KeyCode::Enter => {
-                    let decision = approval_option(self.approval_selected)
+                    let decision = self.pending_approval.as_ref()
+                        .and_then(|request| approval_option(request, self.approval_selected))
                         .map(|option| option.decision)
                         .unwrap_or(ToolApprovalDecision::Deny);
                     self.decide_pending_approval(decision).await;
                     return Ok(false);
                 }
-                KeyCode::Char('1') => {
-                    self.decide_pending_approval(ToolApprovalDecision::AllowOnce)
-                        .await;
+                KeyCode::Char('1' | 'n' | 'N') | KeyCode::Esc => {
+                    self.decide_pending_approval(ToolApprovalDecision::Deny).await;
                     return Ok(false);
                 }
-                KeyCode::Char('2') => {
-                    self.decide_pending_approval(ToolApprovalDecision::AllowSameCommandSession)
-                        .await;
+                KeyCode::Char('2' | 'y' | 'Y') => {
+                    self.decide_pending_approval(ToolApprovalDecision::AllowOnce).await;
                     return Ok(false);
                 }
-                KeyCode::Char('3') => {
-                    self.decide_pending_approval(ToolApprovalDecision::AllowRiskLevelSession)
-                        .await;
-                    return Ok(false);
-                }
-                KeyCode::Char('4') => {
-                    self.decide_pending_approval(ToolApprovalDecision::Deny)
-                        .await;
-                    return Ok(false);
-                }
-                KeyCode::Char('y') | KeyCode::Char('Y') => {
-                    self.decide_pending_approval(ToolApprovalDecision::AllowOnce)
-                        .await;
-                    return Ok(false);
-                }
-                KeyCode::Char('s') | KeyCode::Char('S') => {
-                    self.decide_pending_approval(ToolApprovalDecision::AllowSameCommandSession)
-                        .await;
-                    return Ok(false);
-                }
-                KeyCode::Char('m') | KeyCode::Char('M') => {
-                    self.decide_pending_approval(ToolApprovalDecision::AllowRiskLevelSession)
-                        .await;
-                    return Ok(false);
-                }
-                KeyCode::Char('p') | KeyCode::Char('P') => {
-                    self.decide_pending_approval(ToolApprovalDecision::AllowSameCommandSession)
-                        .await;
-                    return Ok(false);
-                }
-                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                    self.decide_pending_approval(ToolApprovalDecision::Deny)
-                        .await;
+                KeyCode::Char('3' | 's' | 'S') => {
+                    self.decide_pending_approval(ToolApprovalDecision::AllowSimilarSession).await;
                     return Ok(false);
                 }
                 _ => {}
@@ -1467,6 +1544,8 @@ impl TuiApp {
             source: ContextCompactionSource::Manual,
             compacted_messages: 0,
             remaining_messages: 0,
+            before_tokens: None,
+            after_tokens: None,
             error: None,
         };
         upsert_context_compaction_cell(&mut self.cells, context_compaction_cell(started));
@@ -1487,6 +1566,8 @@ impl TuiApp {
                 source: ContextCompactionSource::Manual,
                 compacted_messages,
                 remaining_messages: 0,
+                before_tokens: None,
+                after_tokens: None,
                 error,
             }));
         });
@@ -1621,6 +1702,7 @@ impl TuiApp {
             self.session_id
         )));
         self.load_thread_history().await;
+        self.restore_context_usage().await;
         if should_cleanup_old_session_on_switch(old_had_activity) {
             let _ = self.channel.delete_session(&old_session_id).await;
         }
@@ -1633,6 +1715,20 @@ impl TuiApp {
         self.effective_agent_id = agent_id;
         self.effective_model_profile_id = model_profile_id;
         self.effective_model_context_tokens = context_tokens;
+    }
+
+    async fn restore_context_usage(&mut self) {
+        match self.channel.context_estimate(&self.session_id).await {
+            Ok(tokens) => {
+                self.status.max_prompt_tokens = tokens;
+                self.status.context_estimated = true;
+            }
+            Err(error) => {
+                tracing::warn!(session_id = %self.session_id, error = %error, "failed to estimate current context");
+                self.status.max_prompt_tokens = 0;
+                self.status.context_estimated = false;
+            }
+        }
     }
 
     fn start_turn(&mut self, input: SubmittedInput) {
@@ -1662,6 +1758,8 @@ impl TuiApp {
         let sender_username = self.cli.username.clone();
         let async_agent = self.cli.async_agent;
         let tx = self.bot_tx.clone();
+        let handoff_cancel = HandoffCancellation::default();
+        self.handoff_cancel = Some(handoff_cancel.clone());
         tokio::spawn(async move {
             run_bot_turn(
                 channel,
@@ -1670,6 +1768,7 @@ impl TuiApp {
                 sender_user_id,
                 sender_username,
                 async_agent,
+                handoff_cancel,
                 tx,
             )
             .await;
@@ -1699,6 +1798,39 @@ impl TuiApp {
             BotEvent::Text(delta) => {
                 self.awaiting_background_tasks = false;
                 self.push_assistant_delta(&delta);
+            }
+            BotEvent::ResponseCompleted { message_id, text } => {
+                let _ = message_id;
+                if let Some(cell) = self
+                    .cells
+                    .iter_mut()
+                    .rev()
+                    .find(|cell| matches!(cell.kind, CellKind::Assistant))
+                {
+                    cell.body = text;
+                }
+            }
+            BotEvent::HandoffStarted { agent, queued } => {
+                self.handoff_active = true;
+                self.cells.push(HistoryCell::system(format!(
+                    "A2A → {agent}{}",
+                    if queued == 0 {
+                        String::new()
+                    } else {
+                        format!(" · {queued} queued")
+                    }
+                )));
+                self.status.state = format!("handoff:{agent}");
+                set_terminal_title(&self.workspace_dir, &format!("handoff {agent}"));
+            }
+            BotEvent::HandoffReply { agent, text } => {
+                self.cells
+                    .push(HistoryCell::assistant(format!("**{agent}**\n\n{text}")));
+            }
+            BotEvent::HandoffFailed { agent, error } => {
+                self.cells.push(HistoryCell::error(format!(
+                    "A2A handoff to {agent} failed: {error}"
+                )));
             }
             BotEvent::Thinking(delta) => {
                 self.awaiting_background_tasks = false;
@@ -1976,6 +2108,23 @@ impl TuiApp {
             BotEvent::SubSession(event) => self.upsert_sub_session(event).await,
             BotEvent::ContextCompaction(event) => {
                 self.compressing_memory = matches!(event.status, ContextCompactionStatus::Started);
+                if event.thread_id == self.session_id {
+                    if let Some(tokens) = match event.status {
+                        ContextCompactionStatus::Started | ContextCompactionStatus::Failed => {
+                            event.before_tokens
+                        }
+                        ContextCompactionStatus::Completed => event.after_tokens,
+                    } {
+                        self.status.max_prompt_tokens = tokens;
+                        self.status.context_estimated = true;
+                    }
+                }
+                if matches!(event.status, ContextCompactionStatus::Completed)
+                    && event.thread_id == self.session_id
+                    && matches!(event.source, ContextCompactionSource::Manual)
+                {
+                    self.restore_context_usage().await;
+                }
                 upsert_context_compaction_cell(&mut self.cells, context_compaction_cell(event));
             }
             BotEvent::TodoState {
@@ -2021,7 +2170,7 @@ impl TuiApp {
             }
             BotEvent::ApprovalUpdated(request) => {
                 self.pending_approval = Some(request.clone());
-                self.approval_selected = self.approval_selected.min(approval_options_len() - 1);
+                self.approval_selected = self.approval_selected.min(approval_options_len(&request) - 1);
                 self.approval_state = "reviewed";
                 self.upsert_approval_cell(approval_cell(
                     &request,
@@ -2148,6 +2297,7 @@ impl TuiApp {
                 self.status.prompt_tokens = prompt_tokens;
                 self.status.completion_tokens = completion_tokens;
                 self.status.max_prompt_tokens = max_prompt_tokens;
+                self.status.context_estimated = false;
                 self.status.model_elapsed_ms = elapsed_ms;
                 self.update_cell_tokens_from_stats(prompt_tokens, completion_tokens);
             }
@@ -2183,6 +2333,8 @@ impl TuiApp {
                 self.background_task_count = 0;
                 self.interrupt_requested = false;
                 self.run_control = None;
+                self.handoff_cancel = None;
+                self.handoff_active = false;
                 self.sub_tool_args.clear();
                 self.sub_tool_names.clear();
                 self.sub_sessions.clear();
@@ -2203,6 +2355,8 @@ impl TuiApp {
                 self.background_task_count = 0;
                 self.interrupt_requested = false;
                 self.run_control = None;
+                self.handoff_cancel = None;
+                self.handoff_active = false;
                 self.sub_tool_args.clear();
                 self.sub_tool_names.clear();
                 self.sub_sessions.clear();
@@ -2220,6 +2374,8 @@ impl TuiApp {
                 self.background_task_count = 0;
                 self.interrupt_requested = false;
                 self.run_control = None;
+                self.handoff_cancel = None;
+                self.handoff_active = false;
                 self.sub_tool_args.clear();
                 self.sub_tool_names.clear();
                 self.sub_sessions.clear();
@@ -2231,6 +2387,7 @@ impl TuiApp {
                 set_terminal_title(&self.workspace_dir, "idle");
                 self.refresh_command_catalog();
                 self.refresh_effective_model_status().await;
+                self.restore_context_usage().await;
                 if self.exit_after_run {
                     self.queued_inputs.clear();
                     self.pending_steers.clear();
@@ -2500,6 +2657,18 @@ impl TuiApp {
     }
 
     fn request_cancel_current_run(&mut self) {
+        if let Some(cancel) = self.handoff_cancel.as_ref() {
+            cancel.cancel();
+        }
+        if self.handoff_active {
+            let _ = push_interrupt_requested_once(&mut self.interrupt_requested, &mut self.cells);
+            if let Some(control) = self.run_control.take() {
+                tokio::spawn(async move {
+                    let _ = control.terminate().await;
+                });
+            }
+            return;
+        }
         if !push_interrupt_requested_once(&mut self.interrupt_requested, &mut self.cells) {
             if let Some(control) = self.run_control.take() {
                 tokio::spawn(async move {
@@ -2652,7 +2821,13 @@ impl TuiApp {
         for profile in model_profiles {
             let reasoning = model_reasoning_effort_label(&profile);
             let key_status = model_profile_key_status(&profile);
-            let key_label = if key_status.configured {
+            let key_label = if profile.provider.as_deref() == Some("chatgpt") {
+                if key_status.configured {
+                    "ChatGPT authorized".to_string()
+                } else {
+                    "ChatGPT login required".to_string()
+                }
+            } else if key_status.configured {
                 "key ok".to_string()
             } else {
                 format!("key missing: {}", key_status.env_keys.join(" or "))
@@ -2800,6 +2975,10 @@ impl TuiApp {
         let Some(request) = self.pending_approval.take() else {
             return;
         };
+        if !request.supports_decision(decision) {
+            self.pending_approval = Some(request);
+            return;
+        }
         let decided = self
             .channel
             .decide_approval(&request.id, decision)
@@ -2840,7 +3019,7 @@ impl TuiApp {
     }
 
     fn move_approval_selection(&mut self, direction: isize) {
-        let len = approval_options_len();
+        let len = self.pending_approval.as_ref().map_or(0, approval_options_len);
         if len == 0 {
             return;
         }
@@ -3070,7 +3249,6 @@ impl TuiApp {
 
     async fn upsert_sub_session(&mut self, event: SubSessionEvent) {
         self.render_sub_session_event(&event);
-        self.persist_and_maybe_open_sub_session(event).await;
     }
 
     fn render_sub_session_event(&mut self, event: &SubSessionEvent) {
@@ -3217,18 +3395,6 @@ impl TuiApp {
         }
     }
 
-    async fn persist_and_maybe_open_sub_session(&mut self, event: SubSessionEvent) {
-        if let Err(error) = self
-            .channel
-            .record_sub_session(&self.session_id, event)
-            .await
-        {
-            self.cells.push(HistoryCell::error(format!(
-                "sub-session 记录失败: {error:#}"
-            )));
-        }
-    }
-
     async fn load_thread_history(&mut self) {
         let history = self
             .channel
@@ -3236,6 +3402,39 @@ impl TuiApp {
             .await
             .unwrap_or_default();
         self.loaded_thread_history_len = history.len();
+        if self.is_sub_session_view {
+            let mut events = Vec::new();
+            let mut offset = 0;
+            while let Ok(page) = self
+                .channel
+                .sub_session_events(&self.session_id, offset, 256)
+                .await
+            {
+                if page.events.is_empty() || page.next_offset == offset {
+                    break;
+                }
+                offset = page.next_offset;
+                events.extend(page.events);
+            }
+            if !events.is_empty() {
+                self.sub_session_event_log_offset = offset;
+                self.sub_session_event_log_lines = events.len();
+                for item in crate::sub_session::merge_history_with_events(history, events) {
+                    match item {
+                        crate::sub_session::HistoryReplayItem::Message(message) => {
+                            self.append_history_message(message)
+                        }
+                        crate::sub_session::HistoryReplayItem::Event(event) => {
+                            self.apply_sub_session_event_as_session_view(event).await
+                        }
+                    }
+                }
+                while self.cells.len() > MAX_HISTORY_CELLS {
+                    self.cells.remove(0);
+                }
+                return;
+            }
+        }
         if history.is_empty() {
             self.cells.push(HistoryCell::system("no previous messages"));
             return;
@@ -3283,251 +3482,46 @@ impl TuiApp {
         self.sub_session_event_log_offset = page.next_offset;
         for event in page.events {
             self.sub_session_event_log_lines += 1;
-            self.apply_sub_session_event_as_session_view(event);
+            self.apply_sub_session_event_as_session_view(event).await;
         }
     }
 
-    fn apply_sub_session_event_as_session_view(&mut self, event: SubSessionEvent) {
-        match *event.event {
-            ProtocolEvent::RunStart { .. } => {
-                self.status.state = "running".to_string();
-                self.status.elapsed_ms = 0;
-                self.status.last_error = None;
-            }
-            ProtocolEvent::Delta { content, .. } => {
-                self.status.state = "running".to_string();
-                self.push_assistant_delta(&content);
-            }
-            ProtocolEvent::ThinkingStart => {
-                self.status.state = "thinking".to_string();
-            }
-            ProtocolEvent::ThinkingEnd { content } => {
-                self.status.state = "running".to_string();
-                if !content.trim().is_empty() {
-                    self.push_thinking_delta(&content);
-                }
-            }
-            ProtocolEvent::TurnStart { turn } => {
-                self.status.state = format!("turn {turn}");
-            }
-            ProtocolEvent::ToolCallStart { id, name } => {
-                self.status.state = "running".to_string();
-                self.handle_bot_event_sync(BotEvent::ToolStart { id, name });
-            }
-            ProtocolEvent::ToolCallDelta {
-                id,
-                arguments_delta,
-            } => {
-                self.handle_bot_event_sync(BotEvent::ToolArgs {
-                    id,
-                    delta: arguments_delta,
-                });
-            }
-            ProtocolEvent::ToolDelta { id, name, delta } => {
-                self.status.state = "running".to_string();
-                self.handle_bot_event_sync(BotEvent::ToolDelta { id, name, delta });
-            }
-            ProtocolEvent::ToolResult { id, name, result } => {
-                self.handle_bot_event_sync(BotEvent::ToolDone {
-                    id,
-                    name,
-                    args: String::new(),
-                    success: bot_core::tool_success(&result),
-                    result,
-                    elapsed_ms: 0,
-                });
-            }
-            ProtocolEvent::Done => {
-                self.status.state = "idle".to_string();
-            }
-            ProtocolEvent::Custom { event_type, extra }
-                if matches!(
-                    event_type.as_str(),
-                    "sub_session_done" | "sub_session_handed_off"
-                ) =>
+    async fn apply_sub_session_event_as_session_view(&mut self, event: SubSessionEvent) {
+        if let ProtocolEvent::RunStart { metadata, .. } = event.event.as_ref() {
+            if let Some(input) =
+                crate::sub_session::run_input(metadata.as_ref()).or(event.title.clone())
             {
-                if let Some(output) = extra
-                    .get("final_output")
-                    .and_then(|value| value.as_str())
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                {
-                    let duplicate_last = self
-                        .cells
-                        .last()
-                        .filter(|cell| matches!(cell.kind, CellKind::Assistant))
-                        .is_some_and(|cell| cell.body.trim() == output);
-                    if !duplicate_last {
-                        self.push_assistant_delta(output);
-                    }
-                }
-                self.status.state = "idle".to_string();
+                self.cells.push(HistoryCell::user(input));
             }
-            ProtocolEvent::Error { message, .. } => {
-                self.status.state = "error".to_string();
-                self.status.last_error = Some(message.clone());
-                self.cells.push(HistoryCell::error(message));
-            }
-            ProtocolEvent::Cancelled => {
-                self.status.state = "error".to_string();
-                self.status.last_error = Some("cancelled".to_string());
-                self.cells.push(HistoryCell::error("cancelled"));
-            }
-            _ => {}
+            self.status.state = "running".to_string();
         }
-    }
-
-    fn handle_bot_event_sync(&mut self, event: BotEvent) {
-        match event {
-            BotEvent::ToolStart { id, name } => {
-                self.active_tool_args.insert(id.clone(), String::new());
-                self.active_tool_names.insert(id.clone(), name.clone());
-                self.active_tool_started_at
-                    .insert(id.clone(), Instant::now());
-                let meta = self
-                    .active_tool_started_at
-                    .get(&id)
-                    .map(|started| running_tool_meta(*started, None))
-                    .unwrap_or_else(|| format_elapsed(0));
-                let pretty = PrettyToolCall::started(&id, &name, &empty_tool_args());
-                let body = tool_body(&pretty);
-                if let Some(cell) = self
-                    .cells
-                    .iter_mut()
-                    .rev()
-                    .find(|cell| cell.tool_id().is_some_and(|tool_id| tool_id == id))
-                {
-                    cell.title = pretty.title;
-                    cell.body = body;
-                    cell.meta = preserve_token_meta(meta, &cell.meta);
-                    cell.status = ToolVisualStatus::Running;
-                } else {
-                    self.cells.push(HistoryCell::tool(
-                        id.clone(),
-                        pretty.title,
-                        body,
-                        meta,
-                        ToolVisualStatus::Running,
-                    ));
-                }
-                if let Some(index) = self
+        for output in crate::sub_session::output_events(&event, &self.active_tool_args) {
+            if let ApplicationEvent::ResponseCompleted { text, .. } = &output {
+                let has_assistant = self
                     .cells
                     .iter()
-                    .rposition(|cell| cell.tool_id().is_some_and(|tool_id| tool_id == id))
-                {
-                    self.mark_token_cell(index);
-                }
-            }
-            BotEvent::ToolArgs { id, delta } => {
-                let args = self.active_tool_args.entry(id.clone()).or_default();
-                args.push_str(&delta);
-                if let Some(cell) = self
-                    .cells
-                    .iter_mut()
                     .rev()
-                    .find(|cell| cell.tool_id().is_some_and(|tool_id| tool_id == id))
-                {
-                    if let (Some(name), Some(args_value)) =
-                        (self.active_tool_names.get(&id), parse_tool_args(args))
-                    {
-                        let pretty = PrettyToolCall::started(&id, name, &args_value);
-                        let title = pretty.title.clone();
-                        let body = tool_body(&pretty);
-                        cell.title = title;
-                        cell.body = body;
-                    }
+                    .take_while(|cell| !matches!(cell.kind, CellKind::User))
+                    .any(|cell| matches!(cell.kind, CellKind::Assistant));
+                if !has_assistant {
+                    Box::pin(self.handle_bot_event(BotEvent::Text(text.clone()))).await;
                 }
             }
-            BotEvent::ToolDelta { id, name, delta } => {
-                self.active_tool_names.insert(id.clone(), name.clone());
-                self.active_tool_started_at
-                    .entry(id.clone())
-                    .or_insert_with(Instant::now);
-                let meta = self
-                    .active_tool_started_at
-                    .get(&id)
-                    .map(|started| {
-                        running_tool_meta(
-                            *started,
-                            self.active_tool_execution_started_at.get(&id).copied(),
-                        )
-                    })
-                    .unwrap_or_else(|| format_elapsed(0));
-                if let Some(cell) = self
-                    .cells
-                    .iter_mut()
-                    .rev()
-                    .find(|cell| cell.tool_id().is_some_and(|tool_id| tool_id == id))
-                {
-                    cell.title = format!("调用 {name}");
-                    cell.body = truncate_chars(&delta, MAX_TOOL_BODY_CHARS);
-                    cell.meta = preserve_token_meta(meta, &cell.meta);
-                    cell.status = ToolVisualStatus::Running;
-                } else {
-                    self.cells.push(HistoryCell::tool(
-                        id,
-                        format!("调用 {name}"),
-                        truncate_chars(&delta, MAX_TOOL_BODY_CHARS),
-                        meta,
-                        ToolVisualStatus::Running,
-                    ));
-                }
+            let done = matches!(output, ApplicationEvent::Done);
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            forward_application_event_to_tui(output, &tx, false);
+            while let Ok(event) = rx.try_recv() {
+                Box::pin(self.handle_bot_event(event)).await;
             }
-            BotEvent::ToolDone {
-                id,
-                name,
-                args,
-                result,
-                success,
-                elapsed_ms,
-            } => {
-                let args = if args.trim().is_empty() {
-                    self.active_tool_args.remove(&id).unwrap_or_default()
-                } else {
-                    self.active_tool_args.remove(&id);
-                    args
-                };
-                self.active_tool_names.remove(&id);
-                let started_at = self.active_tool_started_at.remove(&id);
-                let execution_started_at = self.active_tool_execution_started_at.remove(&id);
-                let args_value = parse_tool_args(&args).unwrap_or(serde_json::Value::Null);
-                let pretty = PrettyToolCall::completed(
-                    &id,
-                    &name,
-                    &args_value,
-                    &result,
-                    success,
-                    elapsed_ms,
-                );
-                let status = ToolVisualStatus::from_pretty(&pretty.status);
-                let meta = tool_elapsed_meta(started_at, execution_started_at, elapsed_ms);
-                if let Some(cell) = self
-                    .cells
-                    .iter_mut()
-                    .rev()
-                    .find(|cell| cell.tool_id().is_some_and(|tool_id| tool_id == id))
-                {
-                    let title = pretty.title.clone();
-                    let body = tool_body(&pretty);
-                    cell.title = title;
-                    cell.body = body;
-                    cell.meta = preserve_token_meta(meta, &cell.meta);
-                    cell.status = status;
-                } else {
-                    let title = pretty.title.clone();
-                    let body = tool_body(&pretty);
-                    self.cells
-                        .push(HistoryCell::tool(id, title, body, meta, status));
-                }
+            if done {
+                Box::pin(self.handle_bot_event(BotEvent::Done)).await;
             }
-            _ => {}
         }
     }
 
     fn append_history_message(&mut self, message: ThreadHistoryMessage) {
         if message.role == "assistant" && message.pretty.is_none() {
-            let text = message.text.trim();
-            if text.is_empty() {
+            if message.text.is_empty() {
                 return;
             }
             if let Some(cell) = self.cells.last_mut().filter(|cell| {
@@ -3904,14 +3898,18 @@ async fn run_bot_turn(
     channel: ChannelHandle,
     session_id: String,
     content: Content,
-    _sender_user_id: String,
-    _sender_username: String,
+    sender_user_id: String,
+    sender_username: String,
     async_agent: bool,
+    handoff_cancel: HandoffCancellation,
     tx: mpsc::UnboundedSender<BotEvent>,
 ) {
     let is_clear_command = content.text_content().trim() == "/clear";
-    let request = RunRequest::new(session_id, content)
-        .options(RunOptions::default().async_agent(async_agent));
+    let output_protocol =
+        build_tui_output_protocol(&channel, &session_id, &sender_user_id, &sender_username);
+    let request = RunRequest::new(&session_id, content)
+        .options(RunOptions::default().async_agent(async_agent))
+        .output_context(output_protocol.context.clone());
     let mut handle = match channel.run(request).await {
         Ok(handle) => handle,
         Err(error) => {
@@ -3921,12 +3919,317 @@ async fn run_bot_turn(
         }
     };
     let _ = tx.send(BotEvent::RunStarted(handle.control()));
+    let mut completed = None;
     while let Some(event) = handle.recv().await {
+        if let ApplicationEvent::ResponseCompleted { message_id, text } = &event {
+            completed = Some((message_id.clone(), text.clone()));
+            let _ = tx.send(BotEvent::ResponseCompleted {
+                message_id: message_id.clone(),
+                text: output_protocol.render(text),
+            });
+            continue;
+        }
         if forward_application_event_to_tui(event, &tx, is_clear_command) {
             break;
         }
     }
+    if let Some((message_id, text)) = completed {
+        run_tui_agent_handoffs(
+            &channel,
+            &session_id,
+            &output_protocol,
+            "a0",
+            message_id,
+            text,
+            &handoff_cancel,
+            &tx,
+        )
+        .await;
+    }
     let _ = tx.send(BotEvent::Done);
+}
+
+#[cfg(test)]
+pub(crate) async fn capture_live_sub_session_view(
+    channel: ChannelHandle,
+    session_id: String,
+) -> serde_json::Value {
+    let cli = CliConfig {
+        enabled: true,
+        tui: true,
+        resume: true,
+        resume_session_id: Some(session_id.clone()),
+        once: None,
+        pure_prompt: false,
+        channel_id: "live-acceptance".into(),
+        user_id: "live-acceptance".into(),
+        username: "Live acceptance".into(),
+        wait_background_tasks: false,
+        async_agent: false,
+        permissions: None,
+    };
+    let app = TuiApp::new(channel, cli, session_id).await;
+    serde_json::json!({
+        "users": app.cells.iter().filter(|cell| matches!(cell.kind, CellKind::User)).map(|cell| &cell.body).collect::<Vec<_>>(),
+        "assistants": app.cells.iter().filter(|cell| matches!(cell.kind, CellKind::Assistant)).map(|cell| &cell.body).collect::<Vec<_>>(),
+        "tool_ids": app.cells.iter().filter_map(|cell| cell.tool_id()).collect::<Vec<_>>(),
+        "event_log_lines": app.sub_session_event_log_lines,
+    })
+}
+
+fn build_tui_output_protocol(
+    channel: &ChannelHandle,
+    session_id: &str,
+    _sender_user_id: &str,
+    sender_username: &str,
+) -> TuiOutputProtocol {
+    let info = channel.application_info();
+    let mut context = OutputProtocolContext::new("tui", session_id, "p2p", "a0");
+    let mut agents = HashMap::new();
+    let self_agent = TuiMentionAgent {
+        reference: "a0".into(),
+        profile_reference: None,
+        profile_id: info.profile.id.clone(),
+        label: info.profile.name.clone(),
+    };
+    context.entities.push(OutputEntity::new(
+        "a0",
+        OutputEntityKind::Agent,
+        &self_agent.label,
+    ));
+    agents.insert("a0".into(), self_agent);
+    context.entities.push(OutputEntity::new(
+        "u0",
+        OutputEntityKind::User,
+        sender_username,
+    ));
+
+    let registry_root = std::env::var_os("REMI_PROFILE_REGISTRY_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(crate::instance_profile::profile_registry_home_dir);
+    if let Ok(registry) = crate::ProfileRegistry::load(registry_root) {
+        for entry in registry
+            .entries()
+            .iter()
+            .filter(|entry| entry.id != info.profile.id)
+        {
+            let reference = format!("a{}", agents.len());
+            let agent = TuiMentionAgent {
+                reference: reference.clone(),
+                profile_reference: Some(format!("@{}", entry.alias)),
+                profile_id: entry.id.clone(),
+                label: entry.alias.clone(),
+            };
+            context.entities.push(OutputEntity::new(
+                &reference,
+                OutputEntityKind::Agent,
+                &agent.label,
+            ));
+            agents.insert(reference, agent);
+        }
+    }
+    context.capabilities = OutputCapabilities {
+        user_mentions: OutputCapability::Text,
+        agent_mentions: if agents.len() > 1 {
+            OutputCapability::Native
+        } else {
+            OutputCapability::Disabled
+        },
+        broadcast_all: OutputCapability::Text,
+        agent_handoff: agents.len() > 1,
+        images: OutputCapability::Native,
+        files: OutputCapability::Native,
+        math: OutputCapability::Disabled,
+        html: OutputCapability::Disabled,
+        tables: OutputCapability::Text,
+        charts: OutputCapability::Text,
+    };
+    TuiOutputProtocol {
+        context,
+        agents,
+        workspace: info.workspace,
+    }
+}
+
+async fn run_tui_agent_handoffs(
+    channel: &ChannelHandle,
+    session_id: &str,
+    protocol: &TuiOutputProtocol,
+    initial_caller: &str,
+    initial_message_id: String,
+    initial_text: String,
+    cancel: &HandoffCancellation,
+    tx: &mpsc::UnboundedSender<BotEvent>,
+) {
+    let mut queue = VecDeque::new();
+    let mut next_sequence = 1;
+    enqueue_agent_handoffs(
+        &mut queue,
+        protocol,
+        initial_caller,
+        None,
+        &mut next_sequence,
+        initial_message_id,
+        initial_text,
+    );
+
+    while let Some(handoff) = queue.pop_front() {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let Some(target) = protocol.agents.get(&handoff.target_reference) else {
+            continue;
+        };
+        let Some(caller) = protocol.agents.get(&handoff.caller_reference) else {
+            continue;
+        };
+        let _ = tx.send(BotEvent::HandoffStarted {
+            agent: target.label.clone(),
+            queued: queue.len(),
+        });
+        let mut target_context = protocol.context.clone();
+        target_context.self_reference = target.reference.clone();
+        target_context.prioritize_entities(Some(&caller.reference));
+        let handoff_context = A2aConversationContext {
+            conversation_id: session_id.to_string(),
+            handoff_id: handoff.handoff_id.clone(),
+            parent_handoff_id: handoff.parent_handoff_id.clone(),
+            sequence: handoff.sequence,
+            source_message_id: handoff.source_message_id.clone(),
+            initiator: "u0".into(),
+            caller: handoff.caller_reference.clone(),
+            recipient: handoff.target_reference.clone(),
+            participants: protocol
+                .context
+                .entities
+                .iter()
+                .map(|entity| entity.reference.clone())
+                .collect(),
+        };
+
+        let result = if target.profile_reference.is_none() {
+            run_local_handoff(
+                channel,
+                session_id,
+                caller,
+                &handoff,
+                target_context,
+                protocol,
+                tx,
+            )
+            .await
+        } else {
+            let task = format!(
+                "Agent {} handed off this completed response to you:\n\n{}",
+                caller.label, handoff.text
+            );
+            let registry_root = std::env::var_os("REMI_PROFILE_REGISTRY_ROOT")
+                .map(PathBuf::from)
+                .unwrap_or_else(crate::instance_profile::profile_registry_home_dir);
+            let ask = crate::external_agent::ask_profile(
+                &registry_root,
+                &caller.profile_id,
+                target.profile_reference.as_deref().unwrap_or_default(),
+                &task,
+                session_id,
+                None,
+                Some(&target_context),
+                Some(&handoff_context),
+                &[],
+            );
+            tokio::select! {
+                result = ask => result.map(|text| (uuid::Uuid::new_v4().to_string(), text)),
+                _ = cancel.cancelled() => return,
+            }
+        };
+
+        match result {
+            Ok((message_id, text)) => {
+                if target.profile_reference.is_some() {
+                    let _ = tx.send(BotEvent::HandoffReply {
+                        agent: target.label.clone(),
+                        text: protocol.render(&text),
+                    });
+                }
+                enqueue_agent_handoffs(
+                    &mut queue,
+                    protocol,
+                    &target.reference,
+                    Some(handoff.handoff_id),
+                    &mut next_sequence,
+                    message_id,
+                    text,
+                );
+            }
+            Err(error) => {
+                let _ = tx.send(BotEvent::HandoffFailed {
+                    agent: target.label.clone(),
+                    error: error.to_string(),
+                });
+            }
+        }
+    }
+}
+
+fn enqueue_agent_handoffs(
+    queue: &mut VecDeque<PendingAgentHandoff>,
+    protocol: &TuiOutputProtocol,
+    caller_reference: &str,
+    parent_handoff_id: Option<String>,
+    next_sequence: &mut u64,
+    source_message_id: String,
+    text: String,
+) {
+    let document = crate::parse_output(&text, &protocol.context);
+    for target_reference in document.agent_mentions() {
+        if target_reference == caller_reference || !protocol.agents.contains_key(target_reference) {
+            continue;
+        }
+        queue.push_back(PendingAgentHandoff {
+            handoff_id: uuid::Uuid::new_v4().to_string(),
+            parent_handoff_id: parent_handoff_id.clone(),
+            sequence: *next_sequence,
+            caller_reference: caller_reference.to_string(),
+            target_reference: target_reference.to_string(),
+            source_message_id: source_message_id.clone(),
+            text: text.clone(),
+        });
+        *next_sequence += 1;
+    }
+}
+
+async fn run_local_handoff(
+    channel: &ChannelHandle,
+    session_id: &str,
+    caller: &TuiMentionAgent,
+    handoff: &PendingAgentHandoff,
+    output_context: OutputProtocolContext,
+    protocol: &TuiOutputProtocol,
+    tx: &mpsc::UnboundedSender<BotEvent>,
+) -> anyhow::Result<(String, String)> {
+    let content = Content::text(format!(
+        "Agent {} handed off message {}:\n\n{}",
+        caller.label, handoff.source_message_id, handoff.text
+    ));
+    let mut run = channel
+        .run(RunRequest::new(session_id, content).output_context(output_context))
+        .await?;
+    let _ = tx.send(BotEvent::RunStarted(run.control()));
+    let mut completed = None;
+    while let Some(event) = run.recv().await {
+        if let ApplicationEvent::ResponseCompleted { message_id, text } = &event {
+            completed = Some((message_id.clone(), text.clone()));
+            let _ = tx.send(BotEvent::ResponseCompleted {
+                message_id: message_id.clone(),
+                text: protocol.render(text),
+            });
+            continue;
+        }
+        if forward_application_event_to_tui(event, tx, false) {
+            break;
+        }
+    }
+    completed.context("local handoff completed without a final response")
 }
 
 fn forward_application_event_to_tui(
@@ -3951,12 +4254,19 @@ fn forward_application_event_to_tui(
             false
         }
         ApplicationEvent::Cat(event) => forward_cat_event_to_tui(event, tx),
+        ApplicationEvent::ResponseCompleted { message_id, text } => {
+            let _ = tx.send(BotEvent::ResponseCompleted { message_id, text });
+            false
+        }
         ApplicationEvent::Done => true,
     }
 }
 
 fn forward_cat_event_to_tui(event: CatEvent, tx: &mpsc::UnboundedSender<BotEvent>) -> bool {
     match event {
+        CatEvent::ToolDelta { id, name, delta } => {
+            let _ = tx.send(BotEvent::ToolDelta { id, name, delta });
+        }
         CatEvent::Text(delta) => {
             let _ = tx.send(BotEvent::Text(delta));
         }
@@ -3983,6 +4293,7 @@ fn forward_cat_event_to_tui(event: CatEvent, tx: &mpsc::UnboundedSender<BotEvent
             result,
             success,
             elapsed_ms,
+            ..
         } => {
             let _ = tx.send(BotEvent::ToolDone {
                 id,
@@ -4062,7 +4373,7 @@ fn forward_cat_event_to_tui(event: CatEvent, tx: &mpsc::UnboundedSender<BotEvent
         CatEvent::Cancelled => {
             let _ = tx.send(BotEvent::Cancelled);
         }
-        CatEvent::Done => return true,
+        CatEvent::Done => {}
         _ => {}
     }
     false
@@ -4343,6 +4654,22 @@ enum BotEvent {
     SupervisorStarted,
     Prefix(String),
     Text(String),
+    ResponseCompleted {
+        message_id: String,
+        text: String,
+    },
+    HandoffStarted {
+        agent: String,
+        queued: usize,
+    },
+    HandoffReply {
+        agent: String,
+        text: String,
+    },
+    HandoffFailed {
+        agent: String,
+        error: String,
+    },
     Thinking(String),
     ToolStart {
         id: String,
@@ -4866,6 +5193,142 @@ fn recall_input_history(
 mod tests {
     use super::*;
 
+    #[test]
+    fn image_resource_rendering_allows_paths_outside_the_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let image = root.path().join("outside.png");
+        std::fs::write(&image, b"image").unwrap();
+        let mut protocol = handoff_protocol();
+        protocol.workspace = workspace;
+        protocol.context.capabilities.images = OutputCapability::Native;
+        let rendered = protocol.render("![outside](remi-resource:../outside.png)");
+        assert_eq!(
+            rendered,
+            format!("![outside](<{}>)", image.canonicalize().unwrap().display())
+        );
+    }
+
+    fn handoff_protocol() -> TuiOutputProtocol {
+        let mut context = OutputProtocolContext::new("tui", "c1", "p2p", "a0");
+        context.capabilities = OutputCapabilities {
+            user_mentions: OutputCapability::Text,
+            agent_mentions: OutputCapability::Native,
+            broadcast_all: OutputCapability::Text,
+            agent_handoff: true,
+            ..OutputCapabilities::default()
+        };
+        let mut agents = HashMap::new();
+        for (reference, profile_id) in [("a0", "local"), ("a1", "one"), ("a2", "two")] {
+            context.entities.push(OutputEntity::new(
+                reference,
+                OutputEntityKind::Agent,
+                profile_id,
+            ));
+            agents.insert(
+                reference.to_string(),
+                TuiMentionAgent {
+                    reference: reference.to_string(),
+                    profile_reference: (reference != "a0").then(|| format!("@{profile_id}")),
+                    profile_id: profile_id.to_string(),
+                    label: profile_id.to_string(),
+                },
+            );
+        }
+        context
+            .entities
+            .push(OutputEntity::new("u0", OutputEntityKind::User, "user"));
+        TuiOutputProtocol {
+            context,
+            agents,
+            workspace: PathBuf::from("/workspace"),
+        }
+    }
+
+    #[test]
+    fn agent_handoffs_are_fifo_deduplicated_and_exclude_self() {
+        let protocol = handoff_protocol();
+        let mut queue = VecDeque::new();
+        let mut sequence = 1;
+        enqueue_agent_handoffs(
+            &mut queue,
+            &protocol,
+            "a0",
+            None,
+            &mut sequence,
+            "m1".into(),
+            "@[self](remi-mention:a0) @[one](remi-mention:a1) @[two](remi-mention:a2) @[one](remi-mention:a1) @[user](remi-mention:u0)".into(),
+        );
+        assert_eq!(
+            queue
+                .iter()
+                .map(|handoff| handoff.target_reference.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a1", "a2"]
+        );
+    }
+
+    #[test]
+    fn tui_structured_chart_uses_a_readable_data_table() {
+        let mut protocol = handoff_protocol();
+        protocol.context.capabilities.charts = OutputCapability::Text;
+        let rendered = protocol.render("before\n```remi-chart\n{\"kind\":\"bar\",\"points\":[{\"label\":\"A\",\"value\":7}]}\n```\nafter");
+        assert!(rendered.contains("A |  | 7"));
+        assert!(rendered.contains("before") && rendered.contains("after"));
+        assert!(!rendered.contains("remi-chart"));
+    }
+
+    #[test]
+    fn tui_final_render_distinguishes_mention_kinds() {
+        let protocol = handoff_protocol();
+        assert_eq!(
+            protocol.render(
+                "@[user](remi-mention:u0) @[one](remi-mention:a1) @[所有人](remi-mention:all)"
+            ),
+            "**@user** `@one` **@所有人**"
+        );
+    }
+
+    #[test]
+    fn handoff_queue_has_no_eight_hop_protocol_limit() {
+        let mut protocol = handoff_protocol();
+        for index in 3..=10 {
+            let reference = format!("a{index}");
+            protocol.context.entities.push(OutputEntity::new(
+                &reference,
+                OutputEntityKind::Agent,
+                &reference,
+            ));
+            protocol.agents.insert(
+                reference.clone(),
+                TuiMentionAgent {
+                    reference: reference.clone(),
+                    profile_reference: Some(format!("@{reference}")),
+                    profile_id: reference.clone(),
+                    label: reference,
+                },
+            );
+        }
+        let text = (1..=10)
+            .map(|index| format!("@[a{index}](remi-mention:a{index})"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut queue = VecDeque::new();
+        let mut sequence = 1;
+        enqueue_agent_handoffs(
+            &mut queue,
+            &protocol,
+            "a0",
+            None,
+            &mut sequence,
+            "m1".into(),
+            text,
+        );
+        assert_eq!(queue.len(), 10);
+        assert_eq!(queue.back().map(|item| item.sequence), Some(10));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn tui_background_tasks_do_not_require_a_local_set() {
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -5012,7 +5475,7 @@ mod tests {
             supports_images: false,
             legacy_short_term_tokens: None,
             overflow_bytes: 32_000,
-            auto_compress: true,
+            context_compaction: bot_core::ContextCompactionMode::Hard,
             extra_options: serde_json::Map::new(),
         };
         let profile_command = CommandEntry {
@@ -5514,12 +5977,17 @@ mod tests {
     fn persisted_supervisor_instruction_reloads_as_supervisor_cell() {
         let cell = history_cell(ThreadHistoryMessage {
             id: "supervisor-message-1".to_string(),
+            source_message_id: None,
+            source_platform: None,
+            sender_username: None,
             role: "supervisor".to_string(),
             text: "Inspect the current node only.".to_string(),
             timestamp: None,
             tool_call_id: None,
             tool_calls: None,
             pretty: None,
+            forkable: false,
+            fork_block_reason: Some("supervisor_message".to_string()),
         })
         .expect("supervisor history is visible");
 
@@ -5545,12 +6013,17 @@ mod tests {
         );
         let cell = history_cell(ThreadHistoryMessage {
             id: "tool-message".to_string(),
+            source_message_id: None,
+            source_platform: None,
+            sender_username: None,
             role: "tool".to_string(),
             text: pretty.response.clone().unwrap(),
             timestamp: None,
             tool_call_id: Some("call-agent".to_string()),
             tool_calls: None,
             pretty: Some(pretty),
+            forkable: false,
+            fork_block_reason: Some("tool_message".to_string()),
         })
         .expect("subagent history is visible");
 
@@ -5620,17 +6093,27 @@ mod tests {
             source: bot_core::ContextCompactionSource::Auto,
             compacted_messages: 4,
             remaining_messages: 3,
+            before_tokens: Some(80_000),
+            after_tokens: None,
             error: None,
         };
+        assert!(context_compaction_cell(started.clone())
+            .body
+            .contains("80000"));
         let mut completed = started.clone();
         completed.status = ContextCompactionStatus::Completed;
         completed.remaining_messages = 2;
+        completed.before_tokens = Some(80_000);
+        completed.after_tokens = Some(42_000);
         upsert_context_compaction_cell(&mut cells, context_compaction_cell(started));
         upsert_context_compaction_cell(&mut cells, context_compaction_cell(completed));
 
         assert_eq!(cells.len(), 1);
         assert_eq!(cells[0].title, "context compressed");
-        assert_eq!(cells[0].body, "compacted 4 messages; remaining 2 messages");
+        assert_eq!(
+            cells[0].body,
+            "compacted 4 messages; 2 raw messages in context; estimated tokens 80000 → 42000"
+        );
         assert_eq!(cells[0].status, ToolVisualStatus::Success);
     }
 
@@ -5643,15 +6126,18 @@ mod tests {
             app_id: None,
             tool_call_id: "call-1".to_string(),
             tool_name: "fs_remove".to_string(),
-            risk: bot_core::ToolRiskLevel::Medium,
+            risk: bot_core::ToolRiskLevel::Risky,
             args_summary: "{\"path\":\"target/tmp\"}".to_string(),
             command_key: Some("test-command-key".to_string()),
             model_review_reason: None,
             platform: Some("tui".to_string()),
             review: Some(bot_core::ToolRiskReview {
-                risk: bot_core::ToolRiskLevel::Medium,
+                risk: bot_core::ToolRiskLevel::Risky,
                 reason: "mutates files".to_string(),
                 concerns: vec!["Deletes local data".to_string()],
+                model: None,
+                low_probability: None,
+                requires_human_approval: false,
             }),
         };
         let pending = approval_cell(&request, "waiting", 1, None, None);
@@ -5954,7 +6440,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_body_preserves_bash_summary_lines() {
+    fn tool_body_omits_bash_output_preview() {
         let pretty = PrettyToolCall::completed(
             "call-1",
             "bash",
@@ -5965,8 +6451,22 @@ mod tests {
         );
         let body = tool_body(&pretty);
 
-        assert!(body.contains("$ cargo test\n输出 4 行:\none\ntwo\nthree"));
+        assert_eq!(body, "$ cargo test");
         assert!(!body.contains("four"));
+    }
+
+    #[test]
+    fn bash_tool_renders_command_in_one_row() {
+        let cell = HistoryCell::tool(
+            "bash-1".to_string(),
+            "执行 bash".to_string(),
+            "$ echo ok".to_string(),
+            "42ms".to_string(),
+            ToolVisualStatus::Success,
+        );
+        let lines = cell.lines(80);
+        assert_eq!(lines.len(), 2);
+        assert!(rendered_text(&lines).contains("执行 bash $ echo ok"));
     }
 
     #[test]
@@ -6240,6 +6740,162 @@ mod tests {
             ProtocolEvent::ToolCallStart { name, .. } if name == "bash"
         ));
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn reopening_sub_session_replays_tools_and_retains_direct_followup_after_multiple_pages()
+    {
+        use crate::application::{ApplicationBuilder, ChannelConfig};
+        use axum::routing::post;
+        use remi_agentloop::prelude::{RunId, ThreadId};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, axum::Router::new().route("/v1/chat/completions", post(|| async {
+                ([("content-type", "text/event-stream")], "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"CONTINUED_REPLY\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+            }))).await.unwrap();
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let model = bot_core::ModelProfileConfig {
+            id: "replay-test".into(),
+            name: "Replay test".into(),
+            model: "mock".into(),
+            base_url: Some(format!("http://{address}/v1")),
+            provider: Some("openai".into()),
+            thinking: None,
+            reasoning_effort: None,
+            max_output_tokens: 1024,
+            context_tokens: 16_384,
+            supports_images: false,
+            legacy_short_term_tokens: None,
+            overflow_bytes: 16_384,
+            context_compaction: bot_core::ContextCompactionMode::Off,
+            description: None,
+            extra_options: serde_json::Map::new(),
+        };
+        let agent = AgentProfile {
+            id: "default".into(),
+            name: "Default".into(),
+            description: String::new(),
+            model: Some("mock".into()),
+            base_url: None,
+            models: AgentModelBindings::default(),
+            tools: Vec::new(),
+            delegates: Vec::new(),
+            max_turns: Some(2),
+            persistent_sessions: true,
+            system_prompt: "Reply briefly.".into(),
+        };
+        let application = ApplicationBuilder::new(directory.path())
+            .workspace(directory.path())
+            .default_model("replay-test")
+            .model_profile(model)
+            .agent_profile(agent)
+            .credentials(std::collections::BTreeMap::from([(
+                "OPENAI_API_KEY".into(),
+                "test".into(),
+            )]))
+            .discover_hooks(false)
+            .include_default_skills(false)
+            .file_skills(false)
+            .spawn()
+            .await
+            .unwrap();
+        let channel = application.handle().channel(ChannelConfig::new("tui"));
+        let parent = channel.resolve_session("parent").await.unwrap();
+        let child_event = |protocol| {
+            SubSessionEvent::new(
+                "parent-tool",
+                ThreadId("child".into()),
+                RunId("run".into()),
+                "default",
+                Some("display title".into()),
+                1,
+                protocol,
+            )
+        };
+        let child_id = channel
+            .record_sub_session(
+                &parent.id,
+                child_event(ProtocolEvent::RunStart {
+                    thread_id: "child".into(),
+                    run_id: "run".into(),
+                    metadata: Some(serde_json::json!({"input":"Actual child task"})),
+                }),
+            )
+            .await
+            .unwrap();
+        for _ in 0..257 {
+            channel
+                .record_sub_session(
+                    &parent.id,
+                    child_event(ProtocolEvent::ThinkingEnd {
+                        content: String::new(),
+                    }),
+                )
+                .await
+                .unwrap();
+        }
+        for event in [
+            ProtocolEvent::ToolCallStart {
+                id: "read".into(),
+                name: "fs_read".into(),
+            },
+            ProtocolEvent::ToolResult {
+                id: "read".into(),
+                name: "fs_read".into(),
+                result: "contents".into(),
+            },
+            ProtocolEvent::Delta {
+                content: "ORIGINAL_REPLY".into(),
+                role: None,
+            },
+            ProtocolEvent::Custom {
+                event_type: "sub_session_done".into(),
+                extra: serde_json::json!({"final_output":"ORIGINAL_REPLY"}),
+            },
+        ] {
+            channel
+                .record_sub_session(&parent.id, child_event(event))
+                .await
+                .unwrap();
+        }
+        let mut run = channel
+            .run(RunRequest::text(
+                &child_id,
+                "Continue the child conversation",
+            ))
+            .await
+            .unwrap();
+        while tokio::time::timeout(std::time::Duration::from_secs(10), run.recv())
+            .await
+            .unwrap()
+            .is_some()
+        {}
+        let app = TuiApp::new(channel, test_cli_config(), child_id).await;
+        let users = app
+            .cells
+            .iter()
+            .filter(|cell| matches!(cell.kind, CellKind::User))
+            .map(|cell| cell.body.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            users,
+            ["Actual child task", "Continue the child conversation"]
+        );
+        let text = app
+            .cells
+            .iter()
+            .filter(|cell| matches!(cell.kind, CellKind::Assistant))
+            .map(|cell| cell.body.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(text, ["ORIGINAL_REPLY", "CONTINUED_REPLY"]);
+        assert!(app.cells.iter().any(|cell| cell.tool_id() == Some("read")));
+        assert!(app.sub_session_event_log_lines > 256);
+        drop(app);
+        application.shutdown().await.unwrap();
+        server.abort();
     }
 
     #[test]
@@ -6519,7 +7175,7 @@ mod tests {
             supports_images: false,
             legacy_short_term_tokens: None,
             overflow_bytes: 1024,
-            auto_compress: true,
+            context_compaction: bot_core::ContextCompactionMode::Hard,
             description: None,
             provider: None,
             extra_options: serde_json::Map::new(),
@@ -6544,6 +7200,32 @@ mod tests {
             persistent_sessions: true,
             system_prompt: String::new(),
         }
+    }
+
+    #[test]
+    fn tui_status_uses_runtime_default_instead_of_first_catalog_model() {
+        let catalog = ApplicationCatalog {
+            default_model_profile_id: Some("local-qwen".to_string()),
+            models: vec![
+                test_model("deepseek", 128_000),
+                test_model("local-qwen", 65_536),
+            ],
+            agents: vec![test_agent("default", None)],
+            ..ApplicationCatalog::default()
+        };
+        assert_eq!(
+            effective_tui_model_status(&catalog, None),
+            ("default".to_string(), "local-qwen".to_string(), 65_536)
+        );
+        let mut session = test_session("session", TUI_CHANNEL, "tui:1", "now", None);
+        session.metadata.insert(
+            SESSION_MODEL_PROFILE_METADATA_KEY.to_string(),
+            serde_json::json!("removed-model"),
+        );
+        assert_eq!(
+            effective_tui_model_status(&catalog, Some(&session)),
+            ("default".to_string(), "local-qwen".to_string(), 65_536)
+        );
     }
 
     #[test]

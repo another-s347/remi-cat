@@ -18,11 +18,16 @@ use tracing::{debug, info, warn};
 
 use crate::parse_feishu_document_url;
 
+mod outbound;
+pub use outbound::{card_mentions_for_text, MessageTarget};
+
 /// Feishu error code for expired / invalid access token.
 const TOKEN_EXPIRED: i64 = 99991663;
 const COT_MAX_ATTEMPTS: usize = 5;
 const COT_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 const COT_MAX_BACKOFF: Duration = Duration::from_secs(2);
+/// Bound each Feishu HTTP request, without limiting the lifetime of an agent turn.
+const FEISHU_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 const FEISHU_BASE: &str = "https://open.feishu.cn/open-apis";
 /// Base URL for the WebSocket endpoint (NOT under /open-apis/).
@@ -93,6 +98,32 @@ impl CotEvent {
             content: content.to_string(),
             timestamp,
         }
+    }
+}
+
+// Preserve deterministic API errors on HTTP 400 for format fallbacks, while
+// retaining HTTP status information for transport/rate-limit retries.
+async fn decode_message_response(response: reqwest::Response) -> Result<MessageResponse> {
+    let status = response.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(anyhow!("message error {TOKEN_EXPIRED}: token expired"));
+    }
+    let response = if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+        response.error_for_status()?
+    } else {
+        response
+    };
+    Ok(response
+        .json()
+        .await
+        .context("parse Feishu message response")?)
+}
+
+fn resource_message_content(key: &str, file_type: &str) -> (&'static str, serde_json::Value) {
+    match file_type {
+        "image" => ("image", serde_json::json!({ "image_key": key })),
+        "folder" => ("folder", serde_json::json!({ "file_key": key })),
+        _ => ("file", serde_json::json!({ "file_key": key })),
     }
 }
 
@@ -186,6 +217,7 @@ pub struct FeishuClient {
     token: Arc<RwLock<String>>,
     /// Bot's own `open_id`, fetched once via `/open-apis/bot/v3/info`.
     bot_open_id: Arc<RwLock<Option<String>>>,
+    bot_name: Arc<RwLock<Option<String>>>,
 }
 
 impl FeishuClient {
@@ -193,10 +225,154 @@ impl FeishuClient {
         Self {
             app_id: app_id.into(),
             app_secret: app_secret.into(),
-            http: Client::new(),
+            http: Client::builder()
+                .timeout(FEISHU_REQUEST_TIMEOUT)
+                .build()
+                .expect("valid Feishu HTTP client configuration"),
             token: Arc::new(RwLock::new(String::new())),
             bot_open_id: Arc::new(RwLock::new(None)),
+            bot_name: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Copy visible Feishu history as native forwarded records, never replay it.
+    pub async fn forward_fork_history(
+        &self,
+        source_chat: &str,
+        source_thread: Option<&str>,
+        start_time: i64,
+        cutoff_message: &str,
+        target_channel: &str,
+        fork_id: &str,
+    ) -> Result<()> {
+        let (target_type, target_id) = match target_channel.split_once(":thread:") {
+            Some((_, thread)) => ("thread_id", thread),
+            None => ("chat_id", target_channel),
+        };
+        anyhow::ensure!(!target_id.is_empty(), "empty fork destination");
+        if let Some(thread) = source_thread.filter(|id| !id.is_empty()) {
+            self.forward_history_request(
+                &format!("/im/v1/threads/{thread}/forward"),
+                target_type,
+                serde_json::json!({"receive_id":target_id,"uuid":fork_id}),
+            )
+            .await?;
+            return Ok(());
+        }
+        // Freeze the range before sending anything to the destination. Pagination
+        // must reach the triggering command; otherwise do not forward a partial range.
+        let mut ids = Vec::new();
+        let mut page_token = String::new();
+        let mut seen_tokens = std::collections::HashSet::new();
+        let end_time = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs()
+            + 1)
+        .to_string();
+        loop {
+            let query = vec![
+                ("container_id_type", "chat".to_string()),
+                ("container_id", source_chat.to_string()),
+                ("start_time", start_time.to_string()),
+                ("end_time", end_time.clone()),
+                ("sort_type", "ByCreateTimeAsc".to_string()),
+                ("page_size", "50".to_string()),
+                ("page_token", page_token.clone()),
+            ];
+            let page = self
+                .im_api_request(reqwest::Method::GET, "/im/v1/messages", &query, None)
+                .await?;
+            let data = page.get("data").context("missing history data")?;
+            let items = data["items"]
+                .as_array()
+                .context("missing history messages")?;
+            let reached_cutoff = collect_forwardable_history(items, cutoff_message, &mut ids);
+            if reached_cutoff {
+                break;
+            }
+            anyhow::ensure!(
+                data["has_more"].as_bool() == Some(true),
+                "fork command missing from Feishu history; history was not forwarded"
+            );
+            page_token = data["page_token"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .context("missing history page token")?
+                .to_string();
+            anyhow::ensure!(
+                seen_tokens.insert(page_token.clone()),
+                "repeated history page token"
+            );
+        }
+        for (index, batch) in ids.chunks(100).enumerate() {
+            if index > 0 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            self.forward_history_request(
+                "/im/v1/messages/merge_forward", target_type,
+                serde_json::json!({"receive_id":target_id,"message_id_list":batch,"uuid":format!("{fork_id}-{index}")}),
+            ).await?;
+        }
+        Ok(())
+    }
+
+    async fn forward_history_request(
+        &self,
+        path: &str,
+        target_type: &str,
+        body: serde_json::Value,
+    ) -> Result<()> {
+        let (query, body) = native_forward_parameters(target_type, body)?;
+        let response = self
+            .im_api_request(reqwest::Method::POST, path, &query, Some(body))
+            .await?;
+        anyhow::ensure!(
+            response["data"]["message_id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty()),
+            "forward succeeded without a message ID"
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn im_api_request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value> {
+        self.ensure_authenticated().await?;
+        for attempt in 0..2 {
+            let mut request = self
+                .http
+                .request(method.clone(), format!("{FEISHU_BASE}{path}"))
+                .bearer_auth(self.token().await)
+                .query(query);
+            if let Some(body) = &body {
+                request = request.json(body);
+            }
+            let response = request
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<serde_json::Value>()
+                .await?;
+            let code = response["code"]
+                .as_i64()
+                .context("missing Feishu response code")?;
+            if code == TOKEN_EXPIRED && attempt == 0 {
+                self.refresh_token().await?;
+                continue;
+            }
+            ensure_ok(
+                code,
+                response["msg"].as_str().unwrap_or(""),
+                path,
+            )?;
+            return Ok(response);
+        }
+        unreachable!()
     }
 
     /// Create one native Feishu Chain-of-Thought message for an assistant run.
@@ -328,7 +504,7 @@ impl FeishuClient {
             match request().await {
                 Ok(value) => return Ok(value),
                 Err(err) if is_token_expired_err(&err) && !token_refreshed => {
-                    warn!(api, "COT request token expired; refreshing and retrying");
+                    warn!(api, "Feishu request token expired; refreshing and retrying");
                     self.refresh_token().await?;
                     token_refreshed = true;
                 }
@@ -339,7 +515,7 @@ impl FeishuClient {
                         max_attempts = COT_MAX_ATTEMPTS,
                         delay_ms = backoff.as_millis() as u64,
                         error = %err,
-                        "transient COT request failure; backing off before retry"
+                        "transient Feishu request failure; backing off before retry"
                     );
                     tokio::time::sleep(backoff).await;
                     backoff = (backoff * 2).min(COT_MAX_BACKOFF);
@@ -391,6 +567,16 @@ impl FeishuClient {
         Ok(())
     }
 
+    /// Ensure an access token is available without refreshing an already
+    /// initialized client. This is used by short-lived outbound-only runtimes
+    /// that do not start the event receiver first.
+    pub async fn ensure_authenticated(&self) -> Result<()> {
+        if self.token().await.trim().is_empty() {
+            self.refresh_token().await?;
+        }
+        Ok(())
+    }
+
     /// Return the current bearer token string.
     pub async fn token(&self) -> String {
         self.token.read().await.clone()
@@ -408,6 +594,7 @@ impl FeishuClient {
         #[derive(Deserialize)]
         struct BotData {
             open_id: String,
+            app_name: Option<String>,
         }
 
         let token = self.token().await;
@@ -425,13 +612,17 @@ impl FeishuClient {
         if resp.code != 0 {
             return Err(anyhow!("bot info error {}: {}", resp.code, resp.msg));
         }
-        let open_id = resp
+        let BotData { open_id, app_name } = resp
             .bot
-            .ok_or_else(|| anyhow!("missing bot field in bot info response"))?
-            .open_id;
+            .ok_or_else(|| anyhow!("missing bot field in bot info response"))?;
+        *self.bot_name.write().await = app_name;
         info!(open_id = %open_id, "bot info fetched");
         *self.bot_open_id.write().await = Some(open_id);
         Ok(())
+    }
+
+    pub(crate) async fn bot_name(&self) -> Option<String> {
+        self.bot_name.read().await.clone()
     }
 
     /// Return the bot's own `open_id`, or `None` if not yet initialised.
@@ -588,7 +779,7 @@ impl FeishuClient {
         res
     }
 
-    /// Send a plain-text message intended to start a new topic in a topic-enabled group.
+    /// Start a topic in either a topic-enabled or an ordinary group.
     /// Returns `(message_id, thread_id)`.
     pub async fn send_topic_text(&self, chat_id: &str, text: &str) -> Result<(String, String)> {
         let res = self.send_topic_text_once(chat_id, text).await;
@@ -632,7 +823,7 @@ impl FeishuClient {
             .data
             .ok_or_else(|| anyhow!("send_topic_text response missing data"))?;
         let message_id = data.message_id;
-        let thread_id = match data.thread_id {
+        let mut thread_id = match data.thread_id {
             Some(thread_id) if !thread_id.trim().is_empty() => Some(thread_id),
             _ => self.get_message_thread_id(&message_id).await?,
         }
@@ -643,6 +834,26 @@ impl FeishuClient {
                 None
             }
         });
+        if thread_id.is_none() {
+            // Ordinary groups allocate a thread only on the first threaded
+            // reply. Use the returned ID rather than inventing one from the
+            // root message ID, which would break later session routing.
+            let uuid = format!("topic-{message_id}");
+            let reply = self
+                .retry_cot_request("initialize_topic", || {
+                    self.reply_text_data_once(
+                        &message_id,
+                        "后续对话将在此话题中继续。",
+                        Some(&uuid),
+                        true,
+                    )
+                })
+                .await?;
+            thread_id = match reply.thread_id.filter(|id| !id.trim().is_empty()) {
+                Some(id) => Some(id),
+                None => self.get_message_thread_id(&reply.message_id).await?,
+            };
+        }
         let thread_id = thread_id
             .filter(|value| !value.trim().is_empty())
             .ok_or_else(|| anyhow!("send_topic_text response missing thread_id"))?;
@@ -747,7 +958,7 @@ impl FeishuClient {
 
     /// Reply to an existing message with plain text. Returns the new `message_id`.
     pub async fn reply_text(&self, message_id: &str, text: &str) -> Result<String> {
-        let res = self.reply_text_once(message_id, text).await;
+        let res = self.reply_text_once(message_id, text, None).await;
         if res
             .as_ref()
             .err()
@@ -756,33 +967,66 @@ impl FeishuClient {
         {
             warn!("reply_text: token expired, refreshing and retrying");
             self.refresh_token().await?;
-            return self.reply_text_once(message_id, text).await;
+            return self.reply_text_once(message_id, text, None).await;
         }
         res
     }
 
-    async fn reply_text_once(&self, message_id: &str, text: &str) -> Result<String> {
+    pub async fn reply_final_text(
+        &self,
+        message_id: &str,
+        text: &str,
+        uuid: &str,
+    ) -> Result<String> {
+        self.retry_cot_request("reply_final_text", || {
+            self.reply_text_once(message_id, text, Some(uuid))
+        })
+        .await
+    }
+
+    async fn reply_text_once(
+        &self,
+        message_id: &str,
+        text: &str,
+        uuid: Option<&str>,
+    ) -> Result<String> {
+        Ok(self
+            .reply_text_data_once(message_id, text, uuid, false)
+            .await?
+            .message_id)
+    }
+
+    async fn reply_text_data_once(
+        &self,
+        message_id: &str,
+        text: &str,
+        uuid: Option<&str>,
+        reply_in_thread: bool,
+    ) -> Result<MessageData> {
         let content = serde_json::json!({ "text": text }).to_string();
         let token = self.token().await;
 
-        let resp: MessageResponse = self
+        let mut body = serde_json::json!({"msg_type": "text", "content": content});
+        if let Some(uuid) = uuid {
+            body["uuid"] = uuid.into();
+        }
+        if reply_in_thread {
+            body["reply_in_thread"] = true.into();
+        }
+        let response = self
             .http
             .post(format!("{FEISHU_BASE}/im/v1/messages/{message_id}/reply"))
             .bearer_auth(&token)
-            .json(&serde_json::json!({
-                "msg_type": "text",
-                "content": content,
-            }))
+            .json(&body)
             .send()
             .await
-            .context("reply_text")?
-            .json()
-            .await
-            .context("parse reply_text response")?;
+            .context("reply_text")?;
+        let resp = decode_message_response(response).await?;
 
         ensure_ok(resp.code, &resp.msg, "reply_text")?;
         debug!("Replied (text) to {message_id}");
-        Ok(message_id_from(resp.data))
+        resp.data
+            .ok_or_else(|| anyhow!("reply_text response missing data"))
     }
 
     // ── File messages ─────────────────────────────────────────────────────────
@@ -814,12 +1058,8 @@ impl FeishuClient {
         file_key: &str,
         file_type: &str,
     ) -> Result<String> {
-        let msg_type = if file_type == "folder" {
-            "folder"
-        } else {
-            "file"
-        };
-        let content = serde_json::json!({ "file_key": file_key }).to_string();
+        let (msg_type, content) = resource_message_content(file_key, file_type);
+        let content = content.to_string();
         let token = self.token().await;
 
         let resp: MessageResponse = self
@@ -872,12 +1112,8 @@ impl FeishuClient {
         file_key: &str,
         file_type: &str,
     ) -> Result<String> {
-        let msg_type = if file_type == "folder" {
-            "folder"
-        } else {
-            "file"
-        };
-        let content = serde_json::json!({ "file_key": file_key }).to_string();
+        let (msg_type, content) = resource_message_content(file_key, file_type);
+        let content = content.to_string();
         let token = self.token().await;
 
         let resp: MessageResponse = self
@@ -926,6 +1162,48 @@ impl FeishuClient {
         res
     }
 
+    /// Upload an image for use in native image messages (not file attachments).
+    async fn upload_image_once(
+        &self,
+        file_name: &str,
+        mime_type: &str,
+        content: &[u8],
+    ) -> Result<String> {
+        #[derive(Deserialize)]
+        struct ImageData {
+            image_key: String,
+        }
+        #[derive(Deserialize)]
+        struct ImageResponse {
+            code: i64,
+            msg: String,
+            data: Option<ImageData>,
+        }
+        let part = multipart::Part::bytes(content.to_vec())
+            .file_name(file_name.to_string())
+            .mime_str(mime_type)
+            .context("upload_image invalid mime_type")?;
+        let form = multipart::Form::new()
+            .text("image_type", "message")
+            .part("image", part);
+        let resp: ImageResponse = self
+            .http
+            .post(format!("{FEISHU_BASE}/im/v1/images"))
+            .bearer_auth(self.token().await)
+            .multipart(form)
+            .send()
+            .await
+            .context("upload_image")?
+            .json()
+            .await
+            .context("parse upload_image response")?;
+        ensure_ok(resp.code, &resp.msg, "upload_image")?;
+        Ok(resp
+            .data
+            .ok_or_else(|| anyhow!("upload_image missing data"))?
+            .image_key)
+    }
+
     async fn upload_file_once(
         &self,
         file_name: &str,
@@ -933,6 +1211,9 @@ impl FeishuClient {
         content: &[u8],
         file_type: &str,
     ) -> Result<String> {
+        if file_type == "image" {
+            return self.upload_image_once(file_name, mime_type, content).await;
+        }
         #[derive(Deserialize)]
         struct UploadData {
             file_key: String,
@@ -986,7 +1267,16 @@ impl FeishuClient {
 
     /// Send an interactive card to a chat. Returns the new `message_id`.
     pub async fn send_card(&self, chat_id: &str, text: &str) -> Result<String> {
-        let res = self.send_card_once(chat_id, text).await;
+        self.send_card_with_uuid(chat_id, text, None).await
+    }
+
+    pub async fn send_card_with_uuid(
+        &self,
+        chat_id: &str,
+        text: &str,
+        uuid: Option<&str>,
+    ) -> Result<String> {
+        let res = self.send_card_once(chat_id, text, uuid).await;
         if res
             .as_ref()
             .err()
@@ -995,14 +1285,27 @@ impl FeishuClient {
         {
             warn!("send_card: token expired, refreshing and retrying");
             self.refresh_token().await?;
-            return self.send_card_once(chat_id, text).await;
+            return self.send_card_once(chat_id, text, uuid).await;
         }
         res
     }
 
-    async fn send_card_once(&self, chat_id: &str, text: &str) -> Result<String> {
+    async fn send_card_once(
+        &self,
+        chat_id: &str,
+        text: &str,
+        uuid: Option<&str>,
+    ) -> Result<String> {
         let content = card_content(text);
         let token = self.token().await;
+        let mut body = serde_json::json!({
+            "receive_id": chat_id,
+            "msg_type": "interactive",
+            "content": content,
+        });
+        if let Some(uuid) = uuid {
+            body["uuid"] = serde_json::Value::String(uuid.to_string());
+        }
 
         let resp: MessageResponse = self
             .http
@@ -1010,11 +1313,7 @@ impl FeishuClient {
                 "{FEISHU_BASE}/im/v1/messages?receive_id_type=chat_id"
             ))
             .bearer_auth(&token)
-            .json(&serde_json::json!({
-                "receive_id": chat_id,
-                "msg_type": "interactive",
-                "content": content,
-            }))
+            .json(&body)
             .send()
             .await
             .context("send_card")?
@@ -1030,12 +1329,52 @@ impl FeishuClient {
     /// Reply to an existing message with an interactive card.
     /// Returns the new card `message_id` (used for subsequent [`update_card`] calls).
     pub async fn reply_card(&self, message_id: &str, text: &str) -> Result<String> {
-        self.reply_card_with_thread(message_id, text, false).await
+        self.reply_card_with_thread(message_id, text, false, None)
+            .await
     }
 
     /// Reply with an interactive card and force the reply into a topic thread.
     pub async fn reply_card_in_thread(&self, message_id: &str, text: &str) -> Result<String> {
-        self.reply_card_with_thread(message_id, text, true).await
+        self.reply_card_with_thread(message_id, text, true, None)
+            .await
+    }
+
+    /// Final replies use a stable UUID across transient retries to prevent duplicates.
+    pub async fn reply_final_card(
+        &self,
+        message_id: &str,
+        text: &str,
+        uuid: &str,
+    ) -> Result<String> {
+        let payload = card_content(text);
+        if payload.len() > 28 * 1024 {
+            return Err(anyhow!(
+                "invalid card: final output exceeds the 28 KiB card budget"
+            ));
+        }
+        let card: serde_json::Value = serde_json::from_str(&payload)?;
+        if card["body"]["elements"]
+            .as_array()
+            .is_some_and(|elements| elements.len() > 180)
+        {
+            return Err(anyhow!(
+                "invalid card: final output exceeds the component budget"
+            ));
+        }
+        self.retry_cot_request("reply_final_card", || {
+            self.reply_card_with_thread(message_id, text, false, Some(uuid))
+        })
+        .await
+    }
+
+    pub async fn reply_card_in_thread_with_uuid(
+        &self,
+        message_id: &str,
+        text: &str,
+        uuid: &str,
+    ) -> Result<String> {
+        self.reply_card_with_thread(message_id, text, true, Some(uuid))
+            .await
     }
 
     async fn reply_card_with_thread(
@@ -1043,9 +1382,10 @@ impl FeishuClient {
         message_id: &str,
         text: &str,
         reply_in_thread: bool,
+        uuid: Option<&str>,
     ) -> Result<String> {
         let res = self
-            .reply_card_once(message_id, text, reply_in_thread)
+            .reply_card_once(message_id, text, reply_in_thread, uuid)
             .await;
         if res
             .as_ref()
@@ -1056,7 +1396,7 @@ impl FeishuClient {
             warn!("reply_card: token expired, refreshing and retrying");
             self.refresh_token().await?;
             return self
-                .reply_card_once(message_id, text, reply_in_thread)
+                .reply_card_once(message_id, text, reply_in_thread, uuid)
                 .await;
         }
         res
@@ -1067,25 +1407,28 @@ impl FeishuClient {
         message_id: &str,
         text: &str,
         reply_in_thread: bool,
+        uuid: Option<&str>,
     ) -> Result<String> {
         let content = card_content(text);
         let token = self.token().await;
+        let mut body = serde_json::json!({
+            "msg_type": "interactive",
+            "content": content,
+            "reply_in_thread": reply_in_thread,
+        });
+        if let Some(uuid) = uuid {
+            body["uuid"] = serde_json::Value::String(uuid.to_string());
+        }
 
-        let resp: MessageResponse = self
+        let response = self
             .http
             .post(format!("{FEISHU_BASE}/im/v1/messages/{message_id}/reply"))
             .bearer_auth(&token)
-            .json(&serde_json::json!({
-                "msg_type": "interactive",
-                "content": content,
-                "reply_in_thread": reply_in_thread,
-            }))
+            .json(&body)
             .send()
             .await
-            .context("reply_card")?
-            .json()
-            .await
-            .context("parse reply_card response")?;
+            .context("reply_card")?;
+        let resp = decode_message_response(response).await?;
 
         ensure_ok(resp.code, &resp.msg, "reply_card")?;
         debug!("Replied (card) to {message_id}");
@@ -1788,16 +2131,31 @@ impl FeishuClient {
 
     /// Fetch the raw `(msg_type, content_str)` of a message by ID.
     pub async fn get_message_raw(&self, message_id: &str) -> Result<Option<(String, String)>> {
-        let res = self.get_message_raw_once(message_id).await;
+        let items = self.get_message_items(message_id).await?;
+        let Some(item) = crate::context::root_item(message_id, &items) else {
+            return Ok(None);
+        };
+        Ok(item["msg_type"]
+            .as_str()
+            .zip(crate::context::body_content(item))
+            .map(|(kind, content)| (kind.to_owned(), content.to_owned())))
+    }
+
+    pub(crate) async fn get_message_items(&self, message_id: &str) -> Result<Vec<serde_json::Value>> {
+        anyhow::ensure!(
+            crate::context::valid_id(message_id),
+            "invalid Feishu message ID"
+        );
+        let res = self.get_message_items_once(message_id).await;
         if res
             .as_ref()
             .err()
             .map(is_token_expired_err)
             .unwrap_or(false)
         {
-            warn!("get_message_raw: token expired, refreshing and retrying");
+            warn!("get_message_items: token expired, refreshing and retrying");
             self.refresh_token().await?;
-            return self.get_message_raw_once(message_id).await;
+            return self.get_message_items_once(message_id).await;
         }
         res
     }
@@ -1854,7 +2212,7 @@ impl FeishuClient {
             .filter(|value| !value.is_empty()))
     }
 
-    async fn get_message_raw_once(&self, message_id: &str) -> Result<Option<(String, String)>> {
+    async fn get_message_items_once(&self, message_id: &str) -> Result<Vec<serde_json::Value>> {
         #[derive(Deserialize)]
         struct GetResp {
             code: i64,
@@ -1863,22 +2221,15 @@ impl FeishuClient {
         }
         #[derive(Deserialize)]
         struct GetData {
-            items: Vec<GetItem>,
-        }
-        #[derive(Deserialize)]
-        struct GetItem {
-            msg_type: String,
-            body: GetBody,
-        }
-        #[derive(Deserialize)]
-        struct GetBody {
-            content: String,
+            // Deleted and unsupported children may have no body.
+            items: Vec<serde_json::Value>,
         }
 
         let token = self.token().await;
         let resp: GetResp = self
             .http
             .get(format!("{FEISHU_BASE}/im/v1/messages/{message_id}"))
+            .query(&[("card_msg_content_type", "user_card_content")])
             .bearer_auth(&token)
             .send()
             .await
@@ -1888,13 +2239,7 @@ impl FeishuClient {
             .context("parse get_message response")?;
 
         ensure_ok(resp.code, &resp.msg, "get_message")?;
-        let Some(data) = resp.data else {
-            return Ok(None);
-        };
-        let Some(item) = data.items.into_iter().next() else {
-            return Ok(None);
-        };
-        Ok(Some((item.msg_type, item.body.content)))
+        Ok(resp.data.map(|data| data.items).unwrap_or_default())
     }
 
     /// Delete (withdraw) a message sent by the bot.
@@ -2038,22 +2383,73 @@ impl FeishuClient {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-/// Build a Feishu schema-2.0 interactive card JSON string from plain text.
+/// Build a Feishu Card 2.0 message from Markdown, uploaded images and validated data blocks.
 ///
 /// The returned `String` is used directly as the `"content"` field value in
 /// Feishu message APIs — Feishu expects the card to be a serialised JSON string,
 /// not a nested object.
 pub fn card_content(text: &str) -> String {
-    serde_json::json!({
-        "schema": "2.0",
-        "body": {
-            "elements": [{
-                "tag": "markdown",
-                "content": text
-            }]
+    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+    use remi_output_protocol::StructuredOutput;
+    let mut parts = Vec::<(usize, usize, Vec<serde_json::Value>)>::new();
+    let mut image = None::<(usize, String, String)>;
+    for (event, range) in Parser::new_ext(text, Options::all()).into_offset_iter() {
+        match event {
+            Event::Start(Tag::Image { dest_url, .. }) if dest_url.starts_with("img_") => {
+                image = Some((range.start, dest_url.into_string(), String::new()))
+            }
+            Event::Text(value) | Event::Code(value) => {
+                if let Some((_, _, alt)) = image.as_mut() {
+                    alt.push_str(&value);
+                }
+            }
+            Event::End(TagEnd::Image) => {
+                if let Some((start, key, alt)) = image.take() {
+                    parts.push((start, range.end, vec![serde_json::json!({"tag": "img", "img_key": key, "alt": {"tag": "plain_text", "content": alt}, "mode": "fit_horizontal", "preview": true})]));
+                }
+            }
+            _ => {}
         }
-    })
-    .to_string()
+    }
+    let mut tables = 0;
+    let mut charts = 0;
+    for span in remi_output_protocol::structured_spans(text) {
+        let elements = match span.result {
+            Ok(output) => {
+                let count = match &output {
+                    StructuredOutput::Table(_) => &mut tables,
+                    StructuredOutput::Chart(_) => &mut charts,
+                };
+                *count += 1;
+                if *count <= 5 {
+                    crate::structured_output::card_elements(&output)
+                } else {
+                    vec![serde_json::json!({"tag": "markdown", "content": output.markdown()})]
+                }
+            }
+            Err(error) => vec![
+                serde_json::json!({"tag": "markdown", "content": format!("**[结构化内容无效：{error}]**\n\n{}", &text[span.start..span.end])}),
+            ],
+        };
+        parts.push((span.start, span.end, elements));
+    }
+    parts.sort_by_key(|(start, _, _)| *start);
+    let mut elements = Vec::new();
+    let mut cursor = 0;
+    for (start, end, native) in parts {
+        if start < cursor {
+            continue;
+        }
+        if !text[cursor..start].trim().is_empty() {
+            elements.push(serde_json::json!({"tag": "markdown", "content": &text[cursor..start]}));
+        }
+        elements.extend(native);
+        cursor = end;
+    }
+    if !text[cursor..].trim().is_empty() || elements.is_empty() {
+        elements.push(serde_json::json!({"tag": "markdown", "content": &text[cursor..]}));
+    }
+    serde_json::json!({"schema": "2.0", "body": {"elements": elements}}).to_string()
 }
 
 fn ensure_ok(code: i64, msg: &str, api: &str) -> Result<()> {
@@ -2070,7 +2466,7 @@ fn is_token_expired_err(e: &anyhow::Error) -> bool {
     s.contains(&TOKEN_EXPIRED.to_string())
 }
 
-fn is_retryable_cot_error(error: &anyhow::Error) -> bool {
+pub fn is_retryable_cot_error(error: &anyhow::Error) -> bool {
     for cause in error.chain() {
         if let Some(error) = cause.downcast_ref::<reqwest::Error>() {
             if let Some(status) = error.status() {
@@ -2291,10 +2687,151 @@ mod tests {
     use anyhow::anyhow;
 
     use super::{
-        build_tool_approval_card, is_retryable_cot_error, log_text_preview,
-        preferred_contact_user_id_types, should_retry_contact_user_lookup, ContactUserIdType,
-        CotEvent, MessageResponse,
+        build_tool_approval_card, build_tool_approval_resolved_card, card_content,
+        is_retryable_cot_error, log_text_preview, preferred_contact_user_id_types,
+        should_retry_contact_user_lookup, ContactUserIdType, CotEvent, MessageResponse,
     };
+
+    #[tokio::test]
+    async fn oversized_final_cards_reject_before_network_for_text_fallback() {
+        let client = super::FeishuClient::new("unused", "unused");
+        let error = client
+            .reply_final_card("unused", &"x".repeat(29 * 1024), "fixed-id")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("invalid card"));
+        let error = client
+            .reply_final_card("unused", &"![x](img_example)\n".repeat(181), "fixed-id")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("component budget"));
+    }
+
+    #[tokio::test]
+    async fn message_decode_keeps_card_rejections_and_transient_http_statuses() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (status, body, expected) in [
+            (
+                "400 Bad Request",
+                r#"{"code":230001,"msg":"invalid card"}"#,
+                "card",
+            ),
+            ("503 Service Unavailable", "upstream unavailable", "retry"),
+            ("401 Unauthorized", "expired", "token"),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 1024];
+                stream.read(&mut request).await.unwrap();
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            });
+            let response = reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap()
+                .get(format!("http://{addr}"))
+                .send()
+                .await
+                .unwrap();
+            let result = super::decode_message_response(response).await;
+            match expected {
+                "card" => {
+                    let response = result.unwrap();
+                    assert_eq!(response.code, 230001);
+                }
+                "retry" => assert!(super::is_retryable_cot_error(&result.unwrap_err())),
+                "token" => assert!(super::is_token_expired_err(&result.unwrap_err())),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn final_request_retries_transient_errors_but_stops_on_permission_errors() {
+        let client = super::FeishuClient::new("unused", "unused");
+        let attempts = std::cell::Cell::new(0);
+        let result = client
+            .retry_cot_request("reply_final_card", || {
+                let attempt = attempts.get() + 1;
+                attempts.set(attempt);
+                std::future::ready(if attempt < 3 {
+                    Err(anyhow::anyhow!("error 99991400: rate limit"))
+                } else {
+                    Ok("om_delivered")
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(result, "om_delivered");
+        assert_eq!(attempts.get(), 3);
+        attempts.set(0);
+        let result: anyhow::Result<()> = client
+            .retry_cot_request("reply_final_card", || {
+                attempts.set(attempts.get() + 1);
+                std::future::ready(Err(anyhow::anyhow!("error 99991672: permission denied")))
+            })
+            .await;
+        assert!(result.is_err());
+        assert_eq!(attempts.get(), 1);
+        attempts.set(0);
+        let result: anyhow::Result<()> = client
+            .retry_cot_request("reply_final_text", || {
+                attempts.set(attempts.get() + 1);
+                std::future::ready(Err(anyhow::anyhow!("service unavailable")))
+            })
+            .await;
+        assert!(result.is_err());
+        assert_eq!(attempts.get(), super::COT_MAX_ATTEMPTS);
+    }
+
+    #[test]
+    fn native_image_payload_uses_image_key_and_keeps_files_and_folders() {
+        let (kind, body) = super::resource_message_content("img_test", "image");
+        assert_eq!(kind, "image");
+        assert_eq!(body, serde_json::json!({"image_key": "img_test"}));
+        for (file_type, expected) in [("folder", "folder"), ("stream", "file"), ("", "file")] {
+            let (kind, body) = super::resource_message_content("file_test", file_type);
+            assert_eq!(kind, expected);
+            assert_eq!(body, serde_json::json!({"file_key": "file_test"}));
+        }
+    }
+
+    #[test]
+    fn card_images_preserve_text_image_order_and_ignore_code_examples() {
+        let text = "前文\n\n![一](img_v3_first)\n\n中间\n\n![二](img_v3_second)\n\n后文";
+        let card: serde_json::Value = serde_json::from_str(&card_content(text)).unwrap();
+        let elements = card["body"]["elements"].as_array().unwrap();
+        assert_eq!(elements.len(), 5);
+        assert_eq!(elements[0]["content"], "前文\n\n");
+        assert_eq!(elements[1]["tag"], "img");
+        assert_eq!(elements[1]["img_key"], "img_v3_first");
+        assert_eq!(elements[1]["alt"]["content"], "一");
+        assert_eq!(elements[2]["content"], "\n\n中间\n\n");
+        assert_eq!(elements[3]["img_key"], "img_v3_second");
+        assert_eq!(elements[4]["content"], "\n\n后文");
+        let code = "`![x](img_v3_code)`\n\n```md\n![x](img_v3_fenced)\n```";
+        let card: serde_json::Value = serde_json::from_str(&card_content(code)).unwrap();
+        assert_eq!(card["body"]["elements"].as_array().unwrap().len(), 1);
+        assert_eq!(card["body"]["elements"][0]["content"], code);
+        let card: serde_json::Value =
+            serde_json::from_str(&card_content("![x](img_v3_only)\n")).unwrap();
+        assert_eq!(card["body"]["elements"].as_array().unwrap().len(), 1);
+        assert_eq!(card["body"]["elements"][0]["tag"], "img");
+    }
+
+    #[test]
+    fn markdown_card_preserves_input_text() {
+        let markdown = "# Update\n\n**done**";
+        let card: serde_json::Value = serde_json::from_str(&card_content(markdown)).unwrap();
+        assert_eq!(card["body"]["elements"][0]["tag"], "markdown");
+        assert_eq!(card["body"]["elements"][0]["content"], markdown);
+    }
 
     #[test]
     fn cot_retry_classifier_accepts_transient_api_failures() {
@@ -2313,6 +2850,9 @@ mod tests {
         )));
         assert!(!is_retryable_cot_error(&anyhow!(
             "create_cot error 10003: invalid parameter"
+        )));
+        assert!(!is_retryable_cot_error(&anyhow!(
+            "append_cot_events error 230001: events[3].content too long"
         )));
     }
 
@@ -2356,6 +2896,7 @@ mod tests {
             "high",
             r#"{"cmd":"cargo test"}"#,
             Some("review text"),
+            true,
         );
         let encoded = serde_json::to_string(&card).unwrap();
 
@@ -2363,11 +2904,35 @@ mod tests {
         assert!(encoded.contains(r#""approval_id":"approval-123""#));
         for decision in [
             "allow_once",
-            "allow_same_command_session",
-            "allow_risk_level_session",
+            "allow_similar_session",
             "deny",
         ] {
             assert!(encoded.contains(&format!(r#""decision":"{decision}""#)));
+        }
+        let columns = card["body"]["elements"].as_array().unwrap().last().unwrap()["columns"].as_array().unwrap();
+        assert_eq!(columns.len(), 3);
+        assert!(columns.iter().all(|c| c["elements"][0]["tag"] == "button"));
+        let strict = build_tool_approval_card("id","bash","risky","{}",None,false);
+        assert!(!strict.to_string().contains("allow_similar_session"));
+        assert!(strict.to_string().contains("有风险"));
+    }
+
+    #[test]
+    fn resolved_tool_approval_card_is_one_sentence_without_actions_or_details() {
+        for decision in [
+            "deny",
+            "allow_once",
+            "allow_similar_session",
+        ] {
+            let card = build_tool_approval_resolved_card(decision, "medium");
+            assert!(card.get("header").is_none());
+            assert_eq!(card["config"]["width_mode"], "compact");
+            let elements = card["body"]["elements"].as_array().unwrap();
+            assert_eq!(elements.len(), 1);
+            let sentence = elements[0]["content"].as_str().unwrap();
+            assert!(sentence.ends_with('。'));
+            assert!(!sentence.contains('\n'));
+            assert!(!serde_json::to_string(&card).unwrap().contains("button"));
         }
     }
 
@@ -2558,146 +3123,91 @@ pub fn build_tool_approval_card(
     risk: &str,
     args_summary: &str,
     review_text: Option<&str>,
+    allow_similar: bool,
 ) -> serde_json::Value {
-    let template = match risk {
-        "high" => "red",
-        "medium" => "yellow",
-        _ => "blue",
+    let (template, label) = match risk {
+        "safe" | "low" => ("blue", "无风险"),
+        _ => ("red", "有风险"),
     };
     let mut elements = vec![
         serde_json::json!({
             "tag": "markdown",
-            "content": format!("**Tool:** `{}`\n\n**Risk:** `{}`", tool_name, risk)
+            "content": format!("**{label}** · `{tool_name}`")
         }),
         serde_json::json!({
             "tag": "markdown",
-            "content": format!("**Arguments**\n```json\n{}\n```", args_summary)
+            "content": format!("**参数**\n```json\n{}\n```", args_summary)
         }),
     ];
     if let Some(review_text) = review_text.filter(|text| !text.trim().is_empty()) {
         elements.push(serde_json::json!({
             "tag": "markdown",
-            "content": format!("**Review**\n{}", review_text)
+            "content": format!("**审查说明**\n{}", review_text)
         }));
     }
     elements.push(serde_json::json!({
         "tag": "hr"
     }));
-    elements.push(serde_json::json!({
-        "tag": "column_set",
-        "flex_mode": "stretch",
-        "columns": [
-            {
-                "tag": "column",
-                "width": "weighted",
-                "weight": 1,
-                "elements": [{
-                    "tag": "button",
-                    "text": { "tag": "plain_text", "content": "Allow once" },
-                    "type": "primary",
-                    "behaviors": [{
-                        "type": "callback",
-                        "value": {
-                            "action": "approval_decide",
-                            "approval_id": approval_id,
-                            "decision": "allow_once"
-                        }
-                    }]
-                }]
-            },
-            {
-                "tag": "column",
-                "width": "weighted",
-                "weight": 1,
-                "elements": [{
-                    "tag": "button",
-                    "text": { "tag": "plain_text", "content": "Allow same command" },
-                    "type": "default",
-                    "behaviors": [{
-                        "type": "callback",
-                        "value": {
-                            "action": "approval_decide",
-                            "approval_id": approval_id,
-                            "decision": "allow_same_command_session"
-                        }
-                    }]
-                }]
-            },
-            {
-                "tag": "column",
-                "width": "weighted",
-                "weight": 1,
-                "elements": [{
-                    "tag": "button",
-                    "text": { "tag": "plain_text", "content": "Allow level (low/medium)" },
-                    "type": "default",
-                    "behaviors": [{
-                        "type": "callback",
-                        "value": {
-                            "action": "approval_decide",
-                            "approval_id": approval_id,
-                            "decision": "allow_risk_level_session"
-                        }
-                    }]
-                }]
-            },
-            {
-                "tag": "column",
-                "width": "weighted",
-                "weight": 1,
-                "elements": [{
-                    "tag": "button",
-                    "text": { "tag": "plain_text", "content": "Deny" },
-                    "type": "danger",
-                    "behaviors": [{
-                        "type": "callback",
-                        "value": {
-                            "action": "approval_decide",
-                            "approval_id": approval_id,
-                            "decision": "deny"
-                        }
-                    }]
-                }]
-            }
-        ]
-    }));
+    let column = |button: serde_json::Value, weight: i32| serde_json::json!({
+        "tag":"column", "width":"weighted", "weight":weight, "elements":[button]
+    });
+    let mut columns = vec![
+        column(approval_button(approval_id, "拒绝", "danger", "deny"), 1),
+        column(approval_button(approval_id, "同意", "primary", "allow_once"), 1),
+    ];
+    if allow_similar {
+        columns.push(column(approval_button(approval_id, "同意相似命令", "default", "allow_similar_session"), 2));
+    }
+    elements.push(serde_json::json!({"tag":"column_set","flex_mode":"stretch","columns":columns}));
 
     serde_json::json!({
         "schema": "2.0",
         "body": { "elements": elements },
         "header": {
-            "title": { "tag": "plain_text", "content": "Tool approval required" },
+            "title": { "tag": "plain_text", "content": "等待你的批准" },
             "template": template
         }
     })
 }
 
-pub fn build_tool_approval_resolved_card(
-    tool_name: &str,
-    risk: &str,
-    args_summary: &str,
+fn approval_button(
+    approval_id: &str,
+    label: &str,
+    style: &str,
     decision: &str,
 ) -> serde_json::Value {
-    let template = if decision == "deny" { "red" } else { "green" };
+    serde_json::json!({
+        "tag": "button",
+        "text": { "tag": "plain_text", "content": label },
+        "type": style,
+        "behaviors": [{
+            "type": "callback",
+            "value": {
+                "action": "approval_decide",
+                "approval_id": approval_id,
+                "decision": decision
+            }
+        }]
+    })
+}
+
+pub fn build_tool_approval_resolved_card(decision: &str, _risk: &str) -> serde_json::Value {
+    let sentence = match decision {
+        "deny" => "已拒绝。",
+        "allow_once" => "已同意本次操作。",
+        "allow_similar_session" => "已同意本次操作及当前会话中的相似命令。",
+        _ => "审批已结束。",
+    };
     serde_json::json!({
         "schema": "2.0",
+        "config": { "width_mode": "compact" },
         "body": {
             "elements": [
                 {
                     "tag": "markdown",
-                    "content": format!(
-                        "**Tool:** `{}`\n\n**Risk:** `{}`\n\n**Decision:** `{}`\n\n**Arguments**\n```json\n{}\n```",
-                        tool_name,
-                        risk,
-                        decision,
-                        args_summary
-                    )
+                    "content": sentence
                 }
             ]
-        },
-        "header": {
-            "title": { "tag": "plain_text", "content": "Tool approval resolved" },
-            "template": template
         }
     })
 }
@@ -2832,4 +3342,101 @@ pub fn build_user_question_resolved_card(
             "template": template
         }
     })
+}
+
+// Retain only ordinary, existing messages, stopping before the fork command.
+fn collect_forwardable_history(
+    items: &[serde_json::Value],
+    cutoff: &str,
+    ids: &mut Vec<String>,
+) -> bool {
+    for item in items {
+        let Some(id) = item["message_id"].as_str() else {
+            continue;
+        };
+        if id == cutoff {
+            return true;
+        }
+        if item["deleted"].as_bool() == Some(true)
+            || item["msg_type"].as_str() == Some("system")
+            || item["thread_id"].as_str().is_some_and(|s| !s.is_empty())
+            || item["upper_message_id"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        {
+            continue;
+        }
+        if !ids.iter().any(|seen| seen == id) {
+            ids.push(id.to_string());
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod fork_forward_tests {
+    #[test]
+    fn forward_idempotency_is_in_query_and_native_content_is_in_body() {
+        let (query, body) = super::native_forward_parameters(
+            "thread_id",
+            serde_json::json!({
+                "uuid":"fork-0", "receive_id":"omt_target", "message_id_list":["om_a", "om_b"]
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            query,
+            vec![
+                ("receive_id_type", "thread_id".to_string()),
+                ("uuid", "fork-0".to_string())
+            ]
+        );
+        assert_eq!(
+            body,
+            serde_json::json!({"receive_id":"omt_target","message_id_list":["om_a","om_b"]})
+        );
+    }
+
+    #[test]
+    fn history_selection_keeps_order_and_excludes_topics_deleted_and_post_fork_messages() {
+        let mut ids = Vec::new();
+        let page = serde_json::json!([
+            {"message_id":"a"}, {"message_id":"topic","thread_id":"omt_1"},
+            {"message_id":"deleted","deleted":true}, {"message_id":"sys","msg_type":"system"},
+            {"message_id":"child","upper_message_id":"parent"}, {"message_id":"a"}
+        ]);
+        assert!(!super::collect_forwardable_history(
+            page.as_array().unwrap(),
+            "fork",
+            &mut ids
+        ));
+        let next =
+            serde_json::json!([{"message_id":"b"},{"message_id":"fork"},{"message_id":"after"}]);
+        assert!(super::collect_forwardable_history(
+            next.as_array().unwrap(),
+            "fork",
+            &mut ids
+        ));
+        assert_eq!(ids, vec!["a", "b"]);
+    }
+}
+
+fn native_forward_parameters(
+    target_type: &str,
+    mut body: serde_json::Value,
+) -> Result<(Vec<(&'static str, String)>, serde_json::Value)> {
+    let uuid = body
+        .as_object_mut()
+        .context("invalid forward body")?
+        .remove("uuid")
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .context("missing forward idempotency key")?;
+    anyhow::ensure!(
+        !uuid.is_empty() && uuid.len() <= 50,
+        "invalid forward idempotency key"
+    );
+    Ok((
+        vec![("receive_id_type", target_type.to_string()), ("uuid", uuid)],
+        body,
+    ))
 }

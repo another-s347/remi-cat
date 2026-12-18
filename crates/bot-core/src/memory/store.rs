@@ -42,12 +42,15 @@ use crate::search_query::{tokenized_search_query, TokenizedSearchQuery};
 // ── MemoryContext ─────────────────────────────────────────────────────────────
 
 /// Loaded context for a single thread, ready for injection into the agent.
+#[derive(Clone)]
 pub struct MemoryContext {
     pub agent_md: Option<String>,
     pub soul_md: Option<String>,
     pub long_term: MemoryIndex,
     pub mid_term: MemoryIndex,
     pub short_term: Vec<Message>,
+    /// Verbatim older user text retained separately from the raw exchange window.
+    pub retained_user_inputs: Vec<Message>,
     /// Full text of the newest non-overlapping summary selected for direct
     /// context injection (mid-term preferred, long-term fallback).
     pub latest_summary: Option<String>,
@@ -55,9 +58,28 @@ pub struct MemoryContext {
     pub user_state: serde_json::Value,
 }
 
+/// An uncommitted compression result. The runtime validates the rebuilt model
+/// request before making this checkpoint visible to later requests.
+pub struct CompactionDraft {
+    pub summary: String,
+    pub covered_messages: usize,
+    pub retained_user_budget: u32,
+    pub keep_recent_raw: bool,
+    uuid: String,
+    first_message_id: String,
+    last_message_id: String,
+    ledger_len: usize,
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ThreadHistoryMessage {
     pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_message_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_platform: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sender_username: Option<String>,
     pub role: String,
     pub text: String,
     pub timestamp: Option<String>,
@@ -66,7 +88,12 @@ pub struct ThreadHistoryMessage {
     pub tool_calls: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pretty: Option<PrettyToolCall>,
+    pub forkable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fork_block_reason: Option<String>,
 }
+
+const FORK_BACKGROUND_TASKS_KEY: &str = "fork_background_tasks";
 
 // ── MemoryStore ───────────────────────────────────────────────────────────────
 
@@ -134,6 +161,66 @@ fn thread_lock(key: String) -> Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
+fn is_background_completion(message: &Message) -> bool {
+    matches!(message.role, Role::User)
+        && (message.metadata.as_ref().is_some_and(|metadata| {
+            metadata
+                .get("background_tool_task")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+        }) || message
+            .content
+            .text_content()
+            .starts_with("[Background tool task completed while this run was active]")
+            || message
+                .content
+                .text_content()
+                .starts_with("[Background tool tasks completed while this run was active]"))
+}
+
+fn message_forkability(messages: &[Message], index: usize) -> (bool, Option<String>) {
+    let Some(message) = messages.get(index) else {
+        return (false, Some("message_not_found".to_string()));
+    };
+    if !matches!(message.role, Role::Assistant)
+        || message.content.text_content().trim().is_empty()
+        || message
+            .tool_calls
+            .as_ref()
+            .is_some_and(|calls| !calls.is_empty())
+    {
+        return (false, Some("not_final_assistant_output".to_string()));
+    }
+    if let Some(count) = message
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get(FORK_BACKGROUND_TASKS_KEY))
+        .and_then(serde_json::Value::as_u64)
+    {
+        return if count == 0 {
+            (true, None)
+        } else {
+            (false, Some("background_tasks_pending".to_string()))
+        };
+    }
+
+    // Legacy histories predate the exact marker. A persisted background
+    // completion before the next user turn/final response proves that this
+    // output was not a stable branch boundary; otherwise preserve backwards
+    // compatibility and allow the structurally-final output.
+    for following in messages.iter().skip(index + 1) {
+        if is_background_completion(following) {
+            return (false, Some("legacy_background_task_completion".to_string()));
+        }
+        if matches!(following.role, Role::Assistant)
+            || (matches!(following.role, Role::User) && !is_background_completion(following))
+        {
+            break;
+        }
+    }
+    (true, None)
+}
+
 // ── Path helpers ──────────────────────────────────────────────────────────────
 
 fn sanitize_id(id: &str) -> String {
@@ -178,11 +265,14 @@ impl MemoryStore {
 
     // ── Index I/O ─────────────────────────────────────────────────────────────
 
-    async fn read_index(dir: &PathBuf) -> MemoryIndex {
+    async fn read_index_checked(dir: &PathBuf) -> Result<MemoryIndex, AgentError> {
         let path = dir.join("index.json");
         match tokio::fs::read_to_string(&path).await {
-            Ok(s) => MemoryIndex::from_json(&s),
-            Err(_) => MemoryIndex::default(),
+            Ok(s) => serde_json::from_str(&s).map_err(|err| {
+                AgentError::other(format!("invalid memory index {}: {err}", path.display()))
+            }),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(MemoryIndex::default()),
+            Err(err) => Err(AgentError::Io(format!("read {}: {err}", path.display()))),
         }
     }
 
@@ -195,22 +285,39 @@ impl MemoryStore {
 
     // ── Short-term JSONL I/O ──────────────────────────────────────────────────
 
-    async fn read_short_term(path: &PathBuf) -> Vec<Message> {
+    async fn read_short_term_checked(path: &PathBuf) -> Result<Vec<Message>, AgentError> {
         let text = match tokio::fs::read_to_string(path).await {
             Ok(t) => t,
-            Err(_) => return vec![],
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(err) => return Err(AgentError::Io(format!("read {}: {err}", path.display()))),
         };
         let blobs_dir = path
             .parent()
             .map(|p| p.join("blobs"))
             .unwrap_or_else(|| PathBuf::from("blobs"));
         let text = super::blob::restore_blobs(&text, &blobs_dir).await;
-        let msgs: Vec<Message> = text
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .filter_map(|l| serde_json::from_str(l).ok())
-            .collect();
-        msgs
+        text.lines()
+            .enumerate()
+            .filter(|(_, line)| !line.trim().is_empty())
+            .map(|(index, line)| {
+                serde_json::from_str(line).map_err(|err| {
+                    AgentError::other(format!(
+                        "invalid memory ledger {} line {}: {err}",
+                        path.display(),
+                        index + 1
+                    ))
+                })
+            })
+            .collect()
+    }
+
+    async fn read_short_term(path: &PathBuf) -> Vec<Message> {
+        Self::read_short_term_checked(path)
+            .await
+            .unwrap_or_else(|err| {
+                tracing::error!(error = %err, "memory ledger read failed");
+                Vec::new()
+            })
     }
 
     async fn write_short_term(path: &PathBuf, msgs: &[Message]) -> Result<(), AgentError> {
@@ -227,11 +334,12 @@ impl MemoryStore {
         );
         let lines: String = msgs
             .iter()
-            .filter_map(|m| {
-                let json = serde_json::to_string(m).ok();
-                tracing::debug!(role = ?m.role, has_metadata = m.metadata.is_some(), serialized_has_metadata = json.as_deref().map(|s| s.contains("\"metadata\"")).unwrap_or(false), "write_short_term: message");
-                json
+            .map(|m| {
+                serde_json::to_string(m)
+                    .map_err(|err| AgentError::other(format!("serialize memory message: {err}")))
             })
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
             .map(|l| l + "\n")
             .collect();
         let blobs_dir = path
@@ -241,9 +349,7 @@ impl MemoryStore {
         let lines = super::blob::extract_blobs(&lines, &blobs_dir)
             .await
             .map_err(|e| AgentError::Io(e.to_string()))?;
-        tokio::fs::write(path, lines)
-            .await
-            .map_err(|e| AgentError::Io(e.to_string()))
+        atomic_write(path, lines.as_bytes()).await
     }
 
     async fn append_short_term(path: &PathBuf, msgs: &[Message]) -> Result<(), AgentError> {
@@ -257,7 +363,12 @@ impl MemoryStore {
         }
         let lines = msgs
             .iter()
-            .filter_map(|message| serde_json::to_string(message).ok())
+            .map(|message| {
+                serde_json::to_string(message)
+                    .map_err(|err| AgentError::other(format!("serialize memory message: {err}")))
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
             .map(|line| line + "\n")
             .collect::<String>();
         let blobs_dir = path
@@ -281,72 +392,6 @@ impl MemoryStore {
             .map_err(|e| AgentError::Io(e.to_string()))
     }
 
-    // ── Compression: short-term → mid-term ───────────────────────────────────
-
-    /// Compress the oldest ~50 % of short-term messages into one mid-term block.
-    /// Returns the remaining (newer) short-term messages to keep.
-    async fn compress_to_mid_term(
-        &self,
-        thread_id: &str,
-        msgs: Vec<Message>,
-        desired_split: Option<usize>,
-    ) -> Result<Vec<Message>, AgentError> {
-        let desired = desired_split.unwrap_or_else(|| (msgs.len() / 2).max(1));
-        let split = safe_split_point(&msgs, desired);
-        if split == 0 {
-            return Err(AgentError::other(
-                "no protocol-safe complete exchange is eligible for compression",
-            ));
-        }
-        let (oldest, remaining) = msgs.split_at(split);
-        let oldest = oldest.to_vec();
-        let remaining = remaining.to_vec();
-
-        let new_uuid = Uuid::new_v4().to_string();
-        let mid_dir = self.mid_term_dir(thread_id);
-
-        // The ledger is the raw source of truth; no new raw archive is made.
-        let summary = self.compressor.compress(&oldest).await?;
-
-        // ── Skip empty compression results ───────────────────────────────
-        if summary.trim().is_empty() {
-            tracing::warn!(
-                "compress_to_mid_term: empty summary for {} oldest messages                  (all tool/empty after filtering), keeping raw archive without mid-term entry",
-                oldest.len(),
-            );
-            // Return the remaining (newer) messages unchanged —
-            // no empty mid-term entry is created, but the raw archive remains available.
-            return Ok(remaining);
-        }
-
-        // ── Proceed with normal compression output ───────────────────────
-        let preview = make_preview(&summary, 100);
-
-        // 3. Write summary with timestamp header.
-        tokio::fs::create_dir_all(&mid_dir)
-            .await
-            .map_err(|e| AgentError::Io(e.to_string()))?;
-        let md_path = mid_dir.join(format!("{new_uuid}.md"));
-        let ts_header = format!("<!-- created: {} -->\n\n", Utc::now().to_rfc3339());
-        let summary_with_ts = format!("{ts_header}{summary}");
-        atomic_write(&md_path, summary_with_ts.as_bytes()).await?;
-
-        // 4. Update index.
-        let mut idx = Self::read_index(&mid_dir).await;
-        idx.entries.push(MemoryEntry {
-            uuid: new_uuid,
-            created_at: Utc::now(),
-            preview,
-            first_message_id: oldest.first().map(|m| m.id.to_string()),
-            last_message_id: oldest.last().map(|m| m.id.to_string()),
-            message_count: Some(oldest.len()),
-            status: Some("committed".to_string()),
-        });
-        Self::write_index(&mid_dir, &idx).await?;
-
-        Ok(remaining)
-    }
-
     // ── Promotion: mid-term → long-term ──────────────────────────────────────
 
     /// Promote mid-term entries older than `memory_days` into a single long-term block.
@@ -354,7 +399,7 @@ impl MemoryStore {
         let mid_dir = self.mid_term_dir(thread_id);
         let long_dir = self.long_term_dir(thread_id);
 
-        let mut mid_idx = Self::read_index(&mid_dir).await;
+        let mut mid_idx = Self::read_index_checked(&mid_dir).await?;
         if mid_idx.entries.is_empty() {
             return Ok(());
         }
@@ -374,25 +419,27 @@ impl MemoryStore {
         let mut promoting_text = String::new();
         for entry in &to_promote {
             let md_path = mid_dir.join(format!("{}.md", entry.uuid));
-            if let Ok(text) = tokio::fs::read_to_string(&md_path).await {
-                if !promoting_text.is_empty() {
-                    promoting_text.push_str("\n\n---\n\n");
-                }
-                promoting_text.push_str(&text);
+            let text = tokio::fs::read_to_string(&md_path)
+                .await
+                .map_err(|err| AgentError::Io(format!("read {}: {err}", md_path.display())))?;
+            if !promoting_text.is_empty() {
+                promoting_text.push_str("\n\n---\n\n");
             }
+            promoting_text.push_str(&text);
         }
 
         // Collect ALL existing long-term summaries to merge with.
-        let lt_idx_existing = Self::read_index(&long_dir).await;
+        let lt_idx_existing = Self::read_index_checked(&long_dir).await?;
         let mut existing_long_text = String::new();
         for entry in &lt_idx_existing.entries {
             let md_path = long_dir.join(format!("{}.md", entry.uuid));
-            if let Ok(text) = tokio::fs::read_to_string(&md_path).await {
-                if !existing_long_text.is_empty() {
-                    existing_long_text.push_str("\n\n---\n\n");
-                }
-                existing_long_text.push_str(&text);
+            let text = tokio::fs::read_to_string(&md_path)
+                .await
+                .map_err(|err| AgentError::Io(format!("read {}: {err}", md_path.display())))?;
+            if !existing_long_text.is_empty() {
+                existing_long_text.push_str("\n\n---\n\n");
             }
+            existing_long_text.push_str(&text);
         }
 
         // Build compress input: existing long-term (as context) + incoming mid-term.
@@ -409,6 +456,11 @@ impl MemoryStore {
             let msgs = vec![Message::user(compress_input)];
             self.compressor.compress(&msgs).await?
         };
+        if long_summary.trim().is_empty() {
+            return Err(AgentError::other(
+                "long-term promotion compressor produced no committed summary",
+            ));
+        }
 
         let long_uuid = Uuid::new_v4().to_string();
         let preview = make_preview(&long_summary, 100);
@@ -417,38 +469,15 @@ impl MemoryStore {
             .await
             .map_err(|e| AgentError::Io(e.to_string()))?;
 
-        // Move each mid-term raw archive into long_term/raw/<long_uuid>/<orig_uuid>/.
-        for entry in &to_promote {
-            let src_raw = mid_dir.join("raw").join(&entry.uuid);
-            if src_raw.exists() {
-                let dst_raw = long_dir.join("raw").join(&long_uuid).join(&entry.uuid);
-                if let Some(p) = dst_raw.parent() {
-                    tokio::fs::create_dir_all(p)
-                        .await
-                        .map_err(|e| AgentError::Io(e.to_string()))?;
-                }
-                move_dir(&src_raw, &dst_raw).await?;
-            }
-            // Remove the mid-term summary file.
-            let _ = tokio::fs::remove_file(mid_dir.join(format!("{}.md", entry.uuid))).await;
-        }
-
-        // Remove old long-term summary files (they are merged into the new one).
-        for entry in &lt_idx_existing.entries {
-            let _ = tokio::fs::remove_file(long_dir.join(format!("{}.md", entry.uuid))).await;
-        }
-
         // Write merged long-term summary with timestamp header.
         let lt_path = long_dir.join(format!("{long_uuid}.md"));
         let ts_header = format!("<!-- created: {} -->\n\n", Utc::now().to_rfc3339());
-        tokio::fs::write(&lt_path, format!("{ts_header}{long_summary}"))
-            .await
-            .map_err(|e| AgentError::Io(e.to_string()))?;
+        atomic_write(&lt_path, format!("{ts_header}{long_summary}").as_bytes()).await?;
 
         // Replace long-term index with single new entry.
         let new_lt_idx = MemoryIndex {
             entries: vec![MemoryEntry {
-                uuid: long_uuid,
+                uuid: long_uuid.clone(),
                 created_at: Utc::now(),
                 preview,
                 first_message_id: to_promote.iter().find_map(|e| e.first_message_id.clone()),
@@ -458,6 +487,10 @@ impl MemoryStore {
                     .find_map(|e| e.last_message_id.clone()),
                 message_count: Some(to_promote.iter().filter_map(|e| e.message_count).sum()),
                 status: Some("committed".to_string()),
+                retained_user_budget: to_promote
+                    .last()
+                    .and_then(|entry| entry.retained_user_budget),
+                keep_recent_raw: to_promote.last().and_then(|entry| entry.keep_recent_raw),
             }],
         };
         Self::write_index(&long_dir, &new_lt_idx).await?;
@@ -465,6 +498,28 @@ impl MemoryStore {
         // Update mid-term index (remove promoted entries).
         mid_idx.entries = keep;
         Self::write_index(&mid_dir, &mid_idx).await?;
+
+        // Both indexes now point to committed summaries.  Clean up old files
+        // only after that point so an interrupted write cannot lose context.
+        for entry in &to_promote {
+            let src_raw = mid_dir.join("raw").join(&entry.uuid);
+            if src_raw.exists() {
+                let dst_raw = long_dir.join("raw").join(&long_uuid).join(&entry.uuid);
+                if let Some(parent) = dst_raw.parent() {
+                    if let Err(err) = tokio::fs::create_dir_all(parent).await {
+                        tracing::warn!(error = %err, "could not prepare promoted raw archive directory");
+                        continue;
+                    }
+                }
+                if let Err(err) = move_dir(&src_raw, &dst_raw).await {
+                    tracing::warn!(error = %err, "could not move promoted raw archive");
+                }
+            }
+            let _ = tokio::fs::remove_file(mid_dir.join(format!("{}.md", entry.uuid))).await;
+        }
+        for entry in &lt_idx_existing.entries {
+            let _ = tokio::fs::remove_file(long_dir.join(format!("{}.md", entry.uuid))).await;
+        }
 
         Ok(())
     }
@@ -476,6 +531,14 @@ impl MemoryStore {
     /// This also runs `maybe_promote` to age out stale mid-term entries.
     /// Promotion failures are non-fatal.
     pub async fn load_context(&self, thread_id: &str) -> Result<MemoryContext, AgentError> {
+        self.load_context_with_user_budget(thread_id, 20_000).await
+    }
+
+    pub async fn load_context_with_user_budget(
+        &self,
+        thread_id: &str,
+        user_budget: u32,
+    ) -> Result<MemoryContext, AgentError> {
         self.migrate_legacy_raw_archives(thread_id).await?;
         // Attempt promotion first; ignore errors so a failing LLM call
         // does not block the main turn.
@@ -486,17 +549,33 @@ impl MemoryStore {
             None => read_optional_file(&self.data_dir.join("Agent.md")).await,
         };
         let soul_md = read_optional_file(&self.data_dir.join("Soul.md")).await;
-        let long_term = Self::read_index(&self.long_term_dir(thread_id)).await;
-        let mid_term = Self::read_index(&self.mid_term_dir(thread_id)).await;
-        let ledger = Self::read_short_term(&self.short_term_path(thread_id)).await;
-        // Never create a visibility gap between committed summary coverage and
-        // the raw tail.  "Recent 10" is the normal direct-message window, but
-        // messages which have not yet been covered by any summary must remain
-        // directly visible until a later budget-driven compaction commits.
+        let long_term = Self::read_index_checked(&self.long_term_dir(thread_id)).await?;
+        let mid_term = Self::read_index_checked(&self.mid_term_dir(thread_id)).await?;
+        let ledger = Self::read_short_term_checked(&self.short_term_path(thread_id)).await?;
         let covered_position = last_covered_position_across_tiers(&ledger, &mid_term, &long_term);
         let uncovered_start = covered_position.map_or(0, |position| position + 1);
-        let recent_start = recent_complete_start(&ledger, 10);
-        let short_term = protocol_safe_history(&ledger[uncovered_start.min(recent_start)..]);
+        let covered_id = covered_position
+            .and_then(|position| ledger.get(position))
+            .map(|message| message.id.to_string());
+        let saved_window = mid_term
+            .entries
+            .iter()
+            .chain(long_term.entries.iter())
+            .filter(|entry| entry.status.as_deref() != Some("legacy"))
+            .filter(|entry| entry.last_message_id == covered_id)
+            .max_by_key(|entry| entry.created_at);
+        let selected_budget = saved_window.as_ref().map_or(user_budget, |window| {
+            user_budget.min(window.retained_user_budget.unwrap_or(20_000))
+        });
+        let keep_recent_raw = saved_window
+            .as_ref()
+            .is_none_or(|window| window.keep_recent_raw.unwrap_or(true));
+        let (short_term, retained_user_inputs) = visible_ledger_messages(
+            &ledger,
+            covered_position,
+            selected_budget.min(20_000),
+            keep_recent_raw,
+        );
         let uncovered_tokens = estimate_memory_message_tokens(&ledger[uncovered_start..]);
         short_term_token_counts()
             .lock()
@@ -512,9 +591,12 @@ impl MemoryStore {
                 } else {
                     self.long_term_dir(thread_id)
                 };
-                tokio::fs::read_to_string(dir.join(format!("{}.md", entry.uuid)))
-                    .await
-                    .ok()
+                let path = dir.join(format!("{}.md", entry.uuid));
+                Some(
+                    tokio::fs::read_to_string(&path)
+                        .await
+                        .map_err(|err| AgentError::Io(format!("read {}: {err}", path.display())))?,
+                )
             }
             None => None,
         };
@@ -524,6 +606,7 @@ impl MemoryStore {
             long_term,
             mid_term,
             short_term,
+            retained_user_inputs,
             latest_summary,
             user_state,
         })
@@ -549,7 +632,7 @@ impl MemoryStore {
             return Ok(());
         }
         let short_path = self.short_term_path(thread_id);
-        let mut merged = Self::read_short_term(&short_path).await;
+        let mut merged = Self::read_short_term_checked(&short_path).await?;
         let mut ids = merged
             .iter()
             .map(|m| m.id.to_string())
@@ -572,7 +655,7 @@ impl MemoryStore {
         }
         merged.sort_by_key(message_timestamp);
         Self::write_short_term(&short_path, &merged).await?;
-        let reparsed = Self::read_short_term(&short_path).await;
+        let reparsed = Self::read_short_term_checked(&short_path).await?;
         if reparsed.len() != merged.len() {
             return Err(AgentError::Io(
                 "legacy raw migration verification failed".to_string(),
@@ -591,11 +674,15 @@ impl MemoryStore {
     pub async fn thread_history(&self, thread_id: &str) -> Vec<ThreadHistoryMessage> {
         let mut tool_calls =
             std::collections::HashMap::<String, (String, serde_json::Value)>::new();
-        Self::read_short_term(&self.short_term_path(thread_id))
-            .await
+        let messages = Self::read_short_term(&self.short_term_path(thread_id)).await;
+        let forkability = (0..messages.len())
+            .map(|index| message_forkability(&messages, index))
+            .collect::<Vec<_>>();
+        messages
             .into_iter()
-            .filter(|message| !matches!(message.role, Role::System))
-            .map(|message| {
+            .enumerate()
+            .filter(|(_, message)| !matches!(message.role, Role::System))
+            .map(|(index, message)| {
                 if let Some(calls) = &message.tool_calls {
                     for call in calls {
                         let args = serde_json::from_str(&call.function.arguments)
@@ -622,8 +709,15 @@ impl MemoryStore {
                     }),
                     _ => None,
                 };
+                let metadata_string = |key| message.metadata.as_ref()
+                    .and_then(|metadata| metadata.get(key))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
                 ThreadHistoryMessage {
                     id: message.id.0,
+                    source_message_id: metadata_string("message_id"),
+                    source_platform: metadata_string("platform"),
+                    sender_username: metadata_string("sender_username"),
                     role: match message.role {
                         Role::System => "system",
                         Role::User
@@ -667,6 +761,8 @@ impl MemoryStore {
                         .tool_calls
                         .and_then(|calls| serde_json::to_value(calls).ok()),
                     pretty,
+                    forkable: forkability[index].0,
+                    fork_block_reason: forkability[index].1.clone(),
                 }
             })
             .collect()
@@ -700,6 +796,71 @@ impl MemoryStore {
             Err(err) => return Err(AgentError::Io(err.to_string())),
         }
         copy_dir_all(source, target).await
+    }
+
+    /// Copy one stable conversation prefix into a fresh thread. Derived
+    /// summaries and thread state are intentionally discarded because they
+    /// may contain information created after the selected message.
+    pub async fn fork_thread_at(
+        &self,
+        source_thread_id: &str,
+        target_thread_id: &str,
+        message_id: &str,
+    ) -> Result<(), AgentError> {
+        if source_thread_id == target_thread_id {
+            return Err(AgentError::other("cannot fork a thread onto itself"));
+        }
+        let source_lock = thread_lock(self.token_cache_key(source_thread_id));
+        let target_lock = thread_lock(self.token_cache_key(target_thread_id));
+        let (_source_guard, _target_guard) = if source_thread_id <= target_thread_id {
+            (source_lock.lock().await, target_lock.lock().await)
+        } else {
+            let target_guard = target_lock.lock().await;
+            let source_guard = source_lock.lock().await;
+            (source_guard, target_guard)
+        };
+        let messages = Self::read_short_term(&self.short_term_path(source_thread_id)).await;
+        let index = messages
+            .iter()
+            .position(|message| message.id.0 == message_id)
+            .ok_or_else(|| AgentError::other("fork message was not found"))?;
+        let (forkable, reason) = message_forkability(&messages, index);
+        if !forkable {
+            return Err(AgentError::other(format!(
+                "message is not a forkable final output: {}",
+                reason.unwrap_or_else(|| "unknown reason".to_string())
+            )));
+        }
+
+        let source = self.thread_dir(source_thread_id);
+        let target = self.thread_dir(target_thread_id);
+        match tokio::fs::remove_dir_all(&target).await {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(AgentError::Io(err.to_string())),
+        }
+        if tokio::fs::metadata(&source).await.is_ok() {
+            copy_dir_all(source, target.clone()).await?;
+        }
+        Self::write_short_term(&self.short_term_path(target_thread_id), &messages[..=index])
+            .await?;
+        for path in [
+            self.mid_term_dir(target_thread_id),
+            self.long_term_dir(target_thread_id),
+        ] {
+            match tokio::fs::remove_dir_all(path).await {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(AgentError::Io(err.to_string())),
+            }
+        }
+        match tokio::fs::remove_file(self.user_state_path(target_thread_id)).await {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(AgentError::Io(err.to_string())),
+        }
+        remove_thread_caches(&self.token_cache_key(target_thread_id));
+        Ok(())
     }
 
     /// Append new messages from a turn to short-term storage.
@@ -757,44 +918,197 @@ impl MemoryStore {
     /// The ledger remains append-only; the returned count is newly covered raw
     /// messages. Recent raw messages are retained whenever a safe boundary exists.
     pub async fn compact_for_request(&self, thread_id: &str) -> Result<usize, AgentError> {
+        self.compact_for_request_with_compressor(thread_id, &self.compressor)
+            .await
+    }
+
+    pub async fn compact_for_request_with_compressor(
+        &self,
+        thread_id: &str,
+        compressor: &LlmCompressor,
+    ) -> Result<usize, AgentError> {
+        let draft = self.prepare_compaction(thread_id, compressor).await?;
+        self.commit_compaction(thread_id, draft).await
+    }
+
+    pub async fn prepare_compaction(
+        &self,
+        thread_id: &str,
+        compressor: &LlmCompressor,
+    ) -> Result<CompactionDraft, AgentError> {
+        self.prepare_compaction_with_recent(thread_id, compressor, false)
+            .await
+    }
+
+    async fn prepare_compaction_with_recent(
+        &self,
+        thread_id: &str,
+        compressor: &LlmCompressor,
+        preserve_recent: bool,
+    ) -> Result<CompactionDraft, AgentError> {
         let lock = thread_lock(self.token_cache_key(thread_id));
         let _guard = lock.lock().await;
-        let ledger = Self::read_short_term(&self.short_term_path(thread_id)).await;
-        let mid_idx = Self::read_index(&self.mid_term_dir(thread_id)).await;
-        let long_idx = Self::read_index(&self.long_term_dir(thread_id)).await;
+        let ledger = Self::read_short_term_checked(&self.short_term_path(thread_id)).await?;
+        let mid_idx = Self::read_index_checked(&self.mid_term_dir(thread_id)).await?;
+        let long_idx = Self::read_index_checked(&self.long_term_dir(thread_id)).await?;
         let start = last_covered_position_across_tiers(&ledger, &mid_idx, &long_idx)
             .map_or(0, |position| position + 1);
-        let active = ledger[start..].to_vec();
-        let keep_start = recent_complete_start(&active, 10);
-        let desired = if keep_start > 0 {
-            keep_start
+        let end = if preserve_recent {
+            start + recent_complete_start(&ledger[start..], 10)
         } else {
-            safe_split_point(&active, (active.len() / 2).max(1))
+            ledger.len()
         };
-        let desired = (1..=desired)
-            .rev()
-            .find(|&end| {
-                end < active.len()
-                    && matches!(active[end].role, Role::User | Role::System)
-                    && tool_protocol_closed(&active[..end])
-                    && self.compressor.input_fits(&active[..end])
-            })
-            .or_else(|| {
-                (desired == active.len()
-                    && tool_protocol_closed(&active)
-                    && self.compressor.input_fits(&active))
-                .then_some(desired)
-            })
-            .unwrap_or(0);
-        if desired == 0 || active.len() <= 1 {
+        let active = &ledger[start..end];
+        if active.is_empty() && preserve_recent {
             return Err(AgentError::other(
-                "no old complete exchange fits the compressor context while retaining the latest exchange",
+                "no uncovered history remains eligible for compression",
             ));
         }
-        let remaining = self
-            .compress_to_mid_term(thread_id, active.clone(), Some(desired))
-            .await?;
-        Ok(active.len().saturating_sub(remaining.len()))
+        let mid_dir = self.mid_term_dir(thread_id);
+        let long_dir = self.long_term_dir(thread_id);
+        let previous = mid_idx
+            .entries
+            .last()
+            .map(|e| (&mid_dir, e))
+            .or_else(|| long_idx.entries.last().map(|e| (&long_dir, e)));
+        let previous_summary = if let Some((dir, entry)) = previous {
+            tokio::fs::read_to_string(dir.join(format!("{}.md", entry.uuid)))
+                .await
+                .map_err(|err| AgentError::Io(err.to_string()))?
+        } else {
+            String::new()
+        };
+        let source = compressor.input_content(active);
+        let summary = if active.is_empty() {
+            if previous_summary.trim().is_empty() {
+                return Err(AgentError::other(
+                    "no uncovered history or summary remains eligible for compression",
+                ));
+            }
+            let value = fold_compression_source(compressor, "", &previous_summary).await?;
+            if crate::estimate_model_input_tokens(&value)
+                >= crate::estimate_model_input_tokens(&previous_summary)
+            {
+                return Err(AgentError::other("existing summary did not shrink"));
+            }
+            value
+        } else {
+            if crate::token_usage::estimate_content_tokens(&source) == 0 {
+                return Err(AgentError::other(
+                    "uncovered history has no text to summarize",
+                ));
+            }
+            fold_compression_content(compressor, &previous_summary, source).await?
+        };
+        let covered_id = ledger
+            .get(start.saturating_sub(1))
+            .map(|message| message.id.to_string());
+        Ok(CompactionDraft {
+            summary,
+            covered_messages: active.len(),
+            retained_user_budget: 20_000,
+            keep_recent_raw: true,
+            uuid: Uuid::new_v4().to_string(),
+            first_message_id: active
+                .first()
+                .map(|message| message.id.to_string())
+                .or_else(|| covered_id.clone())
+                .expect("a previous summary covers a ledger message"),
+            last_message_id: active
+                .last()
+                .map(|message| message.id.to_string())
+                .or(covered_id)
+                .expect("a previous summary covers a ledger message"),
+            ledger_len: ledger.len(),
+        })
+    }
+
+    pub async fn preview_compaction_context(
+        &self,
+        thread_id: &str,
+        draft: &CompactionDraft,
+        user_budget: u32,
+    ) -> Result<MemoryContext, AgentError> {
+        let mut context = self.load_context(thread_id).await?;
+        let ledger = Self::read_short_term_checked(&self.short_term_path(thread_id)).await?;
+        let covered = ledger
+            .iter()
+            .position(|message| message.id.to_string() == draft.last_message_id)
+            .ok_or_else(|| {
+                AgentError::other("compression draft coverage is no longer in the ledger")
+            })?;
+        let (short_term, retained_user_inputs) = visible_ledger_messages(
+            &ledger,
+            Some(covered),
+            user_budget.min(draft.retained_user_budget).min(20_000),
+            draft.keep_recent_raw,
+        );
+        context.short_term = short_term;
+        context.retained_user_inputs = retained_user_inputs;
+        context.latest_summary = Some(draft.summary.clone());
+        context.mid_term.entries.push(MemoryEntry {
+            uuid: draft.uuid.clone(),
+            created_at: Utc::now(),
+            preview: make_preview(&draft.summary, 100),
+            first_message_id: Some(draft.first_message_id.clone()),
+            last_message_id: Some(draft.last_message_id.clone()),
+            message_count: Some(draft.covered_messages),
+            status: Some("pending".to_string()),
+            retained_user_budget: Some(draft.retained_user_budget),
+            keep_recent_raw: Some(draft.keep_recent_raw),
+        });
+        Ok(context)
+    }
+
+    pub async fn commit_compaction(
+        &self,
+        thread_id: &str,
+        draft: CompactionDraft,
+    ) -> Result<usize, AgentError> {
+        let lock = thread_lock(self.token_cache_key(thread_id));
+        let _guard = lock.lock().await;
+        let ledger = Self::read_short_term_checked(&self.short_term_path(thread_id)).await?;
+        let mut mid_idx = Self::read_index_checked(&self.mid_term_dir(thread_id)).await?;
+        let long_idx = Self::read_index_checked(&self.long_term_dir(thread_id)).await?;
+        let start = last_covered_position_across_tiers(&ledger, &mid_idx, &long_idx)
+            .map_or(0, |position| position + 1);
+        let coverage_unchanged = if draft.covered_messages == 0 {
+            ledger
+                .get(start.saturating_sub(1))
+                .map(|m| m.id.to_string())
+                == Some(draft.last_message_id.clone())
+        } else {
+            ledger.get(start).map(|m| m.id.to_string()) == Some(draft.first_message_id.clone())
+                && ledger
+                    .get(start + draft.covered_messages - 1)
+                    .map(|m| m.id.to_string())
+                    == Some(draft.last_message_id.clone())
+        };
+        if ledger.len() != draft.ledger_len || !coverage_unchanged {
+            return Err(AgentError::other(
+                "compression draft is stale; coverage was not committed",
+            ));
+        }
+        let uuid = draft.uuid.clone();
+        let dir = self.mid_term_dir(thread_id);
+        tokio::fs::create_dir_all(&dir)
+            .await
+            .map_err(|e| AgentError::Io(e.to_string()))?;
+        atomic_write(&dir.join(format!("{uuid}.md")), draft.summary.as_bytes()).await?;
+        mid_idx.entries.push(MemoryEntry {
+            uuid,
+            created_at: Utc::now(),
+            preview: make_preview(&draft.summary, 100),
+            first_message_id: Some(draft.first_message_id),
+            last_message_id: Some(draft.last_message_id),
+            message_count: Some(draft.covered_messages),
+            status: Some("committed".to_string()),
+            retained_user_budget: Some(draft.retained_user_budget),
+            keep_recent_raw: Some(draft.keep_recent_raw),
+        });
+        Self::write_index(&dir, &mid_idx).await?;
+        remove_thread_caches(&self.token_cache_key(thread_id));
+        Ok(draft.covered_messages)
     }
 
     /// Persist tool-managed user_state (todos, etc.) to disk.
@@ -840,6 +1154,60 @@ impl MemoryStore {
             .await
     }
 
+    /// Commit a summary authored by the running agent. The append-only ledger
+    /// remains intact; the summary covers every ledger message that predates
+    /// the active run and replaces the current mid-term summary.
+    pub async fn commit_agent_summary(
+        &self,
+        thread_id: &str,
+        summary: &str,
+    ) -> Result<usize, AgentError> {
+        if summary.trim().is_empty() {
+            return Err(AgentError::other("agent context summary must not be empty"));
+        }
+        let lock = thread_lock(self.token_cache_key(thread_id));
+        let _guard = lock.lock().await;
+        let ledger = Self::read_short_term_checked(&self.short_term_path(thread_id)).await?;
+        if ledger.is_empty() {
+            return Ok(0);
+        }
+
+        let mid_dir = self.mid_term_dir(thread_id);
+        let old_index = Self::read_index_checked(&mid_dir).await?;
+        let uuid = Uuid::new_v4().to_string();
+        tokio::fs::create_dir_all(&mid_dir)
+            .await
+            .map_err(|error| AgentError::Io(error.to_string()))?;
+        let body = format!(
+            "<!-- created: {} -->\n\n{}",
+            Utc::now().to_rfc3339(),
+            summary.trim()
+        );
+        atomic_write(&mid_dir.join(format!("{uuid}.md")), body.as_bytes()).await?;
+
+        let index = MemoryIndex {
+            entries: vec![MemoryEntry {
+                uuid: uuid.clone(),
+                created_at: Utc::now(),
+                preview: make_preview(summary.trim(), 100),
+                first_message_id: ledger.first().map(|message| message.id.to_string()),
+                last_message_id: ledger.last().map(|message| message.id.to_string()),
+                message_count: Some(ledger.len()),
+                status: Some("committed".to_string()),
+                retained_user_budget: None,
+                keep_recent_raw: None,
+            }],
+        };
+        Self::write_index(&mid_dir, &index).await?;
+        for entry in old_index.entries {
+            if entry.uuid != uuid {
+                let _ = tokio::fs::remove_file(mid_dir.join(format!("{}.md", entry.uuid))).await;
+            }
+        }
+        remove_thread_caches(&self.token_cache_key(thread_id));
+        Ok(ledger.len())
+    }
+
     /// Compact using the model selected for the active session rather than
     /// the process-wide default compressor.
     pub async fn compact_now_with_compressor(
@@ -847,94 +1215,38 @@ impl MemoryStore {
         thread_id: &str,
         compressor: &LlmCompressor,
     ) -> Result<usize, AgentError> {
-        let lock = thread_lock(self.token_cache_key(thread_id));
-        let _guard = lock.lock().await;
-        let short_path = self.short_term_path(thread_id);
-        let mid_dir = self.mid_term_dir(thread_id);
-
-        let ledger = Self::read_short_term(&short_path).await;
-        let mid_idx = Self::read_index(&mid_dir).await;
-        let start = last_covered_position(&ledger, &mid_idx).map_or(0, |i| i + 1);
-        let uncovered = &ledger[start..];
-        let keep_start = recent_complete_start(uncovered, 10);
-        let short_msgs = uncovered[..keep_start].to_vec();
-        let short_count = short_msgs.len();
-
-        // ── Collect existing mid-term summary texts ───────────────────────
-        let mut combined_text = String::new();
-        for entry in &mid_idx.entries {
-            let md_path = mid_dir.join(format!("{}.md", entry.uuid));
-            if let Ok(text) = tokio::fs::read_to_string(&md_path).await {
-                if !combined_text.is_empty() {
-                    combined_text.push_str("\n\n---\n\n");
-                }
-                combined_text.push_str(&text);
-            }
+        let mut draft = match self
+            .prepare_compaction_with_recent(thread_id, compressor, true)
+            .await
+        {
+            Ok(draft) => draft,
+            Err(err) if err.to_string().contains("no uncovered history") => return Ok(0),
+            Err(err) => return Err(err),
+        };
+        let before = self.load_context(thread_id).await?;
+        let mut after = self
+            .preview_compaction_context(thread_id, &draft, 20_000)
+            .await?;
+        let tokens = |context: &MemoryContext| -> u32 {
+            super::build_injected_history(context)
+                .iter()
+                .map(|message| crate::token_usage::estimate_content_tokens(&message.content))
+                .sum()
+        };
+        while tokens(&after) >= tokens(&before) && !after.retained_user_inputs.is_empty() {
+            after.retained_user_inputs.remove(0);
+            draft.retained_user_budget = after
+                .retained_user_inputs
+                .iter()
+                .map(|message| crate::token_usage::estimate_content_tokens(&message.content))
+                .sum();
         }
-
-        if short_count == 0 {
-            return Ok(0);
-        }
-
-        // ── Build input: existing mid-term summaries (as a system context)
-        //    followed by the short-term messages ────────────────────────────
-        let mut compress_msgs: Vec<remi_agentloop::prelude::Message> = Vec::new();
-        if !combined_text.is_empty() {
-            compress_msgs.push(remi_agentloop::prelude::Message::system(format!(
-                "[已有中期记忆摘要]\n{combined_text}"
-            )));
-        }
-        compress_msgs.extend(short_msgs.iter().cloned());
-
-        let new_uuid = Uuid::new_v4().to_string();
-
-        // ── Compress ──────────────────────────────────────────────────────
-        let summary = compressor.compress(&compress_msgs).await?;
-
-        // ── Skip empty compression results ───────────────────────────────
-        if summary.trim().is_empty() {
-            tracing::warn!(
-                "compact_now: empty summary for {} messages ({} short-term + {} mid-term context),                  keeping raw archive without mid-term entry",
-                compress_msgs.len(),
-                short_msgs.len(),
-                if combined_text.is_empty() { 0 } else { 1 },
-            );
+        if tokens(&after) >= tokens(&before) {
             return Err(AgentError::other(
-                "compact_now: compressor returned an invalid empty summary",
+                "manual compaction did not reduce the injected context; coverage was not committed",
             ));
         }
-
-        // ── Proceed with normal compression output ───────────────────────
-        let preview = make_preview(&summary, 100);
-
-        // ── Write new summary ─────────────────────────────────────────────
-        tokio::fs::create_dir_all(&mid_dir)
-            .await
-            .map_err(|e| AgentError::Io(e.to_string()))?;
-        let md_path = mid_dir.join(format!("{new_uuid}.md"));
-        let ts_header = format!("<!-- created: {} -->\n\n", Utc::now().to_rfc3339());
-        atomic_write(&md_path, format!("{ts_header}{summary}").as_bytes()).await?;
-
-        // ── Remove old mid-term .md files ─────────────────────────────────
-        for entry in &mid_idx.entries {
-            let _ = tokio::fs::remove_file(mid_dir.join(format!("{}.md", entry.uuid))).await;
-        }
-
-        // ── Replace mid-term index with single new entry ──────────────────
-        let new_idx = super::tier::MemoryIndex {
-            entries: vec![MemoryEntry {
-                uuid: new_uuid,
-                created_at: Utc::now(),
-                preview,
-                first_message_id: short_msgs.first().map(|m| m.id.to_string()),
-                last_message_id: short_msgs.last().map(|m| m.id.to_string()),
-                message_count: Some(short_msgs.len()),
-                status: Some("committed".to_string()),
-            }],
-        };
-        Self::write_index(&mid_dir, &new_idx).await?;
-
-        Ok(short_count)
+        self.commit_compaction(thread_id, draft).await
     }
 
     /// Clear conversational history for a thread while preserving tool-managed
@@ -983,8 +1295,8 @@ impl MemoryStore {
                 return Ok(Some(text));
             }
         }
-        if let Some(message) = Self::read_short_term(&self.short_term_path(thread_id))
-            .await
+        if let Some(message) = Self::read_short_term_checked(&self.short_term_path(thread_id))
+            .await?
             .into_iter()
             .find(|message| message.id.to_string() == uuid)
         {
@@ -1132,7 +1444,17 @@ impl MemoryStore {
         query: &TokenizedSearchQuery,
         results: &mut Vec<MemoryRecallResult>,
     ) -> Result<(), AgentError> {
-        for msg in Self::read_short_term(&self.short_term_path(thread_id)).await {
+        let messages = Self::read_short_term_checked(&self.short_term_path(thread_id)).await?;
+        let excluded_tool_results = recursive_memory_search_result_ids(&messages);
+        for msg in messages {
+            if msg.role == Role::Tool
+                && msg
+                    .tool_call_id
+                    .as_ref()
+                    .is_some_and(|id| excluded_tool_results.contains(id))
+            {
+                continue;
+            }
             let text = msg.content.text_content();
             let score = match_score(&text, query);
             if score == 0 {
@@ -1163,7 +1485,7 @@ impl MemoryStore {
             "long_term" => ("long_term", self.long_term_dir(thread_id)),
             _ => return Ok(()),
         };
-        let idx = Self::read_index(&dir).await;
+        let idx = Self::read_index_checked(&dir).await?;
         for entry in idx.entries {
             let path = dir.join(format!("{}.md", entry.uuid));
             let text = match tokio::fs::read_to_string(&path).await {
@@ -1186,6 +1508,35 @@ impl MemoryStore {
         }
         Ok(())
     }
+}
+
+/// Tool results from memory retrieval must not become retrieval candidates
+/// themselves. Otherwise each recall can embed the previous recall payload,
+/// causing recursive growth and eventually outranking the original memory.
+fn recursive_memory_search_result_ids(messages: &[Message]) -> HashSet<String> {
+    messages
+        .iter()
+        .filter_map(|message| message.tool_calls.as_ref())
+        .flatten()
+        .filter(|call| {
+            if call.function.name == "memory__recall" {
+                return true;
+            }
+            if call.function.name != "search" {
+                return false;
+            }
+            serde_json::from_str::<serde_json::Value>(&call.function.arguments)
+                .ok()
+                .and_then(|arguments| {
+                    arguments
+                        .get("scope")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                })
+                .is_some_and(|scope| scope.eq_ignore_ascii_case("memory"))
+        })
+        .map(|call| call.id.clone())
+        .collect()
 }
 
 fn tool_elapsed_ms(message: &Message) -> Option<u64> {
@@ -1244,6 +1595,148 @@ fn recent_complete_start(messages: &[Message], max_messages: usize) -> usize {
         .unwrap_or(0)
 }
 
+fn visible_ledger_messages(
+    ledger: &[Message],
+    covered_position: Option<usize>,
+    user_budget: u32,
+    keep_recent_raw: bool,
+) -> (Vec<Message>, Vec<Message>) {
+    let uncovered_start = covered_position.map_or(0, |position| position + 1);
+    // The injected suffix can neutralize orphaned tool traffic locally, so it
+    // only needs a user/system opening. Do not use the full-ledger protocol
+    // closure scan here: an old missing tool result would turn its zero
+    // fallback into a replay of all covered raw history.
+    let recent_start = (ledger.len().saturating_sub(10)..ledger.len())
+        .find(|&index| matches!(ledger[index].role, Role::User | Role::System))
+        .unwrap_or(ledger.len());
+    let raw_start = if keep_recent_raw && covered_position.is_some() {
+        uncovered_start.min(recent_start)
+    } else {
+        uncovered_start
+    };
+    let short_term = protocol_safe_history(&ledger[raw_start..]);
+    let mut retained_user_inputs = Vec::new();
+    let mut used = 0_u32;
+    for message in ledger[..raw_start]
+        .iter()
+        .rev()
+        .filter(|m| m.role == Role::User)
+    {
+        let tokens = crate::token_usage::estimate_content_tokens(&message.content);
+        if used.saturating_add(tokens) > user_budget {
+            break;
+        }
+        retained_user_inputs.push(message.clone());
+        used = used.saturating_add(tokens);
+    }
+    retained_user_inputs.reverse();
+    (short_term, retained_user_inputs)
+}
+
+async fn fold_compression_source(
+    compressor: &LlmCompressor,
+    previous_summary: &str,
+    source: &str,
+) -> Result<String, AgentError> {
+    fold_compression_content(
+        compressor,
+        previous_summary,
+        remi_agentloop::prelude::Content::text(source),
+    )
+    .await
+}
+
+async fn fold_compression_content(
+    compressor: &LlmCompressor,
+    previous_summary: &str,
+    source: remi_agentloop::prelude::Content,
+) -> Result<String, AgentError> {
+    use remi_agentloop::prelude::{Content, ContentPart};
+    // Only text may be split. Each image remains an intact typed content part;
+    // never split or tokenize its URL/base64 transport representation.
+    let mut pending: std::collections::VecDeque<_> = match source {
+        Content::Text(text) => vec![ContentPart::text(text)].into(),
+        Content::Parts(parts) => parts.into(),
+    };
+    let mut summary = previous_summary.to_string();
+    let mut reductions = 0_u8;
+    while !pending.is_empty() {
+        let prefix = if summary.is_empty() {
+            String::new()
+        } else {
+            format!("[Previous committed summary]\n{summary}\n\n[New source]\n")
+        };
+        let mut chunk = vec![ContentPart::text(prefix)];
+        let mut consumed = false;
+        while let Some(part) = pending.front() {
+            let mut candidate = chunk.clone();
+            candidate.push(part.clone());
+            if compressor.input_content_fits(&Content::parts(candidate)) {
+                chunk.push(pending.pop_front().unwrap());
+                consumed = true;
+                continue;
+            }
+            if let ContentPart::Text { text } = part {
+                let boundaries = text
+                    .char_indices()
+                    .map(|(i, _)| i)
+                    .chain(std::iter::once(text.len()))
+                    .collect::<Vec<_>>();
+                let (mut low, mut high, mut fitted) =
+                    (1_usize, boundaries.len().saturating_sub(1), 0);
+                while low <= high {
+                    let middle = low + (high - low) / 2;
+                    let mut candidate = chunk.clone();
+                    candidate.push(ContentPart::text(&text[..boundaries[middle]]));
+                    if compressor.input_content_fits(&Content::parts(candidate)) {
+                        fitted = boundaries[middle];
+                        low = middle + 1;
+                    } else {
+                        high = middle.saturating_sub(1);
+                    }
+                }
+                if fitted > 0 {
+                    chunk.push(ContentPart::text(&text[..fitted]));
+                    let remainder = text[fitted..].to_string();
+                    pending.pop_front();
+                    if !remainder.is_empty() {
+                        pending.push_front(ContentPart::text(remainder));
+                    }
+                    consumed = true;
+                }
+            }
+            break;
+        }
+        if !consumed {
+            if summary.is_empty() || reductions >= 8 {
+                return Err(AgentError::other("compression source part cannot fit the model context; coverage was not committed"));
+            }
+            let reduced = compressor.compress_text(&summary).await?;
+            if crate::estimate_model_input_tokens(&reduced)
+                >= crate::estimate_model_input_tokens(&summary)
+            {
+                return Err(AgentError::other(
+                    "compression summary cannot be reduced enough to admit more source",
+                ));
+            }
+            summary = reduced;
+            reductions += 1;
+            continue;
+        }
+        reductions = 0;
+        let input = Content::parts(chunk);
+        let input_tokens = crate::token_usage::estimate_content_tokens(&input);
+        let next = compressor.compress_content(input).await?;
+        if crate::estimate_model_input_tokens(&next) >= input_tokens {
+            return Err(AgentError::other(
+                "compressor output did not reduce its input",
+            ));
+        }
+        summary = next;
+    }
+    Ok(summary)
+}
+
 fn tool_protocol_closed(messages: &[Message]) -> bool {
     let calls = messages
         .iter()
@@ -1265,7 +1758,7 @@ fn tool_protocol_closed(messages: &[Message]) -> bool {
 /// results. Interrupted turns and legacy compression boundaries can leave a
 /// partial chain in durable history. Preserve that evidence as a protocol-
 /// neutral system record instead of repeatedly sending an invalid sequence.
-fn protocol_safe_history(messages: &[Message]) -> Vec<Message> {
+pub(crate) fn protocol_safe_history(messages: &[Message]) -> Vec<Message> {
     let mut safe = Vec::with_capacity(messages.len());
     let mut i = 0;
     while i < messages.len() {
@@ -1616,36 +2109,6 @@ fn copy_dir_all(
     })
 }
 
-/// Find a safe split point for compressing short-term messages.
-///
-/// Starting near `desired`, prefers the next `User` or `System` message after
-/// the midpoint, then falls back to an earlier boundary.  This guarantees the
-/// "remaining" half always starts at a clean exchange boundary and never begins
-/// with an orphaned `Tool` result (which would cause the API to reject the
-/// history with "tool_call_id not found").
-fn safe_split_point(msgs: &[Message], desired: usize) -> usize {
-    if msgs.len() <= 1 {
-        return msgs.len();
-    }
-    let desired = desired.clamp(1, msgs.len().saturating_sub(1));
-
-    for i in desired..msgs.len() {
-        if matches!(msgs[i].role, Role::User | Role::System) && tool_protocol_closed(&msgs[..i]) {
-            return i;
-        }
-    }
-    for i in (1..desired).rev() {
-        if matches!(msgs[i].role, Role::User | Role::System) && tool_protocol_closed(&msgs[..i]) {
-            return i;
-        }
-    }
-
-    // Compact everything only when the whole range is closed. An interrupted
-    // tool exchange must remain raw until its result arrives (or be neutralized
-    // by protocol_safe_history when building model context).
-    usize::from(tool_protocol_closed(msgs)) * msgs.len()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1692,6 +2155,8 @@ mod tests {
             last_message_id: Some(last_message_id),
             message_count: None,
             status: Some("committed".to_string()),
+            retained_user_budget: None,
+            keep_recent_raw: None,
         };
         let mid = MemoryIndex {
             entries: vec![entry(messages[0].id.to_string())],
@@ -1704,6 +2169,95 @@ mod tests {
             last_covered_position_across_tiers(&messages, &mid, &long),
             Some(1)
         );
+    }
+
+    #[test]
+    fn covered_history_does_not_reenter_when_recent_tool_chain_is_incomplete() {
+        let mut messages = (0..170)
+            .map(|index| {
+                if index % 2 == 0 {
+                    Message::user(format!("exact original user input {index}"))
+                } else {
+                    Message::assistant(format!("answer {index}"))
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut incomplete = Message::assistant("unfinished tool call");
+        incomplete.tool_calls = Some(vec![ToolCallMessage {
+            id: "missing-result".to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: "lookup".to_string(),
+                arguments: "{}".to_string(),
+            },
+        }]);
+        messages.push(incomplete);
+        for index in 171..186 {
+            messages.push(Message::user(format!("exact original user input {index}")));
+        }
+        assert_eq!(messages.len(), 186);
+        assert_eq!(recent_complete_start(&messages, 10), 0);
+        let (after_first, _) = visible_ledger_messages(&messages, Some(0), 20_000, true);
+        let (after_second, _) = visible_ledger_messages(&messages, Some(26), 20_000, true);
+        assert_eq!(after_first.len(), 185);
+        assert_eq!(after_second.len(), 159);
+        let (recent_only, _) = visible_ledger_messages(&messages, Some(185), 20_000, true);
+        assert_eq!(recent_only.len(), 10);
+        let (fully_covered, retained_users) =
+            visible_ledger_messages(&messages, Some(185), 20_000, false);
+        assert!(fully_covered.is_empty());
+        assert_eq!(
+            retained_users.last().unwrap().content.text_content(),
+            "exact original user input 185"
+        );
+    }
+
+    #[tokio::test]
+    async fn committed_context_window_survives_reload_without_reinjecting_covered_raw() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = test_store(tmp.path().to_path_buf());
+        let thread = "window-checkpoint-restart";
+        let messages = (0..20)
+            .map(|index| {
+                if index % 2 == 0 {
+                    Message::user(format!("original input {index}"))
+                } else {
+                    Message::assistant(format!("answer {index}"))
+                }
+            })
+            .collect::<Vec<_>>();
+        MemoryStore::append_short_term(&store.short_term_path(thread), &messages)
+            .await
+            .unwrap();
+        let mid_dir = store.mid_term_dir(thread);
+        tokio::fs::create_dir_all(&mid_dir).await.unwrap();
+        tokio::fs::write(mid_dir.join("checkpoint.md"), "summary")
+            .await
+            .unwrap();
+        MemoryStore::write_index(
+            &mid_dir,
+            &MemoryIndex {
+                entries: vec![MemoryEntry {
+                    uuid: "checkpoint".to_string(),
+                    created_at: Utc::now(),
+                    preview: "summary".to_string(),
+                    first_message_id: Some(messages[0].id.to_string()),
+                    last_message_id: Some(messages[19].id.to_string()),
+                    message_count: Some(20),
+                    status: Some("committed".to_string()),
+                    retained_user_budget: Some(0),
+                    keep_recent_raw: Some(false),
+                }],
+            },
+        )
+        .await
+        .unwrap();
+        let restored_store = test_store(tmp.path().to_path_buf());
+        let restored = restored_store.load_context(thread).await.unwrap();
+        assert!(restored.short_term.is_empty());
+        assert!(restored.retained_user_inputs.is_empty());
+        assert_eq!(restored.latest_summary.as_deref(), Some("summary"));
+        assert_eq!(restored_store.thread_history(thread).await.len(), 20);
     }
 
     #[tokio::test]
@@ -1760,8 +2314,9 @@ mod tests {
 
         assert_eq!(store.thread_history("append-only-save").await.len(), 20);
         assert!(
-            MemoryStore::read_index(&store.mid_term_dir("append-only-save"))
+            MemoryStore::read_index_checked(&store.mid_term_dir("append-only-save"))
                 .await
+                .unwrap()
                 .entries
                 .is_empty()
         );
@@ -1823,6 +2378,8 @@ mod tests {
             last_message_id: Some(messages[5].id.to_string()),
             message_count: Some(6),
             status: Some("committed".to_string()),
+            retained_user_budget: None,
+            keep_recent_raw: None,
         };
         let mid_dir = store.mid_term_dir(thread_id);
         tokio::fs::create_dir_all(&mid_dir).await.unwrap();
@@ -1855,6 +2412,8 @@ mod tests {
             last_message_id: Some(messages[11].id.to_string()),
             message_count: Some(12),
             status: Some("committed".to_string()),
+            retained_user_budget: None,
+            keep_recent_raw: None,
         };
         MemoryStore::write_index(
             &mid_dir,
@@ -1871,70 +2430,6 @@ mod tests {
             overlapping.latest_summary.as_deref(),
             Some("committed summary")
         );
-    }
-
-    #[test]
-    fn safe_split_prefers_later_boundary_to_avoid_tiny_compactions() {
-        let tool_call = |id: &str, name: &str| {
-            let mut message = Message::assistant("");
-            message.tool_calls = Some(vec![ToolCallMessage {
-                id: id.to_string(),
-                call_type: "function".to_string(),
-                function: FunctionCall {
-                    name: name.to_string(),
-                    arguments: "{}".to_string(),
-                },
-            }]);
-            message
-        };
-        let msgs = vec![
-            Message::user("start"),
-            tool_call("call-1", "one"),
-            Message::tool_result("call-1", "t1"),
-            tool_call("call-2", "two"),
-            Message::tool_result("call-2", "t2"),
-            tool_call("call-3", "three"),
-            Message::tool_result("call-3", "t3"),
-            Message::user("next clean turn"),
-            Message::assistant("a4"),
-        ];
-
-        assert_eq!(safe_split_point(&msgs, msgs.len() / 2), 7);
-    }
-
-    #[test]
-    fn safe_split_refuses_unclosed_tool_protocol() {
-        let msgs = vec![
-            Message::assistant("a1"),
-            Message::tool_result("call-1", "t1"),
-            Message::assistant("a2"),
-            Message::tool_result("call-2", "t2"),
-        ];
-
-        assert_eq!(safe_split_point(&msgs, msgs.len() / 2), 0);
-    }
-
-    #[test]
-    fn safe_split_skips_system_message_inside_tool_chain() {
-        let mut assistant = Message::assistant("");
-        assistant.tool_calls = Some(vec![ToolCallMessage {
-            id: "call-1".to_string(),
-            call_type: "function".to_string(),
-            function: FunctionCall {
-                name: "lookup".to_string(),
-                arguments: "{}".to_string(),
-            },
-        }]);
-        let msgs = vec![
-            Message::user("start"),
-            assistant,
-            Message::system("internal progress marker"),
-            Message::tool_result("call-1", "done"),
-            Message::user("next turn"),
-            Message::assistant("answer"),
-        ];
-
-        assert_eq!(safe_split_point(&msgs, 2), 4);
     }
 
     #[test]
@@ -2043,6 +2538,93 @@ mod tests {
         let history = store.thread_history("thread-background").await;
         assert_eq!(history.len(), 2);
         assert!(history.iter().all(|message| message.role == "internal"));
+    }
+
+    #[tokio::test]
+    async fn history_marks_exact_and_legacy_fork_boundaries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = test_store(tmp.path().to_path_buf());
+        let mut exact = Message::assistant("stable answer");
+        exact.metadata = Some(json!({FORK_BACKGROUND_TASKS_KEY: 0}));
+        let mut blocked = Message::assistant("background answer");
+        blocked.metadata = Some(json!({FORK_BACKGROUND_TASKS_KEY: 2}));
+        let legacy = Message::assistant("legacy answer");
+        let completion =
+            Message::user("[Background tool task completed while this run was active]\ndone");
+        store
+            .save_turn(
+                "forkability",
+                vec![
+                    exact,
+                    blocked,
+                    legacy,
+                    completion,
+                    Message::assistant("continued"),
+                ],
+            )
+            .await
+            .unwrap();
+
+        let history = store.thread_history("forkability").await;
+        assert!(history[0].forkable);
+        assert_eq!(
+            history[1].fork_block_reason.as_deref(),
+            Some("background_tasks_pending")
+        );
+        assert_eq!(
+            history[2].fork_block_reason.as_deref(),
+            Some("legacy_background_task_completion")
+        );
+        assert!(history[4].forkable);
+    }
+
+    #[tokio::test]
+    async fn fork_thread_at_keeps_prefix_and_discards_future_state_and_summaries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = test_store(tmp.path().to_path_buf());
+        let mut boundary = Message::assistant("branch here");
+        boundary.metadata = Some(json!({FORK_BACKGROUND_TASKS_KEY: 0}));
+        let boundary_id = boundary.id.0.clone();
+        store
+            .save_turn(
+                "source",
+                vec![
+                    Message::user("first"),
+                    boundary,
+                    Message::user("future"),
+                    Message::assistant("future answer"),
+                ],
+            )
+            .await
+            .unwrap();
+        store
+            .save_user_state("source", &json!({"todos": ["future"]}))
+            .await
+            .unwrap();
+        tokio::fs::create_dir_all(store.mid_term_dir("source"))
+            .await
+            .unwrap();
+        tokio::fs::write(
+            store.mid_term_dir("source").join("future.md"),
+            "future summary",
+        )
+        .await
+        .unwrap();
+
+        store
+            .fork_thread_at("source", "target", &boundary_id)
+            .await
+            .unwrap();
+
+        let target = MemoryStore::read_short_term(&store.short_term_path("target")).await;
+        assert_eq!(target.len(), 2);
+        assert_eq!(target.last().unwrap().content.text_content(), "branch here");
+        assert!(tokio::fs::metadata(store.user_state_path("target"))
+            .await
+            .is_err());
+        assert!(tokio::fs::metadata(store.mid_term_dir("target"))
+            .await
+            .is_err());
     }
 
     #[test]
@@ -2198,6 +2780,8 @@ mod tests {
                     last_message_id: None,
                     message_count: None,
                     status: None,
+                    retained_user_budget: None,
+                    keep_recent_raw: None,
                 }],
             },
         )
@@ -2214,6 +2798,8 @@ mod tests {
                     last_message_id: None,
                     message_count: None,
                     status: None,
+                    retained_user_budget: None,
+                    keep_recent_raw: None,
                 }],
             },
         )
@@ -2231,6 +2817,75 @@ mod tests {
         assert!(sources.contains("short_term"));
         assert!(sources.contains("mid_term"));
         assert!(sources.contains("long_term"));
+    }
+
+    #[tokio::test]
+    async fn recall_excludes_recursive_memory_search_tool_results() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = test_store(tmp.path().to_path_buf());
+        let tool_call = |id: &str, name: &str, arguments: serde_json::Value| {
+            let mut message = Message::assistant("");
+            message.tool_calls = Some(vec![ToolCallMessage {
+                id: id.to_string(),
+                call_type: "function".to_string(),
+                function: FunctionCall {
+                    name: name.to_string(),
+                    arguments: arguments.to_string(),
+                },
+            }]);
+            message
+        };
+
+        let original = Message::user("recursive-target original user fact");
+        let recall_result =
+            Message::tool_result("recall-1", "recursive-target nested memory__recall payload");
+        let recall_result_id = recall_result.id.to_string();
+        let search_result =
+            Message::tool_result("search-1", "recursive-target nested search payload");
+        let search_result_id = search_result.id.to_string();
+        let ordinary_result =
+            Message::tool_result("search-2", "recursive-target ordinary skills payload");
+        let ordinary_result_id = ordinary_result.id.to_string();
+
+        store
+            .save_turn(
+                "thread-1",
+                vec![
+                    original,
+                    tool_call("recall-1", "memory__recall", json!({"query": "target"})),
+                    recall_result,
+                    tool_call(
+                        "search-1",
+                        "search",
+                        json!({"query": "target", "scope": "memory"}),
+                    ),
+                    search_result,
+                    tool_call(
+                        "search-2",
+                        "search",
+                        json!({"query": "target", "scope": "skills"}),
+                    ),
+                    ordinary_result,
+                ],
+            )
+            .await
+            .unwrap();
+
+        let results = store
+            .recall("default", "thread-1", "recursive-target", 20)
+            .await
+            .unwrap();
+        let ids = results
+            .iter()
+            .filter_map(|result| result.uuid.as_deref())
+            .collect::<HashSet<_>>();
+
+        assert!(!ids.contains(recall_result_id.as_str()));
+        assert!(!ids.contains(search_result_id.as_str()));
+        assert!(ids.contains(ordinary_result_id.as_str()));
+        assert!(results
+            .iter()
+            .any(|result| result.name.as_deref() == Some("User")));
     }
 
     #[tokio::test]
@@ -2265,5 +2920,63 @@ mod tests {
         assert_eq!(results[0].timestamp, dt("2026-05-02T00:00:00Z"));
         assert_eq!(results[1].score, 13);
         assert_eq!(results[1].timestamp, dt("2026-05-01T00:00:00Z"));
+    }
+
+    #[tokio::test]
+    async fn corrupt_ledger_or_index_stops_context_load_without_discarding_history() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = test_store(tmp.path().to_path_buf());
+        let thread = "corrupt-thread";
+        store
+            .save_turn(thread, vec![Message::user("retain this message")])
+            .await
+            .unwrap();
+        let ledger_path = store.short_term_path(thread);
+        let original_ledger = tokio::fs::read(&ledger_path).await.unwrap();
+
+        tokio::fs::write(&ledger_path, "{invalid json}\n")
+            .await
+            .unwrap();
+        let err = store.load_context(thread).await.err().unwrap();
+        assert!(err.to_string().contains("invalid memory ledger"));
+        let err = store.compact_for_request(thread).await.unwrap_err();
+        assert!(err.to_string().contains("invalid memory ledger"));
+        tokio::fs::write(&ledger_path, &original_ledger)
+            .await
+            .unwrap();
+
+        let mid_dir = store.mid_term_dir(thread);
+        tokio::fs::create_dir_all(&mid_dir).await.unwrap();
+        tokio::fs::write(mid_dir.join("index.json"), "{invalid json}")
+            .await
+            .unwrap();
+        let err = store.load_context(thread).await.err().unwrap();
+        assert!(err.to_string().contains("invalid memory index"));
+        assert_eq!(
+            tokio::fs::read(&ledger_path).await.unwrap(),
+            original_ledger
+        );
+
+        let missing_id = Uuid::new_v4().to_string();
+        MemoryStore::write_index(
+            &mid_dir,
+            &MemoryIndex {
+                entries: vec![MemoryEntry {
+                    uuid: missing_id,
+                    created_at: Utc::now(),
+                    preview: "missing".to_string(),
+                    first_message_id: None,
+                    last_message_id: None,
+                    message_count: None,
+                    status: Some("committed".to_string()),
+                    retained_user_budget: None,
+                    keep_recent_raw: None,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+        let err = store.load_context(thread).await.err().unwrap();
+        assert!(err.to_string().contains(".md"));
     }
 }

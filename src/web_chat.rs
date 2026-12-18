@@ -53,6 +53,7 @@ pub struct WebRuntimeOptions {
     pub agent_id: Option<String>,
     pub async_agent: Option<bool>,
     pub platform: Option<String>,
+    pub output_context: Option<crate::OutputProtocolContext>,
 }
 
 pub(crate) enum WebChatCommand {
@@ -999,6 +1000,9 @@ fn append_supervisor_history(
     let arguments = serde_json::json!({ "events": events }).to_string();
     history.push(ThreadHistoryMessage {
         id: assistant_id,
+        source_message_id: None,
+        source_platform: None,
+        sender_username: None,
         role: "assistant".to_string(),
         text: String::new(),
         timestamp: timestamp.clone(),
@@ -1012,15 +1016,22 @@ fn append_supervisor_history(
             }
         }])),
         pretty: None,
+        forkable: false,
+        fork_block_reason: Some("supervisor_output".to_string()),
     });
     history.push(ThreadHistoryMessage {
         id: tool_id,
+        source_message_id: None,
+        source_platform: None,
+        sender_username: None,
         role: "tool".to_string(),
         text: serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_string()),
         timestamp,
         tool_call_id: Some(call_id),
         tool_calls: None,
         pretty: None,
+        forkable: false,
+        fork_block_reason: Some("tool_output".to_string()),
     });
 }
 
@@ -1482,6 +1493,10 @@ impl WebCoreEventMapper {
                 WebEventMap::Emit("text_delta", serde_json::json!({"text": text}))
             }
             CoreChatEvent::Done => WebEventMap::Finish(self.terminal_status),
+            CoreChatEvent::ResponseCompleted { message_id, text } => WebEventMap::Emit(
+                "response_completed",
+                serde_json::json!({"message_id": message_id, "text": text}),
+            ),
             CoreChatEvent::Bot(event) => self.map_cat_event(runtime, session_id, event),
         }
     }
@@ -1511,6 +1526,10 @@ impl WebCoreEventMapper {
                     }),
                 )
             }
+            CatEvent::ToolDelta { id, name, delta } => WebEventMap::Emit(
+                "tool_output_delta",
+                serde_json::json!({"call_id":id,"tool_name":name,"delta":delta}),
+            ),
             CatEvent::ToolCallArgumentsDelta { id, delta } => WebEventMap::Emit(
                 "tool_call_arguments_delta",
                 serde_json::json!({"call_id": id, "delta": delta}),
@@ -1533,6 +1552,7 @@ impl WebCoreEventMapper {
                 result,
                 success,
                 elapsed_ms,
+                ..
             } => WebEventMap::Emit(
                 "tool_call_result",
                 serde_json::json!({
@@ -1542,6 +1562,22 @@ impl WebCoreEventMapper {
                     "result": result,
                     "success": success,
                     "elapsed_ms": elapsed_ms,
+                }),
+            ),
+            CatEvent::ToolCallOutputSnapshot {
+                id,
+                name,
+                screen,
+                rows,
+                cols,
+            } => WebEventMap::Emit(
+                "tool_call_output_snapshot",
+                serde_json::json!({
+                    "call_id": id,
+                    "tool_name": name,
+                    "screen": screen,
+                    "rows": rows,
+                    "cols": cols,
                 }),
             ),
             CatEvent::ToolApprovalRequested(request) => WebEventMap::Emit(
@@ -1657,7 +1693,7 @@ impl WebCoreEventMapper {
                 self.terminal_status = "error";
                 WebEventMap::Emit("error", serde_json::json!({"message": error.to_string()}))
             }
-            CatEvent::Done => WebEventMap::Finish(self.terminal_status),
+            CatEvent::Done => WebEventMap::Skip,
             CatEvent::History(_, _) => WebEventMap::Skip,
         }
     }
@@ -1826,6 +1862,11 @@ async fn run_turn(
         .with_sender(WEB_USER_ID, Some(WEB_USER_ID.to_string()))
         .with_message(run_id.to_string(), "p2p")
         .with_platform(Some(platform))
+        .with_output_protocol_prompt(
+            runtime_options
+                .output_context
+                .map(|context| context.prompt()),
+        )
         .with_cancel(cancel);
     let mut stream = std::pin::pin!(Rc::clone(&runtime).chat(request));
     let timeout = tokio::time::sleep(Duration::from_secs(300));

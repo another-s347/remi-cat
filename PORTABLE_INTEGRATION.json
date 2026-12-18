@@ -1,0 +1,62 @@
+{
+  "upstream": "/home/skye/remi-cat",
+  "upstreamHead": "ceae1ad2a0287343eaee84f43799f1f64d3d7d8b",
+  "desktopBase": "d0e310b7c1fb91e12e2b59cbc13baf693bc56f4e",
+  "workingTreeIntegration": true,
+  "recordedAtUtc": "2026-11-17T23:29:34.235684+00:00",
+  "files": {
+    "crates/bot-core/src/agent.rs": {
+      "snapshotSha256": "46f4ff62512b0a0c00f80a0e31d2f61a91e3ddd91a278159c35a958dfe621b1c",
+      "upstreamSha256": "916dc9c9bf94798d064498ea923c4d11a53ef9e2de0e5af3d1da020cb114b16a",
+      "identical": false
+    },
+    "crates/bot-core/src/runtime/mod.rs": {
+      "snapshotSha256": "02a0b046ba71f193e30082e6c41fd47f29eef9be2625a2717b945a1f0fb75291",
+      "upstreamSha256": "85d6482b253aa44f9a37c329596759d95ea7b5251bdfecd9196f275217372803",
+      "identical": false
+    },
+    "crates/bot-core/src/runtime/prompting.rs": {
+      "snapshotSha256": "e7fd8c989e2e40ed849f2b1c120e4c6f31bd3d1a9fddd4dcbe8da6111ea6aa88",
+      "upstreamSha256": "915ba422849e8e463118dc2b7468a527600d17246d065d64ea37041245257c1d",
+      "identical": false
+    },
+    "crates/bot-core/src/search.rs": {
+      "snapshotSha256": "baf670d1152133c90297b39527002f61165bc02692f6b942ed40694fe8d06fa4",
+      "upstreamSha256": "27a0b97bedfb78340099d762bb4aaf90ffcb45b62872692018d7861631a58684",
+      "identical": false
+    },
+    "crates/bot-core/src/skill/store.rs": {
+      "snapshotSha256": "1acf96d868710b10d59aa6a51ca750d077a18f318a2f81bbd053651caddbd80d",
+      "upstreamSha256": "1acf96d868710b10d59aa6a51ca750d077a18f318a2f81bbd053651caddbd80d",
+      "identical": true
+    },
+    "crates/bot-core/src/skill/tools.rs": {
+      "snapshotSha256": "0e544ab5e33b9ae8aa1572515ef7a5b5c19ab6effa5c4a557210ce19a3d54560",
+      "upstreamSha256": "0e544ab5e33b9ae8aa1572515ef7a5b5c19ab6effa5c4a557210ce19a3d54560",
+      "identical": true
+    },
+    "src/application.rs": {
+      "snapshotSha256": "b22b55d590e41bf26e8872a2e0b6d3f9b830b13ecaebf30bd484793336803b77",
+      "upstreamSha256": "f9d8bee22e0d12d3049a0a3b68c0151fe6d683fd9385ce6bdf94fa83941b5874",
+      "identical": false
+    },
+    "src/core/chat.rs": {
+      "snapshotSha256": "880c4f2b692e5834037f70297bddae28662802e9859bc1325a364a58f342a94a",
+      "upstreamSha256": "ac5f9a5d22dc14be2b123eda03520b05e2804a9759f3188227930ca784dfba75",
+      "identical": false
+    },
+    "src/application/portable_apps_test.rs": {
+      "snapshotSha256": "81bbb46e36bfb34a7a37f073b2760f98cadd1652e38d26356102c3b27e3ae0c2",
+      "upstreamSha256": "81bbb46e36bfb34a7a37f073b2760f98cadd1652e38d26356102c3b27e3ae0c2",
+      "identical": true
+    },
+    "crates/bot-core/src/runtime/model_provider.rs": {
+      "snapshotSha256": "037dc58f66ca2bfd13594c1a88da7caada815b8171af394738a16abe0d652379",
+      "upstreamSha256": "a81c7d373ad0f04cd92e0d849fc690903b7faed27913ead19bc5c3dbbbabfbc6",
+      "identical": false
+    }
+  },
+  "patchSha256": "a52531cf086c7e83eb3490382e3d801dfb5f59525c11bbb36447331a0b3f56f1",
+  "note": "Portable Skill and frozen Host-context integration only. Existing upstream and Desktop-specific changes are retained; whole files need not be identical. Source hashes describe both working trees, not a published revision.",
+  "scopedSkillPatchSha256": "32388cf14eae3a76b7ce07c2a565e10dc579bc41f06c4375267406d22ab02d08"
+}

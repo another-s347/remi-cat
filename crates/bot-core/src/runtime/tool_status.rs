@@ -33,6 +33,10 @@ pub(crate) fn builtin_tool_catalog() -> &'static [(&'static str, &'static str)] 
         ("memory__get_detail", "Read a stored memory detail."),
         ("memory__recall", "Search memory directly."),
         ("memory__upsert_named", "Save or update a named memory."),
+        (
+            "context__manage",
+            "Replace prior conversation context with an agent-authored summary.",
+        ),
         ("now", "Return the current time."),
         ("rg", "Search workspace files with ripgrep."),
         ("search", "Search local memory/skills or web results."),
@@ -43,20 +47,16 @@ pub(crate) fn builtin_tool_catalog() -> &'static [(&'static str, &'static str)] 
             "ssh",
             "Execute a command on a remote host via host OpenSSH.",
         ),
-        ("todo__add", "Add todo items."),
-        ("todo__complete", "Complete a todo item."),
-        ("todo__list", "List todo items."),
-        ("todo__remove", "Remove a todo item."),
-        ("todo__update", "Update a todo item."),
-        ("web_search", "Search the web with Exa."),
+        ("web_search", "Search the web."),
     ]
 }
 
-pub(crate) fn tool_warnings(name: &str) -> Vec<String> {
+pub(crate) fn tool_warnings(name: &str, search: &crate::search::WebSearch) -> Vec<String> {
     match name {
-        "search" | "web_search" if !env_present("EXA_API_KEY") => {
-            vec!["web search is unavailable until EXA_API_KEY is set; local memory/skill search still works".to_string()]
-        }
+        "search" | "web_search" => search.setup_error()
+            .into_iter()
+            .map(|err| format!("web search is unavailable: {err}"))
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -104,12 +104,5 @@ fn host_command_available(name: &str) -> bool {
                 candidate.is_file()
             })
         })
-        .unwrap_or(false)
-}
-
-fn env_present(name: &str) -> bool {
-    std::env::var(name)
-        .ok()
-        .map(|value| !value.trim().is_empty())
         .unwrap_or(false)
 }

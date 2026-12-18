@@ -2,15 +2,15 @@ use std::sync::Arc;
 
 use async_stream::stream;
 use bot_runtime_core::ToolContext;
-use futures::{stream::BoxStream, Stream, StreamExt};
-use remi_agentloop::prelude::{AgentError, ProtocolEvent, Tool, ToolOutput, ToolResult};
+use futures::{stream::LocalBoxStream, Stream, StreamExt};
+use remi_agentloop::prelude::{AgentError, CancellationToken, ProtocolEvent, Tool, ToolOutput, ToolResult};
 use remi_agentloop::types::{ResumePayload, RunId, SubSessionEvent, ThreadId};
 use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::approval::{
-    ApprovalEvent, ApprovalResolution, ApprovalWait, ToolApprovalDecision, ToolApprovalManager,
-    ToolApprovalRequest,
+    ApprovalEvent, ApprovalResolution, ApprovalWait, ModelApprovalReviewer, ToolApprovalDecision,
+    ToolApprovalManager, ToolApprovalRequest,
 };
 
 use super::backend::{
@@ -33,6 +33,7 @@ fn sub_session_done_event(final_output: Option<String>) -> ProtocolEvent {
 pub struct AcpChatTool {
     backend: Arc<AcpBackend>,
     approval_manager: Arc<ToolApprovalManager>,
+    reviewer: Option<Arc<ModelApprovalReviewer>>,
     name: String,
     description: String,
 }
@@ -47,9 +48,15 @@ impl AcpChatTool {
         Self {
             backend,
             approval_manager,
+            reviewer: None,
             name: name.into(),
             description: description.into(),
         }
+    }
+
+    pub(super) fn with_reviewer(mut self, reviewer: Option<Arc<ModelApprovalReviewer>>) -> Self {
+        self.reviewer = reviewer;
+        self
     }
 
     pub fn codex(backend: Arc<AcpBackend>, approval_manager: Arc<ToolApprovalManager>) -> Self {
@@ -57,7 +64,7 @@ impl AcpChatTool {
             backend,
             approval_manager,
             "codex",
-            "Open or resume the configured Codex ACP adapter session. Provide `message` to start work; the tool streams the ACP sub-session until it completes. Optionally pass `session_id` to resume an ACP session or `title` for a new session.",
+            "Open or resume the configured Codex ACP adapter session. Provide `message` to start work; the tool streams the ACP sub-session until it completes. Optionally pass `working_directory` when creating a session, `session_id` to resume it, or `title` for a new session.",
         )
     }
 }
@@ -78,6 +85,8 @@ struct AcpChatArguments {
     wait_ms: Option<u64>,
     #[serde(default)]
     startup_args: Vec<String>,
+    #[serde(default, alias = "cwd")]
+    working_directory: Option<std::path::PathBuf>,
 }
 
 impl Tool for AcpChatTool {
@@ -96,6 +105,7 @@ impl Tool for AcpChatTool {
                 "message": { "type": "string", "description": "The user message to send to the configured ACP client." },
                 "session_id": { "type": "string", "description": "Optional ACP session id to resume. The tool result also returns the session_id to reuse later." },
                 "title": { "type": "string", "description": "Optional title for a newly created ACP session." },
+                "working_directory": { "type": "string", "description": "Directory for the ACP session. Relative paths resolve from Remi's process directory. Set it when creating the session; resumed turns reuse the saved directory." },
                 "task_id": { "type": "string", "description": "Compatibility-only: poll a background task created by an older running result." },
                 "action": { "type": "string", "enum": ["poll"], "description": "Compatibility-only action for an existing task_id." },
                 "wait_ms": { "type": "integer", "description": "Deprecated for initial Codex runs; the tool now streams until completion. Poll actions still return the current task status." },
@@ -118,13 +128,14 @@ impl Tool for AcpChatTool {
     > {
         let backend = Arc::clone(&self.backend);
         let approval_manager = Arc::clone(&self.approval_manager);
+        let reviewer = self.reviewer.clone();
         let tool_name = self.name.clone();
         let ctx = ctx.clone();
         async move {
             let args: AcpChatArguments = serde_json::from_value(arguments).map_err(|_| {
                 AgentError::tool(
                     &tool_name,
-                    "expected {message?, session_id?, title?, task_id?, action?, wait_ms?, startup_args?}",
+                    "expected {message?, session_id?, title?, working_directory?, task_id?, action?, wait_ms?, startup_args?}",
                 )
             })?;
             if let Some(task_id) = args
@@ -156,6 +167,7 @@ impl Tool for AcpChatTool {
                     title: args.title,
                     current_channel: Some(current_channel),
                     startup_args: args.startup_args,
+                    working_directory: args.working_directory,
                 })
                 .await
                 .map_err(|err| AgentError::tool(&tool_name, err.to_string()))?;
@@ -177,7 +189,7 @@ impl Tool for AcpChatTool {
                         ProtocolEvent::RunStart {
                             thread_id: sub_thread_id.to_string(),
                             run_id: sub_run_id.to_string(),
-                            metadata: None,
+                            metadata: Some(serde_json::json!({"input": prepared.message})),
                         },
                     ));
                     yield ToolOutput::SubSession(SubSessionEvent::new(
@@ -208,15 +220,35 @@ impl Tool for AcpChatTool {
                                 );
                             }
                             AcpToolTaskEvent::ApprovalRequested(request) => {
-                                for output in handle_acp_approval_request(
+                                let mut approval = begin_acp_approval_request(
                                     request,
                                     &approval_manager,
+                                    reviewer.as_deref(),
                                     decision_tx.clone(),
                                     &ctx,
                                     &sub_thread_id,
                                     &sub_run_id,
                                     title.clone(),
-                                ).await {
+                                ).await;
+                                for output in std::mem::take(&mut approval.initial_outputs) {
+                                    yield output;
+                                }
+                                // Yield the pending marker before awaiting the
+                                // decision so channel UIs can render it and
+                                // submit the response that releases this wait.
+                                let Some(outputs) = finish_acp_approval_request(
+                                    approval,
+                                    &approval_manager,
+                                    decision_tx.clone(),
+                                    &ctx.runtime().cancellation(),
+                                    &sub_thread_id,
+                                    &sub_run_id,
+                                    title.clone(),
+                                ).await else {
+                                    backend.abort_tool_task(&spawned.task_id).await;
+                                    return;
+                                };
+                                for output in outputs {
                                     yield output;
                                 }
                             }
@@ -279,13 +311,13 @@ impl Tool for AcpChatTool {
                     }
                     yield ToolOutput::text(preview);
                 }
-                .boxed(),
+                .boxed_local(),
             ))
         }
     }
 }
 
-fn status_stream(status: AcpToolTaskStatus, preview: String) -> BoxStream<'static, ToolOutput> {
+fn status_stream(status: AcpToolTaskStatus, preview: String) -> LocalBoxStream<'static, ToolOutput> {
     stream! {
         let sub_thread_id = ThreadId(status.sub_session_id.clone());
         let sub_run_id = RunId(Uuid::new_v4().to_string());
@@ -295,7 +327,7 @@ fn status_stream(status: AcpToolTaskStatus, preview: String) -> BoxStream<'stati
         }
         yield ToolOutput::text(preview);
     }
-    .boxed()
+    .boxed_local()
 }
 
 async fn wait_for_finished_status(backend: &Arc<AcpBackend>, task_id: &str) -> AcpToolTaskStatus {
@@ -386,6 +418,10 @@ fn acp_task_event_output(
             content,
             role: None,
         },
+        AcpToolTaskEvent::ToolCallArguments { id, arguments } => ProtocolEvent::ToolCallDelta {
+            id,
+            arguments_delta: arguments,
+        },
         AcpToolTaskEvent::Thinking(content) => ProtocolEvent::ThinkingEnd { content },
         AcpToolTaskEvent::ToolCallStart { id, name } => ProtocolEvent::ToolCallStart { id, name },
         AcpToolTaskEvent::ToolDelta { id, name, delta } => {
@@ -415,40 +451,47 @@ fn acp_task_event_output(
     ))
 }
 
-async fn handle_acp_approval_request(
+struct PendingAcpApproval {
+    initial_outputs: Vec<ToolOutput>,
+    current_request: ToolApprovalRequest,
+    wait: Option<ApprovalWait>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn begin_acp_approval_request(
     request: ToolApprovalRequest,
     approval_manager: &Arc<ToolApprovalManager>,
+    reviewer: Option<&ModelApprovalReviewer>,
     decision_tx: Option<tokio::sync::mpsc::UnboundedSender<AcpApprovalDecision>>,
     ctx: &ToolContext,
     sub_thread_id: &ThreadId,
     sub_run_id: &RunId,
     title: Option<String>,
-) -> Vec<ToolOutput> {
-    let request = normalize_acp_approval_request(request, ctx);
+) -> PendingAcpApproval {
+    let mut request = normalize_acp_approval_request(request, ctx);
     let mut outputs = Vec::new();
 
     if decision_tx.is_none() {
-        outputs.push(crate::tool_approval_requested_marker(
-            sub_thread_id,
-            sub_run_id,
-            &request,
-        ));
-        outputs.push(crate::tool_approval_resolved_marker(
-            sub_thread_id,
-            sub_run_id,
-            &request,
-            ToolApprovalDecision::Deny,
-        ));
         outputs.push(acp_sub_session_error(
             sub_thread_id,
             sub_run_id,
             title,
             "ACP approval requested, but this ACP backend does not expose a decision channel.",
         ));
-        return outputs;
+        return PendingAcpApproval {
+            initial_outputs: outputs,
+            current_request: request,
+            wait: None,
+        };
     }
 
-    let (wait, events) = approval_manager.start_request(request.clone()).await;
+    if request.tool_name == "acp_bash" {
+        let args = request.verified_args().unwrap_or_default();
+        approval_manager
+            .review_shell(&mut request, &args, ctx.metadata().as_ref(), reviewer)
+            .await;
+    }
+    let (wait, events) = approval_manager.start_reviewed_request(request.clone(), reviewer, ctx.metadata().as_ref()).await;
     let mut current_request = request;
     for event in events {
         match event {
@@ -480,22 +523,38 @@ async fn handle_acp_approval_request(
         }
     }
 
+    PendingAcpApproval {
+        initial_outputs: outputs,
+        current_request,
+        wait: Some(wait),
+    }
+}
+
+async fn finish_acp_approval_request(
+    approval: PendingAcpApproval,
+    approval_manager: &Arc<ToolApprovalManager>,
+    decision_tx: Option<tokio::sync::mpsc::UnboundedSender<AcpApprovalDecision>>,
+    cancel: &CancellationToken,
+    sub_thread_id: &ThreadId,
+    sub_run_id: &RunId,
+    title: Option<String>,
+) -> Option<Vec<ToolOutput>> {
+    let PendingAcpApproval {
+        mut current_request,
+        wait,
+        ..
+    } = approval;
+    let wait = wait?;
+    let mut outputs = Vec::new();
+
     let decision = match wait {
         ApprovalWait::Immediate(ApprovalResolution::Approved) => {
-            ToolApprovalDecision::AllowRiskLevelSession
+            ToolApprovalDecision::AllowOnce
         }
         ApprovalWait::Immediate(ApprovalResolution::Denied) => ToolApprovalDecision::Deny,
-        ApprovalWait::Pending(rx) => {
-            let should_wait = matches!(
-                current_request.platform.as_deref(),
-                Some("web" | "tui" | "feishu")
-            );
-            if should_wait {
-                rx.await.unwrap_or(ToolApprovalDecision::Deny)
-            } else {
-                ToolApprovalDecision::Deny
-            }
-        }
+        ApprovalWait::Pending(rx) => approval_manager
+            .wait_for_decision(&current_request.id, rx, Some(cancel))
+            .await?,
     };
 
     let (_, event) = approval_manager
@@ -527,14 +586,14 @@ async fn handle_acp_approval_request(
             ));
         }
     }
-    outputs
+    Some(outputs)
 }
 
 fn normalize_acp_approval_request(
     mut request: ToolApprovalRequest,
     ctx: &ToolContext,
 ) -> ToolApprovalRequest {
-    request.session_id = ctx.thread_id().0;
+    request.session_id = crate::agent::outer_thread_id_from_metadata(&ctx.thread_id().0, ctx.metadata().as_ref());
     if request.run_id.trim().is_empty() {
         request.run_id = ctx.run_id().0;
     }
@@ -548,12 +607,6 @@ fn normalize_acp_approval_request(
             .filter(|value| !value.is_empty())
             .map(ToOwned::to_owned)
             .or_else(|| Some("cli".to_string()));
-    }
-    if request.command_key.is_none() {
-        request.command_key = Some(crate::approval::command_key(
-            &request.tool_name,
-            &serde_json::json!({ "summary": request.args_summary }),
-        ));
     }
     request
 }
@@ -606,11 +659,16 @@ fn current_bound_channel(
 
 #[cfg(test)]
 mod tests {
-    use super::{current_bound_channel, status_sub_session_outputs, AcpChatTool};
+    use super::{
+        begin_acp_approval_request, current_bound_channel, finish_acp_approval_request,
+        status_sub_session_outputs, AcpChatTool,
+    };
     use crate::acp::backend::{AcpBackend, AcpToolResponse, AcpToolTaskStatus};
-    use crate::approval::ToolApprovalManager;
+    use crate::approval::{
+        ApprovalWait, ToolApprovalDecision, ToolApprovalManager, ToolApprovalRequest, ToolRiskLevel,
+    };
     use bot_runtime_core::{ChatCtxState, ToolContext};
-    use remi_agentloop::prelude::{ProtocolEvent, ThreadId, Tool, ToolOutput};
+    use remi_agentloop::prelude::{CancellationToken, ProtocolEvent, ThreadId, Tool, ToolOutput};
     use remi_agentloop::types::RunId;
     use std::sync::Arc;
 
@@ -659,6 +717,140 @@ mod tests {
         assert_eq!(tool.name(), "codex");
         assert!(tool.description().contains("session_id"));
         assert!(schema["properties"].get("session_id").is_some());
+        assert!(tool.description().contains("working_directory"));
+        assert_eq!(schema["properties"]["working_directory"]["type"], "string");
+        let parsed: super::AcpChatArguments = serde_json::from_value(serde_json::json!({
+            "message": "inspect repository",
+            "working_directory": "/tmp/project"
+        }))
+        .unwrap();
+        assert_eq!(
+            parsed.working_directory.as_deref(),
+            Some(std::path::Path::new("/tmp/project"))
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_sub_session_start_carries_the_actual_message() {
+        use crate::im_tools::{
+            AcpBindingDeleteRequest, AcpBindingUpsertRequest, DownloadedImFile, ImDownloadRequest,
+            ImFileBridge, ImUploadRequest, UploadedImFile,
+        };
+        use futures::StreamExt;
+        use remi_agentloop::prelude::ToolResult;
+        type BridgeFuture<'a, T> =
+            std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<T>> + Send + 'a>>;
+        struct BindingBridge;
+        impl ImFileBridge for BindingBridge {
+            fn download<'a>(&'a self, _: ImDownloadRequest) -> BridgeFuture<'a, DownloadedImFile> {
+                Box::pin(async { anyhow::bail!("unused file download") })
+            }
+            fn upload<'a>(&'a self, _: ImUploadRequest) -> BridgeFuture<'a, UploadedImFile> {
+                Box::pin(async { anyhow::bail!("unused file upload") })
+            }
+            fn acp_binding_upsert<'a>(
+                &'a self,
+                _: AcpBindingUpsertRequest,
+            ) -> BridgeFuture<'a, ()> {
+                Box::pin(async { Ok(()) })
+            }
+            fn acp_binding_delete<'a>(
+                &'a self,
+                _: AcpBindingDeleteRequest,
+            ) -> BridgeFuture<'a, ()> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let tool = AcpChatTool::codex(
+            Arc::new(AcpBackend::new(
+                directory.path().to_path_buf(),
+                Some(Arc::new(BindingBridge)),
+            )),
+            ToolApprovalManager::new(),
+        );
+        let result = tool
+            .execute(
+                serde_json::json!({"message":"Actual ACP request", "title":"Display title"}),
+                None,
+                tool_context(None),
+            )
+            .await
+            .unwrap();
+        let ToolResult::Output(stream) = result else {
+            panic!("expected streaming output");
+        };
+        let mut stream = Box::pin(stream);
+        let Some(ToolOutput::SubSession(event)) = stream.next().await else {
+            panic!("expected sub-session start");
+        };
+        let ProtocolEvent::RunStart {
+            metadata: Some(metadata),
+            ..
+        } = event.event.as_ref()
+        else {
+            panic!("missing input metadata");
+        };
+        assert_eq!(metadata["input"], "Actual ACP request");
+        assert_eq!(event.title.as_deref(), Some("Display title"));
+    }
+
+    #[tokio::test]
+    async fn approval_marker_is_ready_before_waiting_for_decision() {
+        let manager = ToolApprovalManager::new();
+        let (decision_tx, mut decision_rx) = tokio::sync::mpsc::unbounded_channel();
+        let sub_thread_id = ThreadId("sub-1".into());
+        let sub_run_id = RunId("run-1".into());
+        let request = ToolApprovalRequest {
+            id: "approval-1".into(),
+            session_id: "external-session".into(),
+            run_id: String::new(),
+            tool_call_id: "call-1".into(),
+            tool_name: "codex_acp".into(),
+            risk: ToolRiskLevel::Risky,
+            args_summary: "write a file".into(),
+            command_key: None,
+            model_review_reason: None,
+            platform: Some("desktop".into()),
+            app_id: None,
+            review: None,
+        };
+
+        let mut approval = begin_acp_approval_request(
+            request,
+            &manager,
+            None,
+            Some(decision_tx.clone()),
+            &tool_context(Some(serde_json::json!({"platform": "desktop"}))),
+            &sub_thread_id,
+            &sub_run_id,
+            Some("Codex ACP".into()),
+        )
+        .await;
+        assert!(!approval.initial_outputs.is_empty());
+        assert!(matches!(approval.wait, Some(ApprovalWait::Pending(_))));
+
+        manager
+            .decide("approval-1", ToolApprovalDecision::AllowOnce)
+            .await
+            .unwrap();
+        let initial = std::mem::take(&mut approval.initial_outputs);
+        assert!(!initial.is_empty());
+        let resolved = finish_acp_approval_request(
+            approval,
+            &manager,
+            Some(decision_tx),
+            &CancellationToken::new(),
+            &sub_thread_id,
+            &sub_run_id,
+            Some("Codex ACP".into()),
+        )
+        .await
+        .unwrap();
+        assert!(!resolved.is_empty());
+        let delivered = decision_rx.recv().await.unwrap();
+        assert_eq!(delivered.approval_id, "approval-1");
+        assert_eq!(delivered.decision, ToolApprovalDecision::AllowOnce);
     }
 
     #[test]

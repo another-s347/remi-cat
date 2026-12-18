@@ -100,6 +100,15 @@ pub(super) fn ensure_environment_context(
     }
 }
 
+pub(super) fn execution_environment_prompt(host_context: Option<&serde_json::Value>) -> Option<String> {
+    let value = host_context?.get("desktopExecution")?.get("environment")?;
+    let mut context: EnvironmentContext = serde_json::from_value(value.clone()).ok()?;
+    context.operating_system = sanitize_value(&context.operating_system);
+    context.shell = sanitize_value(&context.shell);
+    context.current_directory = sanitize_value(&context.current_directory);
+    Some(render_environment_context(&context))
+}
+
 pub(super) async fn persist_new_environment_context(
     memory: &MemoryStore,
     thread_id: &str,
@@ -118,7 +127,7 @@ pub(super) fn insert_environment_context_prompt(
     insertion_index: usize,
     prompt: String,
 ) {
-    history.insert(insertion_index.min(history.len()), Message::system(prompt));
+    history.insert(insertion_index.min(history.len()), crate::local_trace::tag_prompt(Message::system(prompt), "environment"));
 }
 
 pub(super) fn remove_environment_context(user_state: &mut serde_json::Value) {
@@ -128,10 +137,22 @@ pub(super) fn remove_environment_context(user_state: &mut serde_json::Value) {
 }
 
 fn render_environment_context(context: &EnvironmentContext) -> String {
-    format!(
+    let mut prompt = format!(
         "## Environment Context\n\n- Operating system: {}\n- Shell: {}\n- Current directory: {}",
         context.operating_system, context.shell, context.current_directory
-    )
+    );
+    let operating_system = context.operating_system.to_ascii_lowercase();
+    let shell = context.shell.to_ascii_lowercase();
+    if operating_system.contains("windows") && shell.contains("powershell") {
+        prompt.push_str(
+            "\n- Path convention: Use native Windows paths and PowerShell syntax. Keep drive-letter and UNC paths unchanged; never translate them to /mnt paths.",
+        );
+    } else if operating_system.contains("linux") {
+        prompt.push_str(
+            "\n- Path convention: Use Linux paths and shell syntax exactly as shown by the current directory.",
+        );
+    }
+    prompt
 }
 
 fn sanitize_value(value: &str) -> String {
@@ -213,7 +234,7 @@ fn format_linux_operating_system(pretty_name: &str, kernel_release: Option<&str>
 }
 
 fn command_version(command: &str, args: &[&str]) -> Option<String> {
-    let output = std::process::Command::new(command)
+    let output = crate::background_process::std_command(command)
         .args(args)
         .output()
         .ok()?;
@@ -284,6 +305,35 @@ mod tests {
         assert!(context
             .prompt
             .contains("- Shell: unavailable (shell execution disabled)"));
+    }
+
+    #[test]
+    fn powershell_context_requires_native_windows_paths() {
+        let context = EnvironmentContext {
+            version: 3,
+            operating_system: "Windows".into(),
+            shell: "PowerShell".into(),
+            current_directory: r"E:\graphmap".into(),
+        };
+        let prompt = render_environment_context(&context);
+
+        assert!(prompt.contains(r"- Current directory: E:\graphmap"));
+        assert!(prompt.contains("Use native Windows paths and PowerShell syntax"));
+        assert!(prompt.contains("never translate them to /mnt paths"));
+    }
+
+    #[test]
+    fn linux_context_requires_linux_paths() {
+        let context = EnvironmentContext {
+            version: 3,
+            operating_system: "Linux (WSL distribution: Ubuntu)".into(),
+            shell: "bash".into(),
+            current_directory: "/mnt/e/graphmap".into(),
+        };
+        let prompt = render_environment_context(&context);
+
+        assert!(prompt.contains("Use Linux paths and shell syntax"));
+        assert!(!prompt.contains("Use native Windows paths"));
     }
 
     #[test]

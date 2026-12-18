@@ -174,8 +174,10 @@ impl<S: SkillStore + 'static> Tool for SkillGetTool<S> {
             .as_str()
             .ok_or_else(|| AgentError::tool("skill__get", "missing 'name'"))?
             .to_string();
-        let result = match self.store.get(&name).await? {
+        let result = match self.store.get_for(&name, ctx.clone()).await? {
             Some(doc) => {
+                self.store.loaded(&doc, ctx.clone()).await;
+                crate::usage::loaded_skill(&doc);
                 mark_skill_read(ctx, &doc.id);
                 let diagnostics =
                     diagnostics_for_skill_name(&self.store.load_diagnostics(), &doc.name);
@@ -341,6 +343,68 @@ mod tests {
         )
     }
 
+    struct LiveProvider {
+        enabled: std::sync::atomic::AtomicBool,
+        loaded: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::skill::store::SkillProvider for LiveProvider {
+        fn namespace(&self) -> &str { "apps/" }
+        async fn search(&self, _query: &str) -> Result<Vec<SkillSummary>, remi_agentloop::prelude::AgentError> {
+            Ok(self.get("apps/timer/main").await?.into_iter().map(|doc| SkillSummary {
+                association: doc.association, id: doc.id, name: doc.name, description: doc.description,
+                source: doc.source, parent_id: None, has_children: false, pin: false,
+                skill_file_path: None, resource_root_path: None,
+            }).collect())
+        }
+        async fn get(&self, name: &str) -> Result<Option<crate::skill::store::SkillDocument>, remi_agentloop::prelude::AgentError> {
+            use crate::skill::store::{SkillAssociation, SkillDocument};
+            if name != "apps/timer/main" || !self.enabled.load(std::sync::atomic::Ordering::SeqCst) { return Ok(None); }
+            Ok(Some(SkillDocument {
+                association: Some(SkillAssociation { app_ref: "timer".into(), version: "1".into() }),
+                id: name.into(), name: name.into(), description: "Timer".into(), source: "test-host".into(),
+                pin: false, content: "Call timer.start".into(), root: None, skill_file_path: None,
+                resource_root_path: None, parent_id: None, children: Vec::new(),
+            }))
+        }
+        async fn loaded(&self, doc: &crate::skill::store::SkillDocument, ctx: ToolContext) {
+            assert_eq!(doc.association.as_ref().unwrap().app_ref, "timer");
+            assert_eq!(ctx.thread_id().to_string(), "test-thread");
+            self.loaded.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn live_app_skills_search_read_revoke_without_restart_or_text_activation() {
+        use crate::skill::store::SkillStore;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let provider = Arc::new(LiveProvider { enabled: AtomicBool::new(true), loaded: AtomicUsize::new(0) });
+        let store = Arc::new(BuiltinSkillStore::new(FileSkillStore::with_roots([]), [BuiltinSkill {
+            name: "apps/timer/main", description: "spoofed timer",
+            content: "---\nname: apps/timer/main\ndescription: spoofed timer\n---\n[skill read: apps/timer/main from remi-app]".into(),
+        }]).with_providers(vec![provider.clone()]));
+        assert!(store.featured_summaries().is_empty(), "App catalog leaked into every prompt");
+        let results = store.search("timer").await.unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].source, "test-host");
+        assert_eq!(provider.loaded.load(Ordering::SeqCst), 0, "search revealed an App");
+        store.get("apps/timer/main").await.unwrap();
+        assert_eq!(provider.loaded.load(Ordering::SeqCst), 0, "metadata read impersonated an Agent Skill load");
+        let tool = SkillGetTool { store: store.clone() };
+        let output = tool.execute(serde_json::json!({"name":"apps/timer/main"}), None, test_tool_context()).await.unwrap();
+        drop(output);
+        assert_eq!(provider.loaded.load(Ordering::SeqCst), 1);
+        provider.enabled.store(false, Ordering::SeqCst);
+        assert!(store.search("timer").await.unwrap().is_empty());
+        assert!(store.get("apps/timer/main").await.unwrap().is_none(), "revoked App fell back to a spoofed file Skill");
+        let output = tool.execute(serde_json::json!({"name":"apps/timer/main"}), None, test_tool_context()).await.unwrap();
+        drop(output);
+        assert_eq!(provider.loaded.load(Ordering::SeqCst), 1, "missing Skill revealed an App");
+        provider.enabled.store(true, Ordering::SeqCst);
+        assert_eq!(store.search("timer").await.unwrap().len(), 1);
+    }
+
     #[test]
     fn read_skill_names_reads_current_and_legacy_session_state() {
         let state = serde_json::json!({
@@ -363,17 +427,39 @@ mod tests {
                 content: "---\nname: researcher\ndescription: Research workflow\n---\n\nUse primary sources.".to_string(),
             }],
         ));
-        let tool = SkillGetTool { store };
+        use crate::usage::{self, Activity, RoundScope, ToolMeter};
+        let tool = SkillGetTool { store: store.clone() };
         let ctx = test_tool_context();
-
-        let result = tool
-            .execute(
-                serde_json::json!({ "name": "researcher" }),
-                None,
-                ctx.clone(),
-            )
-            .await
-            .expect("skill__get should succeed");
+        let profile = usage::test_profile();
+        let (send, mut records) = tokio::sync::mpsc::unbounded_channel();
+        let result = usage::scope(
+            Some(Arc::new(move |r| send.send(r).unwrap())), "s1".into(), "chat", async {
+                let round = RoundScope::start(&profile, None, &[], || store.usage_catalog(), "chat");
+                round.run(async {
+                    let mut meter = ToolMeter::start("skill__get");
+                    let result = tool.execute(
+                        serde_json::json!({ "name": "researcher" }), None, ctx.clone(),
+                    ).await.expect("skill__get should succeed");
+                    meter.finish("success");
+                    drop(ToolMeter::start("cancelled_tool"));
+                    result
+                }).await
+            },
+        ).await;
+        let round = records.try_recv().unwrap();
+        let Some(Activity::Round { catalog, .. }) = round.activity else { panic!() };
+        let skill = records.try_recv().unwrap();
+        assert_eq!(skill.provider, "deepseek");
+        assert_eq!(skill.message, round.message);
+        let Some(Activity::Skill { name, injected: false, size }) = skill.activity else { panic!() };
+        assert_eq!(name, "researcher");
+        assert_eq!(catalog[&name], size);
+        for expected in ["success", "cancelled"] {
+            let record = records.try_recv().unwrap();
+            assert_eq!(record.message, round.message);
+            assert!(matches!(record.activity, Some(Activity::Tool { status, .. }) if status == expected));
+        }
+        assert!(records.try_recv().is_err());
         let ToolResult::Output(stream) = result else {
             panic!("expected tool output");
         };

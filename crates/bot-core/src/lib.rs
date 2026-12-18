@@ -6,7 +6,6 @@
 //! CatBot
 //!   └── CatAgent<AgentLoop<OpenAIClient>>
 //!         ├── local_tools: search / skill__get
-//!         ├── local_tools: todo__add / todo__list / todo__complete / todo__update / todo__remove
 //!         └── local_tools: memory__get_detail
 //!   └── MemoryStore  (shared via Arc)
 //!         ├── .remi-cat/Agent.md + Soul.md  (injected as System messages every turn)
@@ -19,6 +18,10 @@ mod a2a_delegate;
 pub mod acp;
 pub mod agent;
 pub mod approval;
+pub mod background_process;
+pub mod desktop_html_skill;
+pub mod chatgpt;
+pub mod decision_model;
 pub mod events;
 pub mod goal;
 pub mod hooks;
@@ -28,6 +31,7 @@ pub mod memory;
 pub mod model;
 pub mod model_profile;
 pub mod model_usage;
+pub mod local_trace;
 pub mod profile;
 pub mod remi_skill;
 pub mod runtime;
@@ -39,6 +43,7 @@ pub mod supervisor;
 pub mod supervisor_workflow;
 pub mod todo;
 pub mod token_usage;
+pub mod usage;
 pub mod tool;
 pub mod tool_pretty;
 pub mod tool_tasks;
@@ -54,6 +59,13 @@ pub use approval::{
 };
 pub use bot_runtime_core::{AgentError, Content, ContentPart, Message, ToolOutput, ToolResult};
 pub use bot_runtime_core::{DynamicTool, DynamicToolRisk};
+pub use chatgpt::{
+    model_auth_key_from_env, model_auth_key_from_values, resolve_model_credential, ModelCredential,
+};
+pub use decision_model::{
+    install_embedded_decision_model_profiles, load_decision_model_profile,
+    DecisionModelProfileConfig,
+};
 pub use events::{
     CatEvent, ContextCompactionEvent, ContextCompactionSource, ContextCompactionStatus,
     ModelInputSegment, ModelInputSegmentCategory, ModelInputSnapshot, ModelInputTotals, SkillEvent,
@@ -69,8 +81,8 @@ pub use memory::{MemoryStore, ThreadHistoryMessage};
 pub use model_profile::{
     api_key_from_env, api_key_from_values, install_embedded_model_profiles,
     model_profile_key_status, resolve_model_profile_from_env, validate_model_profile_api_key,
-    ModelProfileConfig, ModelProfileKeyStatus, ModelProfileRegistry, ModelProfileSource,
-    ReasoningEffort, ThinkingMode,
+    validate_model_profile_auth, ContextCompactionMode, ModelProfileConfig, ModelProfileKeyStatus,
+    ModelProfileRegistry, ModelProfileSource, ReasoningEffort, ThinkingMode,
 };
 pub use model_usage::{AccountBalance, AccountUsage, AccountUsageStatus};
 pub use profile::{

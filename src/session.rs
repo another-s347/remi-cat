@@ -58,6 +58,31 @@ pub struct SessionRuntime {
 }
 
 impl SessionRuntime {
+    /// Apply missing metadata in one save, without turning migration into recent activity.
+    pub(crate) fn fill_metadata(
+        &mut self,
+        defaults: Vec<(String, serde_json::Map<String, serde_json::Value>)>,
+    ) -> Result<usize> {
+        let mut changed = 0;
+        for (id, fields) in defaults {
+            let Some(session) = self.store.sessions.get_mut(&id) else {
+                continue;
+            };
+            let mut updated = false;
+            for (key, value) in fields {
+                if !session.metadata.contains_key(&key) {
+                    session.metadata.insert(key, value);
+                    updated = true;
+                }
+            }
+            changed += usize::from(updated);
+        }
+        if changed > 0 {
+            self.save()?;
+        }
+        Ok(changed)
+    }
+
     pub fn patch(
         &mut self,
         session_id: &str,
@@ -414,6 +439,38 @@ impl SessionRuntime {
             .insert(session_id.clone(), session.clone());
         self.save()?;
         Ok(Some(session))
+    }
+
+    /// Commit routing and ownership together, keeping the old route if saving fails.
+    pub(crate) fn bind_desktop_session(
+        &mut self,
+        id: &str,
+        expected_update: &str,
+        platform: &str,
+        channel_id: &str,
+        fields: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Session> {
+        let key = channel_key(platform, channel_id);
+        anyhow::ensure!(!self.store.channel_index.contains_key(&key), "IM group already bound");
+        let session = self.store.sessions.get_mut(id).context("session not found")?;
+        anyhow::ensure!(session.channel_binding.platform == "desktop", "session already bound");
+        anyhow::ensure!(!session.metadata.contains_key("desktop_archived_at"), "session archived");
+        anyhow::ensure!(session.updated_at == expected_update, "会话已变化，请重新确认同步");
+        let previous = session.clone();
+        session.metadata.extend(fields);
+        match self.set_channel_binding(id, platform, channel_id) {
+            Ok(Some(updated)) => Ok(updated),
+            Ok(None) => anyhow::bail!("session not found"),
+            Err(error) => {
+                let binding = &previous.channel_binding;
+                self.store.channel_index.remove(&key);
+                self.store.channel_index.insert(
+                    channel_key(&binding.platform, &binding.channel_id), id.to_owned(),
+                );
+                self.store.sessions.insert(id.to_owned(), previous);
+                Err(error)
+            }
+        }
     }
 
     pub fn set_channel_binding(

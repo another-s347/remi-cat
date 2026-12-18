@@ -34,6 +34,12 @@ pub async fn query_account_usage(
 ) -> anyhow::Result<AccountUsage> {
     let provider = infer_provider(profile);
     let status = match provider.as_str() {
+        "chatgpt" => AccountUsageStatus::Unknown {
+            reason: format!(
+                "ChatGPT subscription usage is managed at {}",
+                crate::chatgpt::USAGE_URL
+            ),
+        },
         "deepseek" => query_deepseek_balance(profile, api_key).await?,
         "kimi" | "moonshot" => query_kimi_balance(profile, api_key).await?,
         _ => AccountUsageStatus::Unknown {
@@ -49,7 +55,7 @@ pub async fn query_account_usage(
     })
 }
 
-fn infer_provider(profile: &ModelProfileConfig) -> String {
+pub(crate) fn infer_provider(profile: &ModelProfileConfig) -> String {
     if let Some(provider) = profile
         .provider
         .as_deref()
@@ -214,7 +220,7 @@ mod tests {
             supports_images: false,
             legacy_short_term_tokens: None,
             overflow_bytes: 1,
-            auto_compress: true,
+            context_compaction: crate::ContextCompactionMode::Hard,
             description: None,
             provider: provider.map(ToOwned::to_owned),
             extra_options: serde_json::Map::new(),

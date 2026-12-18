@@ -302,6 +302,13 @@ impl PerThreadManager {
         records
     }
 
+    async fn list_timeline(&self) -> Vec<ToolTaskRecord> {
+        let mut records: Vec<ToolTaskRecord> =
+            self.store.lock().await.tasks.values().cloned().collect();
+        records.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+        records
+    }
+
     async fn get(&self, task_id: &str) -> Option<ToolTaskRecord> {
         self.store.lock().await.tasks.get(task_id).cloned()
     }
@@ -327,10 +334,6 @@ impl PerThreadManager {
 
     async fn remove_foreground(&self, task_id: &str) {
         self.running.lock().await.remove(task_id);
-        let removed = self.store.lock().await.tasks.remove(task_id).is_some();
-        if removed {
-            let _ = self.save().await;
-        }
     }
 
     async fn is_thread_running(&self) -> bool {
@@ -551,7 +554,7 @@ impl ToolTaskManager {
     }
 
     pub async fn remove_foreground(&self, task_id: &str) {
-        let thread_id = self.task_thread_map.lock().await.remove(task_id);
+        let thread_id = self.task_thread_map.lock().await.get(task_id).cloned();
         if let Some(thread_id) = thread_id {
             if let Ok(mgr) = self.get_thread(&thread_id).await {
                 mgr.remove_foreground(task_id).await;
@@ -662,6 +665,13 @@ impl ToolTaskManager {
         }
     }
 
+    pub async fn list_session_timeline(&self, thread_id: &str) -> Vec<ToolTaskRecord> {
+        match self.get_thread(thread_id).await {
+            Ok(mgr) => mgr.list_timeline().await,
+            Err(_) => Vec::new(),
+        }
+    }
+
     pub async fn list_session_background(&self, thread_id: &str) -> Vec<ToolTaskRecord> {
         let records = self.list(Some(thread_id)).await;
         let mut running = records
@@ -704,7 +714,6 @@ fn thread_store_path(store_dir: &Path, thread_id: &str) -> PathBuf {
 }
 
 fn normalize_loaded_store(store: &mut ToolTaskStore) {
-    store.tasks.retain(|_, task| task.background);
     let now = Utc::now().to_rfc3339();
     for task in store.tasks.values_mut() {
         if task.status == TOOL_TASK_RUNNING {
@@ -722,7 +731,7 @@ fn prune_completed_tasks(store: &mut ToolTaskStore) {
     let mut completed = store
         .tasks
         .values()
-        .filter(|task| task.background && task.status != TOOL_TASK_RUNNING)
+        .filter(|task| task.status != TOOL_TASK_RUNNING)
         .map(|task| {
             (
                 task.completed_at.as_deref().unwrap_or_default().to_string(),
@@ -772,7 +781,7 @@ impl Tool for ToolTasksTool {
     }
 
     fn description(&self) -> &str {
-        "List, inspect, or cancel background tool tasks. Background tasks notify the agent automatically when they finish; do not poll continuously."
+        "List, inspect, or cancel background tool tasks. For get and cancel, success describes the operation and task_success describes the task. Wait for completion notifications instead of polling."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -798,7 +807,7 @@ impl Tool for ToolTasksTool {
         async move {
             let action = arguments["action"]
                 .as_str()
-                .unwrap_or("list")
+                .unwrap_or_default()
                 .trim()
                 .to_ascii_lowercase();
             let metadata = ctx.metadata();
@@ -813,31 +822,33 @@ impl Tool for ToolTasksTool {
                 .to_string();
             Ok(ToolResult::Output(
                 stream! {
+                    use crate::runtime::collaboration::failure;
                     let value = match action.as_str() {
                         "list" => serde_json::to_value(manager.list_session_background(&thread_id).await)
                             .unwrap_or_else(|_| serde_json::json!([])),
-                        "get" => {
-                            let task_id = arguments["task_id"].as_str().unwrap_or_default();
-                            let task = manager.get(task_id).await;
-                            let task = task.filter(|task| task.thread_id == thread_id && task.background);
-                            serde_json::to_value(task)
-                                .unwrap_or(serde_json::Value::Null)
-                        }
-                        "cancel" => {
-                            let task_id = arguments["task_id"].as_str().unwrap_or_default();
-                            let task = manager.get(task_id).await;
-                            let task = if task
-                                .as_ref()
-                                .is_some_and(|task| task.thread_id == thread_id && task.background)
-                            {
-                                manager.cancel(task_id).await
+                        "get" | "cancel" => {
+                            let id = arguments["task_id"].as_str().unwrap_or_default().trim();
+                            let task = manager.get(id).await.filter(|t| t.thread_id == thread_id && t.background);
+                            let task = if action == "cancel" && task.is_some() {
+                                manager.cancel(id).await
                             } else {
-                                None
+                                task
                             };
-                            serde_json::to_value(task)
-                                .unwrap_or(serde_json::Value::Null)
+                            match task {
+                                None if id.is_empty() => failure("Include task_id for get or cancel. Copy it from tool_tasks with action=list."),
+                                None => failure("No background task matches that ID in this conversation. Use tool_tasks with action=list and copy task_id, not a session ID."),
+                                Some(task) if action == "cancel" && task.status != TOOL_TASK_CANCELLED =>
+                                    failure(format!("The task already ended ({}). Use get to view the result. No cancellation is needed.", task.status)),
+                                Some(task) => {
+                                    // The operation succeeded even if the task failed or was cancelled.
+                                    let mut value = serde_json::json!(task);
+                                    value["task_success"] = value["success"].take();
+                                    value["success"] = serde_json::json!(true);
+                                    value
+                                }
+                            }
                         }
-                        other => serde_json::json!({"error": format!("unsupported action `{other}`")}),
+                        _ => failure("Choose action=list, get or cancel. Include task_id for get and cancel."),
                     };
                     yield ToolOutput::text(serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string()));
                 }
@@ -875,9 +886,18 @@ mod tests {
     }
 
     async fn get_with_tool(tool: &ToolTasksTool, thread_id: &str, task_id: &str) -> ToolTaskRecord {
+        serde_json::from_value(task_operation(tool, thread_id, task_id, "get").await).unwrap()
+    }
+
+    async fn task_operation(
+        tool: &ToolTasksTool,
+        thread_id: &str,
+        task_id: &str,
+        action: &str,
+    ) -> serde_json::Value {
         let result = tool
             .execute(
-                serde_json::json!({"action": "get", "task_id": task_id}),
+                serde_json::json!({"action": action, "task_id": task_id}),
                 None,
                 tool_context(thread_id),
             )
@@ -1003,6 +1023,9 @@ mod tests {
         manager.promote_to_background(&task_id, true).await.unwrap();
         manager.append_output(&task_id, "start").await;
 
+        let missing = task_operation(&tool, "other", &task_id, "cancel").await;
+        assert_eq!(missing["success"], false);
+        assert!(missing["message"].as_str().unwrap().contains("task_id"));
         let running = get_with_tool(&tool, "thread-a", &task_id).await;
         assert_eq!(running.status, TOOL_TASK_RUNNING);
         assert_eq!(running.recent_output, vec!["start"]);
@@ -1018,6 +1041,32 @@ mod tests {
         assert_eq!(completed.success, Some(true));
         assert_eq!(completed.result_preview.as_deref(), Some("start\nend"));
         assert_eq!(completed.recent_output, vec!["start", "end"]);
+        let late = task_operation(&tool, "thread-a", &task_id, "cancel").await;
+        assert_eq!(late["success"], false);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_running_task_reports_operation_success() {
+        let manager = ToolTaskManager::load(temp_data_dir("tool-cancel")).unwrap();
+        let tool = ToolTasksTool::new(manager.clone());
+        let id = manager
+            .start(
+                "thread".into(),
+                "run".into(),
+                "call".into(),
+                "bash".into(),
+                serde_json::json!({}),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        manager.promote_to_background(&id, true).await.unwrap();
+        for action in ["cancel", "get"] {
+            let result = task_operation(&tool, "thread", &id, action).await;
+            assert!(crate::tool_pretty::tool_success(&result.to_string()));
+            assert_eq!(result["task_success"], false);
+            assert_eq!(result["status"], TOOL_TASK_CANCELLED);
+        }
     }
 
     #[tokio::test]
@@ -1350,7 +1399,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn foreground_records_are_hidden_and_removed() {
+    async fn foreground_records_are_hidden_from_background_list_but_restored_in_timeline() {
         let manager = ToolTaskManager::load(temp_data_dir("foreground-cleanup")).unwrap();
         let task_id = manager
             .start(
@@ -1366,7 +1415,14 @@ mod tests {
 
         assert!(manager.list(Some("thread-a")).await.is_empty());
         manager.remove_foreground(&task_id).await;
-        assert!(manager.get(&task_id).await.is_none());
+        manager.finish(&task_id, true, 1, "ok".to_string()).await;
+        assert!(manager.list(Some("thread-a")).await.is_empty());
+        let restored = ToolTaskManager::load_store_dir(manager.store_dir.clone()).unwrap();
+        assert_eq!(restored.list_session_timeline("thread-a").await.len(), 1);
+        assert_eq!(
+            restored.get(&task_id).await.unwrap().status,
+            TOOL_TASK_COMPLETED
+        );
     }
 
     #[tokio::test]

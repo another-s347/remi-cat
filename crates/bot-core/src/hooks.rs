@@ -558,7 +558,7 @@ async fn run_hook(hook: LoadedHook, context: HookContext, event_payload: Value) 
 fn shell_command(command: &str) -> Command {
     #[cfg(windows)]
     {
-        let mut cmd = Command::new("cmd.exe");
+        let mut cmd = crate::background_process::tokio_command("cmd.exe");
         // `/S /C` strips exactly one outer quote pair. Supplying that pair here
         // preserves the inner quotes around an executable path (including paths
         // with spaces) instead of making them part of the command name.
@@ -910,10 +910,13 @@ fn write_hash_set(path: &Path, values: &HashSet<String>) -> std::io::Result<()> 
     }
     let mut values = values.iter().cloned().collect::<Vec<_>>();
     values.sort();
-    std::fs::write(
-        path,
-        serde_json::to_string_pretty(&values).unwrap_or_default(),
-    )
+    use std::io::Write;
+    let parent=path.parent().ok_or_else(||std::io::Error::other("missing Hook state directory"))?;
+    let mut temporary=tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(serde_json::to_string_pretty(&values).map_err(std::io::Error::other)?.as_bytes())?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path).map_err(|error|error.error)?;
+    Ok(())
 }
 
 pub fn canonical_tool_name(name: &str) -> String {
@@ -1013,6 +1016,24 @@ mod tests {
     use std::sync::Mutex;
 
     static HOOK_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_background_hook_preserves_pipes_without_console() {
+        use crate::background_process::tests::{verify, CONSOLE_PROBE};
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("console probe.ps1");
+        std::fs::write(&script, CONSOLE_PROBE).unwrap();
+        verify(
+            shell_command(&format!(
+                "powershell.exe -NoProfile -NonInteractive -File \"{}\"",
+                script.display()
+            ))
+            .output()
+            .await
+            .unwrap(),
+        );
+    }
 
     #[test]
     fn nonzero_hook_exit_is_reported_as_failure() {

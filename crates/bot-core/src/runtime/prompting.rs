@@ -1,7 +1,7 @@
 use remi_agentloop::prelude::{Content, ContentPart, LoopInput, Message, Role};
 
 use crate::{
-    context_budget_tokens, estimate_model_input_tokens, skill, todo, ModelInputSegment,
+    context_budget_tokens, estimate_model_input_tokens, skill, ModelInputSegment,
     ModelInputSegmentCategory, ModelInputSnapshot, ModelInputTotals, SkillDocument, SkillSummary,
 };
 
@@ -15,25 +15,40 @@ const PINNED_SKILLS_GET_HINT: &str =
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SkillPromptToolAvailability {
+    pub(crate) search: bool,
     pub(crate) skill_search: bool,
     pub(crate) skill_get: bool,
     pub(crate) fs_read: bool,
+    collaboration: bool,
 }
 
 impl SkillPromptToolAvailability {
     pub(crate) const fn new(skill_search: bool, skill_get: bool, fs_read: bool) -> Self {
         Self {
+            search: false,
             skill_search,
             skill_get,
             fs_read,
+            collaboration: false,
         }
+    }
+
+    pub(crate) const fn with_search(mut self, available: bool) -> Self {
+        self.search = available;
+        self
+    }
+
+    pub(crate) const fn with_collaboration(mut self, available: bool) -> Self {
+        self.collaboration = available;
+        self
     }
 
     const fn without_skill_discovery(self) -> Self {
         Self {
+            search: false,
             skill_search: false,
             skill_get: false,
-            fs_read: self.fs_read,
+            ..self
         }
     }
 
@@ -59,7 +74,7 @@ pub(crate) fn insert_single_chat_sender_system_prompt(
     let Some(prompt) = prompt else {
         return;
     };
-    history.insert(insertion_index.min(history.len()), Message::system(prompt));
+    history.insert(insertion_index.min(history.len()), crate::local_trace::tag_prompt(Message::system(prompt), "system_prompt"));
 }
 
 pub(crate) fn insert_skill_injection_prompts(
@@ -83,7 +98,7 @@ pub(crate) fn insert_skill_injection_prompts(
         );
         history.insert(
             (insertion_index + offset).min(history.len()),
-            Message::system(prompt),
+            crate::local_trace::tag_prompt(Message::system(prompt), "skill_injection"),
         );
         offset += 1;
     }
@@ -95,11 +110,12 @@ pub(crate) fn insert_pinned_skill_prompt(
     skills: &[SkillSummary],
     context_tokens: u32,
     tool_availability: SkillPromptToolAvailability,
-) {
+) -> bool {
     let Some(prompt) = pinned_skill_prompt(skills, context_tokens, tool_availability) else {
-        return;
+        return false;
     };
-    history.insert(insertion_index.min(history.len()), Message::system(prompt));
+    history.insert(insertion_index.min(history.len()), crate::local_trace::tag_prompt(Message::system(prompt), "skill_injection"));
+    true
 }
 
 pub(crate) fn pinned_skill_prompt(
@@ -110,6 +126,11 @@ pub(crate) fn pinned_skill_prompt(
     let mut pinned = skills
         .iter()
         .filter(|skill| skill.pin)
+        .filter(|skill| {
+            tool_availability.collaboration
+                || skill.source != "builtin"
+                || skill.name != super::native_agents::SKILL_NAME
+        })
         .cloned()
         .collect::<Vec<_>>();
     if pinned.is_empty() {
@@ -194,6 +215,13 @@ fn skill_resource_hint(
 fn pinned_skills_discovery_hint(
     tool_availability: SkillPromptToolAvailability,
 ) -> Option<&'static str> {
+    if tool_availability.search {
+        return Some(if tool_availability.skill_get {
+            "Discover more skills with `search` using scope=\"skills\", then load instructions with `skill__get`."
+        } else {
+            "Discover more skills with `search` using scope=\"skills\"."
+        });
+    }
     match (tool_availability.skill_search, tool_availability.skill_get) {
         (true, true) => Some(PINNED_SKILLS_SEARCH_AND_GET_HINT),
         (true, false) => Some(PINNED_SKILLS_SEARCH_HINT),
@@ -266,44 +294,65 @@ pub(crate) fn model_input_snapshot_from_loop_input(
     model_profile_id: &str,
     model: &str,
 ) -> Option<ModelInputSnapshot> {
-    let LoopInput::Start {
-        message,
-        history,
-        metadata,
-        user_state,
-        ..
-    } = input
-    else {
-        return None;
-    };
-
     let mut segments = Vec::new();
-    for (index, message) in history.iter().enumerate() {
-        append_message_model_input_segments(&mut segments, index, message);
-    }
-    append_segment(
-        &mut segments,
-        ModelInputSegmentCategory::CurrentUser,
-        Some("user".to_string()),
-        "Current user input".to_string(),
-        content_to_model_input_text(&message.content),
-    );
-    if let Some(metadata) = metadata {
-        append_json_segment(
-            &mut segments,
-            ModelInputSegmentCategory::Metadata,
-            "Request metadata",
+    let user_state = match input {
+        LoopInput::Start {
+            message,
+            history,
             metadata,
-        );
-    }
-    if let Some(message_metadata) = &message.metadata {
-        append_json_segment(
-            &mut segments,
-            ModelInputSegmentCategory::Metadata,
-            "Message metadata",
-            message_metadata,
-        );
-    }
+            user_state,
+            ..
+        } => {
+            for (index, message) in history.iter().enumerate() {
+                append_message_model_input_segments(&mut segments, index, message);
+            }
+            append_content_segment(
+                &mut segments,
+                ModelInputSegmentCategory::CurrentUser,
+                Some("user".to_string()),
+                "Current user input".to_string(),
+                &message.content,
+            );
+            if let Some(metadata) = metadata.as_ref().and_then(super::model_provider::model_visible_metadata) {
+                append_json_segment(
+                    &mut segments,
+                    ModelInputSegmentCategory::Metadata,
+                    "Request metadata",
+                    &metadata,
+                );
+            }
+            if let Some(message_metadata) = message.metadata.as_ref().and_then(super::model_provider::model_visible_metadata) {
+                append_json_segment(
+                    &mut segments,
+                    ModelInputSegmentCategory::Metadata,
+                    "Message metadata",
+                    &message_metadata,
+                );
+            }
+            user_state.as_ref()
+        }
+        LoopInput::Resume { state, results, .. } => {
+            for (index, message) in state.messages.iter().enumerate() {
+                append_message_model_input_segments(&mut segments, index, message);
+            }
+            for result in results {
+                let tool_call_id = match result {
+                    remi_agentloop::prelude::ToolCallOutcome::Result { tool_call_id, .. }
+                    | remi_agentloop::prelude::ToolCallOutcome::Error { tool_call_id, .. } => {
+                        tool_call_id
+                    }
+                };
+                append_segment(
+                    &mut segments,
+                    ModelInputSegmentCategory::ToolOutput,
+                    Some("tool".to_string()),
+                    format!("Pending tool result: {tool_call_id}"),
+                    serde_json::to_string(result).unwrap_or_else(|_| format!("{result:?}")),
+                );
+            }
+            Some(&state.user_state)
+        }
+    };
     if let Some(user_state) = user_state {
         append_json_segment(
             &mut segments,
@@ -370,8 +419,19 @@ fn append_message_model_input_segments(
         }
     }
 
+    let origin = message.metadata.as_ref().and_then(|value| value.get("trace_prompt_origin")).and_then(serde_json::Value::as_str);
     let category = if message.tool_call_id.is_some() {
         ModelInputSegmentCategory::ToolOutput
+    } else if origin == Some("environment") {
+        ModelInputSegmentCategory::Environment
+    } else if origin == Some("memory") {
+        ModelInputSegmentCategory::Memory
+    } else if origin == Some("hook") {
+        ModelInputSegmentCategory::Hook
+    } else if origin == Some("output_protocol") {
+        ModelInputSegmentCategory::OutputProtocol
+    } else if origin == Some("skill_injection") {
+        ModelInputSegmentCategory::SkillInjection
     } else if message.role == Role::System {
         let text = content_to_model_input_text(&message.content);
         if text.starts_with("Skill `") && text.contains(" loaded for this turn from ") {
@@ -383,12 +443,12 @@ fn append_message_model_input_segments(
         ModelInputSegmentCategory::History
     };
 
-    append_segment(
+    append_content_segment(
         segments,
         category,
         Some(role_name(&message.role)),
         message_segment_title(index, message),
-        content_to_model_input_text(&message.content),
+        &message.content,
     );
     if let Some(reasoning) = &message.reasoning_content {
         append_segment(
@@ -399,12 +459,12 @@ fn append_message_model_input_segments(
             reasoning.clone(),
         );
     }
-    if let Some(metadata) = &message.metadata {
+    if let Some(metadata) = message.metadata.as_ref().and_then(super::model_provider::model_visible_metadata) {
         append_json_segment(
             segments,
             ModelInputSegmentCategory::Metadata,
             &format!("Message metadata {}", index + 1),
-            metadata,
+            &metadata,
         );
     }
 }
@@ -460,53 +520,28 @@ fn append_segment(
     });
 }
 
-fn content_to_model_input_text(content: &Content) -> String {
-    match content {
-        Content::Text(text) => text.clone(),
-        Content::Parts(parts) => parts
-            .iter()
-            .map(content_part_to_model_input_text)
-            .collect::<Vec<_>>()
-            .join("\n"),
-    }
-}
-
-fn content_part_to_model_input_text(part: &ContentPart) -> String {
-    match part {
-        ContentPart::Text { text } => text.clone(),
-        ContentPart::ImageUrl { image_url } => {
-            format!("[image_url] {}", image_url.url)
-        }
-        ContentPart::ImageBase64 { media_type, data } => {
-            format!("[image_base64] {media_type}, {} bytes", data.len())
-        }
-        ContentPart::Audio { .. } => "[audio]".to_string(),
-        ContentPart::File { .. } => {
-            serde_json::to_string(part).unwrap_or_else(|_| "[file]".to_string())
-        }
-    }
-}
-
-pub(crate) fn append_thread_todo_system_prompt(
-    history: &mut Vec<Message>,
-    user_state: &serde_json::Value,
+fn append_content_segment(
+    segments: &mut Vec<ModelInputSegment>,
+    category: ModelInputSegmentCategory,
+    role: Option<String>,
+    title: String,
+    content: &Content,
 ) {
-    if let Some(prompt) = todo::latest_unfinished_batch_system_prompt(user_state) {
-        history.push(Message::system(prompt));
-    }
+    append_segment(
+        segments,
+        category,
+        role,
+        title,
+        content_to_model_input_text(content),
+    );
+    segments
+        .last_mut()
+        .expect("segment just appended")
+        .token_estimate = crate::token_usage::estimate_content_tokens(content);
 }
 
-pub(crate) fn route_thread_todo_prompt(
-    history: &mut Vec<Message>,
-    user_state: &serde_json::Value,
-    supervisor_active: bool,
-) -> Option<String> {
-    if supervisor_active {
-        todo::latest_unfinished_batch_system_prompt(user_state)
-    } else {
-        append_thread_todo_system_prompt(history, user_state);
-        None
-    }
+fn content_to_model_input_text(content: &Content) -> String {
+    crate::token_usage::content_accounting_text(content)
 }
 
 pub(crate) fn single_chat_sender_system_prompt(
@@ -596,8 +631,25 @@ mod tests {
     use crate::{estimate_model_input_tokens, SkillDocument, SkillSummary};
     use remi_agentloop::prelude::Message;
 
+    #[test]
+    fn model_input_snapshot_excludes_host_scope_from_request_and_messages() {
+        use remi_agentloop::prelude::LoopInput;
+        let input = LoopInput::start("hello")
+            .metadata(serde_json::json!({"host_context":{"target":"PRIVATE_REQUEST"},"thread_id":"test"}))
+            .message_metadata(serde_json::json!({"host_context":{"target":"PRIVATE_MESSAGE"},"sender_user_id":"visible-sender"}));
+        let snapshot = super::model_input_snapshot_from_loop_input(&input, &[], "test", None, "model", "model").unwrap();
+        let text = serde_json::to_string(&snapshot).unwrap();
+        assert!(!text.contains("PRIVATE_REQUEST") && !text.contains("PRIVATE_MESSAGE"));
+        assert!(text.contains("visible-sender"));
+        if let LoopInput::Start { metadata, message, .. } = input {
+            assert_eq!(metadata.unwrap()["host_context"]["target"], "PRIVATE_REQUEST");
+            assert_eq!(message.metadata.unwrap()["host_context"]["target"], "PRIVATE_MESSAGE");
+        } else { panic!("unexpected input"); }
+    }
+
     fn skill(name: &str, description: &str, pin: bool) -> SkillSummary {
         SkillSummary {
+            association: None,
             id: name.to_string(),
             name: name.to_string(),
             description: description.to_string(),
@@ -612,6 +664,7 @@ mod tests {
 
     fn skill_document() -> SkillDocument {
         SkillDocument {
+            association: None,
             id: "docs".to_string(),
             name: "docs".to_string(),
             description: "Docs workflow".to_string(),
@@ -624,6 +677,22 @@ mod tests {
             parent_id: None,
             children: Vec::new(),
         }
+    }
+
+    #[test]
+    fn collaboration_summary_requires_tools_but_not_skill_get() {
+        let builtin = super::super::native_agents::skill();
+        let mut summary = skill(builtin.name, builtin.description, true);
+        summary.source = "builtin".into();
+        let skills = [summary];
+        let tools = SkillPromptToolAvailability::new(false, false, false);
+        assert!(pinned_skill_prompt(&skills, 128_000, tools).is_none());
+        let prompt = pinned_skill_prompt(&skills, 128_000, tools.with_collaboration(true)).unwrap();
+        for name in ["agent__discover", "agent__inspect", "agent__chat", "scope=recent",
+                     "new session", "follow-ups", "in parallel", "without polling", "verify and combine"] {
+            assert!(prompt.contains(name));
+        }
+        assert!(!prompt.contains("skill__get"));
     }
 
     #[test]
@@ -673,6 +742,20 @@ mod tests {
         assert!(prompt.contains("beta"));
         assert!(prompt.contains("..."));
         assert!(estimate_model_input_tokens(&prompt) <= 40);
+    }
+
+    #[test]
+    fn pinned_skill_prompt_prefers_unified_search_when_both_routes_exist() {
+        let prompt = pinned_skill_prompt(
+            &[skill("alpha", "Pinned", true)],
+            128000,
+            SkillPromptToolAvailability::new(true, true, true).with_search(true),
+        )
+        .unwrap();
+        assert!(prompt.contains("`search`"));
+        assert!(prompt.contains("scope=\"skills\""));
+        assert!(prompt.contains("`skill__get`"));
+        assert!(!prompt.contains("`skill__search`"));
     }
 
     #[test]

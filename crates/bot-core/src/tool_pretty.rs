@@ -76,6 +76,19 @@ impl PrettyToolCall {
 
 pub fn tool_success(result: &str) -> bool {
     let trimmed = result.trim();
+    // PTY bash appends its authoritative exit status after the final screen.
+    if let Some(last) = trimmed.lines().next_back() {
+        if let Some(status) = last.strip_suffix(']') {
+            if status.starts_with("[PTY timed out; exit code ") {
+                return false;
+            }
+            if let Some(code) = status.strip_prefix("[PTY exited with code ") {
+                if let Ok(code) = code.parse::<i32>() {
+                    return code == 0;
+                }
+            }
+        }
+    }
     if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
         if value.get("success").and_then(Value::as_bool) == Some(false) {
             return false;
@@ -207,6 +220,11 @@ fn describe_started(name: &str, args: &Value) -> (String, String) {
                 "搜索当前会话与命名记忆".to_string(),
             )
         }
+        "context__manage" => ("整理上下文".to_string(), describe_content_bytes(args)),
+        "todo" => describe_todo(
+            &format!("todo__{}", string_arg(args, "action").unwrap_or("list")),
+            args,
+        ),
         value if value.starts_with("todo__") => describe_todo(value, args),
         "tool_tasks" => describe_tool_tasks(args),
         "ask_user_question" => {
@@ -220,6 +238,9 @@ fn describe_started(name: &str, args: &Value) -> (String, String) {
             "调用 Codex 子会话".to_string(),
             "等待 Codex 回复".to_string(),
         ),
+        "agent__discover" => ("查找 Agent 或会话".into(), "正在查找".into()),
+        "agent__inspect" => ("查看 Agent 或会话".into(), "正在读取".into()),
+        "agent__chat" => ("与 Agent 对话".into(), "等待回复".into()),
         value if value.starts_with("agent__") => {
             let agent = value.strip_prefix("agent__").unwrap_or(value);
             (format!("调用 agent {agent}"), "等待子会话回复".to_string())
@@ -285,7 +306,7 @@ fn describe_completed(name: &str, args: &Value, result: &str, success: bool) -> 
         ),
         "memory__upsert_named" => structured_result_summary(result)
             .unwrap_or_else(|| format!("已更新记忆 {}", string_arg(args, "name").unwrap_or(""))),
-        value if value.starts_with("todo__") || value == "tool_tasks" => {
+        value if value.starts_with("todo__") || value == "todo" || value == "tool_tasks" => {
             structured_result_summary(result).unwrap_or(started)
         }
         "ask_user_question" => {
@@ -295,6 +316,7 @@ fn describe_completed(name: &str, args: &Value, result: &str, success: bool) -> 
         "ssh" => ssh_summary(args, result),
         "manage_yourself" => remi_command_summary(args, result),
         "codex" => acp_chat_summary(result).unwrap_or_else(|| "Codex 子会话已完成".to_string()),
+        "agent__discover" | "agent__inspect" => "查询完成".into(),
         value if value.starts_with("agent__") => "子会话已完成".to_string(),
         _ => structured_result_summary(result).unwrap_or(started),
     };
@@ -328,13 +350,20 @@ fn describe_todo(name: &str, args: &Value) -> (String, String) {
             )
         }
         "todo__list" => ("查看 Todo".to_string(), "列出当前待办事项".to_string()),
-        "todo__complete" => (
-            format!(
-                "完成 Todo #{}",
-                id.map_or("?".to_string(), |id| id.to_string())
-            ),
-            "标记待办为已完成".to_string(),
-        ),
+        "todo__complete" => {
+            let ids = args
+                .get("ids")
+                .and_then(Value::as_array)
+                .map(|ids| {
+                    ids.iter()
+                        .filter_map(Value::as_u64)
+                        .map(|id| format!("#{id}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_else(|| id.map_or("#?".into(), |id| format!("#{id}")));
+            (format!("完成 Todo {ids}"), "标记待办为已完成".into())
+        }
         "todo__update" => (
             format!(
                 "更新 Todo #{}",
@@ -765,16 +794,8 @@ fn ssh_target_preview(args: &Value) -> String {
     format!("{user}{host}{port}")
 }
 
-fn bash_summary(args: &Value, result: &str) -> String {
-    let command = bash_command_preview(args);
-    let line_count = result.lines().count();
-    if line_count == 0 {
-        format!("{command}\n无输出")
-    } else if let Some(preview) = bash_output_preview(result) {
-        format!("{command}\n输出 {line_count} 行:\n{preview}")
-    } else {
-        format!("{command}\n输出 {line_count} 行")
-    }
+fn bash_summary(args: &Value, _result: &str) -> String {
+    bash_command_preview(args)
 }
 
 fn ssh_summary(args: &Value, result: &str) -> String {
@@ -890,7 +911,7 @@ mod tests {
     }
 
     #[test]
-    fn formats_bash_command_and_first_three_output_lines_on_separate_lines() {
+    fn formats_bash_command_without_repeating_output() {
         let pretty = PrettyToolCall::completed(
             "1",
             "bash",
@@ -900,8 +921,7 @@ mod tests {
             42,
         );
 
-        assert_eq!(pretty.summary, "$ cargo test\n输出 4 行:\none\ntwo\nthree");
-        assert!(!pretty.summary.contains("four"));
+        assert_eq!(pretty.summary, "$ cargo test");
     }
 
     #[test]
@@ -946,6 +966,9 @@ mod tests {
         assert!(!tool_success(r#"{"success":false,"message":"failed"}"#));
         assert!(!tool_success(r#"{"error":"permission denied"}"#));
         assert!(tool_success("ok"));
+        assert!(tool_success("built\n\n[PTY exited with code 0]"));
+        assert!(!tool_success("failed\n\n[PTY exited with code 2]"));
+        assert!(!tool_success("[PTY timed out; exit code 0]"));
     }
 
     #[test]
@@ -976,6 +999,14 @@ mod tests {
                 "todo__add",
                 json!({"title":"Release","items":[{"title":"Test"}]}),
             ),
+            (
+                "todo",
+                json!({"action":"add","title":"Plan","items":[{"title":"Test"}]}),
+            ),
+            ("todo", json!({"action":"list"})),
+            ("todo", json!({"action":"complete","ids":[1,2]})),
+            ("todo", json!({"action":"update","id":1,"content":"Ship"})),
+            ("todo", json!({"action":"remove","id":1})),
             ("todo__list", json!({})),
             ("todo__complete", json!({"id":1})),
             ("todo__update", json!({"id":1,"content":"Ship"})),

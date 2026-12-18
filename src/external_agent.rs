@@ -7,8 +7,10 @@ use anyhow::Context;
 use bot_core::{DynamicTool, DynamicToolRisk};
 use futures::{future::join_all, stream};
 use remi_agentloop::prelude::{AgentError, ToolOutput, ToolResult};
+use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use tokio::io::AsyncReadExt;
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::time::Instant;
 
@@ -26,7 +28,47 @@ pub(crate) struct ExternalAgentClient {
     output: ChildStdout,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ExternalAgentEvent {
+    pub kind: String,
+    pub task_id: Option<String>,
+    pub context_id: Option<String>,
+    pub payload: serde_json::Value,
+}
+
 impl ExternalAgentClient {
+    async fn spawn_ssh(host: &str, reference: &str, workspace: Option<&str>) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !host.starts_with('-') && !host.is_empty()
+                && host.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"@._-".contains(&byte)),
+            "invalid SSH host"
+        );
+        anyhow::ensure!(
+            reference == "default"
+                || (reference.starts_with('@')
+                    && reference.len() > 1
+                    && reference[1..].bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))),
+            "SSH Profile must be default or a registered @alias"
+        );
+        let mut command = tokio::process::Command::new("ssh");
+        command.args([
+            "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+            "-o", "ConnectTimeout=10", "-o", "ClearAllForwardings=yes",
+            "--", host,
+        ]);
+        command.arg(ssh_a2a_command(reference, workspace)?);
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.as_std_mut().creation_flags(0x08000000);
+        }
+        let mut child = command.spawn().context("starting SSH A2A transport")?;
+        let input = child.stdin.take().context("SSH stdin unavailable")?;
+        let output = child.stdout.take().context("SSH stdout unavailable")?;
+        Ok(Self { child, input, output })
+    }
+
     pub(crate) async fn spawn(
         profile: &InstanceProfile,
         registry_root: &Path,
@@ -39,6 +81,7 @@ impl ExternalAgentClient {
             let mut command = tokio::process::Command::new("cmd.exe");
             command.args(["/D", "/S", "/C"]);
             command.as_std_mut().raw_arg(format!("\"{command_line}\""));
+            command.creation_flags(0x08000000);
             command
         };
         #[cfg(not(windows))]
@@ -47,6 +90,9 @@ impl ExternalAgentClient {
             command.args(["-c", &command_line]);
             command
         };
+        let dotenv_path = std::env::var_os("REMI_SECRET_DOTENV_PATH")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| registry_root.join(".env"));
         command
             .env("REMI_PROFILE_ID", &profile.manifest.id)
             .env("REMI_DATA_DIR", &profile.data_dir)
@@ -60,6 +106,7 @@ impl ExternalAgentClient {
             .env("REMI_WORKFLOWS_DIR", &profile.workflows_dir)
             .env("REMI_A2A_TRANSPORT", "stdio")
             .env("REMI_PROFILE_REGISTRY_ROOT", registry_root)
+            .env("REMI_SECRET_DOTENV_PATH", dotenv_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -123,6 +170,8 @@ impl ExternalAgentClient {
         named: &str,
         task: &str,
         agent_id: Option<&str>,
+        output_context: Option<&crate::OutputProtocolContext>,
+        handoff_context: Option<&crate::A2aConversationContext>,
     ) -> anyhow::Result<String> {
         let card = self.agent_card().await?;
         if !card
@@ -143,6 +192,9 @@ impl ExternalAgentClient {
                 "agentId": agent_id,
                 "namedSession": named,
                 "chain": [caller_profile_id, target_profile_id],
+                "conversationId": named,
+                "outputContext": output_context,
+                "handoffContext": handoff_context,
             }),
         );
         let id = uuid::Uuid::new_v4().to_string();
@@ -203,6 +255,201 @@ impl ExternalAgentClient {
         Ok(answer)
     }
 
+    async fn ask_stream(
+        &mut self,
+        caller_profile_id: &str,
+        target_profile_id: &str,
+        named: &str,
+        task: &str,
+        agent_id: Option<&str>,
+        events: &tokio::sync::mpsc::UnboundedSender<ExternalAgentEvent>,
+        mut cancel: tokio::sync::watch::Receiver<bool>,
+        mut approvals: tokio::sync::mpsc::UnboundedReceiver<(String, bot_core::ToolApprovalDecision)>,
+        mut questions: Option<tokio::sync::mpsc::UnboundedReceiver<bot_core::UserQuestionResponse>>,
+    ) -> anyhow::Result<String> {
+        let card = self.agent_card().await?;
+        anyhow::ensure!(card.supported_interfaces.iter().any(|interface| interface.protocol_binding == "urn:remi:a2a:binding:stdio-json:v1"), "local external agent does not advertise the Remi stdio A2A binding");
+        let context_id = stable_context_id(caller_profile_id, target_profile_id, named, agent_id);
+        let invocation = "urn:remi:a2a:invocation-context:v1".to_string();
+        let mut metadata = std::collections::HashMap::new();
+        metadata.insert(invocation.clone(), json!({"callerProfile": caller_profile_id, "targetProfile": target_profile_id, "agentId": agent_id, "namedSession": named, "chain": [caller_profile_id, target_profile_id]}));
+        let id = uuid::Uuid::new_v4().to_string();
+        write_frame(
+            &mut self.input,
+            &StdioA2aRequest::MessageStream {
+                id: id.clone(),
+                request: SendMessageRequest {
+                    message: Message {
+                        message_id: uuid::Uuid::new_v4().to_string(),
+                        context_id: Some(context_id.clone()),
+                        task_id: None,
+                        role: Role::User,
+                        parts: vec![Part::text(task)],
+                        metadata: Some(metadata),
+                        extensions: Some(vec![invocation]),
+                        reference_task_ids: None,
+                    },
+                    configuration: None,
+                    metadata: None,
+                    tenant: None,
+                },
+            },
+        )
+        .await?;
+        let mut answer = String::new();
+        let mut terminal = None;
+        let mut assigned_task: Option<String> = None;
+        let mut pending_decisions = std::collections::HashMap::<String, String>::new();
+        let mut pending_questions = std::collections::HashMap::<String, String>::new();
+        let deadline = Instant::now() + AGENT_TASK_TIMEOUT;
+        loop {
+            let response = {
+                let incoming = read_frame_until(&mut self.output, deadline, "task completion");
+                tokio::pin!(incoming);
+                loop {
+                    tokio::select! {
+                        result = &mut incoming => break result?,
+                        changed = cancel.changed() => {
+                            if changed.is_err() || *cancel.borrow() {
+                                if let Some(task_id) = assigned_task.as_ref() {
+                                    let cancel_id = uuid::Uuid::new_v4().to_string();
+                                    let _ = write_frame(&mut self.input, &StdioA2aRequest::Cancel { id: cancel_id, task_id: task_id.clone(), context_id: context_id.clone() }).await;
+                                }
+                                anyhow::bail!("A2A request cancelled");
+                            }
+                            continue;
+                        }
+                        Some((approval_id, decision)) = approvals.recv() => {
+                            if let Some(task_id) = assigned_task.as_ref() {
+                                let approval_request_id = uuid::Uuid::new_v4().to_string();
+                                write_frame(&mut self.input, &StdioA2aRequest::ApprovalDecision {
+                                    id: approval_request_id.clone(),
+                                    task_id: task_id.clone(),
+                                    approval_id: approval_id.clone(),
+                                    decision,
+                                }).await?;
+                                pending_decisions.insert(approval_request_id, approval_id);
+                            }
+                        }
+                        question = async {
+                            match &mut questions {
+                                Some(questions) => questions.recv().await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            if let Some(response) = question {
+                                if let Some(task_id) = assigned_task.as_ref() {
+                                    let request_id = uuid::Uuid::new_v4().to_string();
+                                    let question_id = response.question_id.clone();
+                                    write_frame(&mut self.input, &StdioA2aRequest::QuestionResponse {
+                                        id: request_id.clone(), task_id: task_id.clone(), response,
+                                    }).await?;
+                                    pending_questions.insert(request_id, question_id);
+                                }
+                            } else {
+                                questions = None;
+                            }
+                        }
+                    }
+                }
+            };
+            let Some(response) = response else {
+                anyhow::bail!("local external agent exited during A2A task")
+            };
+            match response {
+                StdioA2aResponse::TaskAssigned {
+                    id: response_id,
+                    task_id,
+                    context_id,
+                } if response_id == id => {
+                    assigned_task = Some(task_id.clone());
+                    let _ = events.send(ExternalAgentEvent {
+                        kind: "task_assigned".into(),
+                        task_id: Some(task_id),
+                        context_id: Some(context_id),
+                        payload: json!({}),
+                    });
+                }
+                StdioA2aResponse::Event {
+                    id: response_id,
+                    event,
+                } if response_id == id => {
+                    if let StreamResponse::ArtifactUpdate(update) = &event {
+                        if update.artifact.artifact_id == "remi-activity" {
+                            if let Ok(parts) = serde_json::to_value(&update.artifact.parts) {
+                                for (activity_kind, event_kind) in [
+                                    ("approval_requested", "approval_requested"),
+                                    ("user_question_requested", "question_requested"),
+                                    ("user_question_updated", "question_requested"),
+                                    ("user_question_resolved", "question_resolved"),
+                                ] {
+                                    if let Some(activity) = find_activity(&parts, activity_kind) {
+                                        let _ = events.send(ExternalAgentEvent {
+                                            kind: event_kind.into(),
+                                            task_id: assigned_task.clone(),
+                                            context_id: Some(context_id.clone()),
+                                            payload: activity.get("data").cloned().unwrap_or_else(|| json!({})),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let payload = serde_json::to_value(&event).unwrap_or_else(|_| json!({}));
+                    let _ = events.send(ExternalAgentEvent {
+                        kind: "event".into(),
+                        task_id: assigned_task.clone(),
+                        context_id: Some(context_id.clone()),
+                        payload,
+                    });
+                    collect_event(event, &mut answer, &mut terminal);
+                }
+                StdioA2aResponse::Done { id: response_id } if response_id == id => break,
+                StdioA2aResponse::Done { id: response_id } => {
+                    pending_questions.remove(&response_id);
+                    if let Some(approval_id) = pending_decisions.remove(&response_id) {
+                        let _ = events.send(ExternalAgentEvent {
+                            kind: "approval_decision_accepted".into(),
+                            task_id: assigned_task.clone(),
+                            context_id: Some(context_id.clone()),
+                            payload: json!({"id": approval_id}),
+                        });
+                    }
+                }
+                StdioA2aResponse::Error { id: response_id, message } if pending_questions.contains_key(&response_id) => {
+                    let _ = events.send(ExternalAgentEvent {
+                        kind: "question_error".into(),
+                        task_id: assigned_task.clone(),
+                        context_id: Some(context_id.clone()),
+                        payload: json!({"id":pending_questions.remove(&response_id),"message":message}),
+                    });
+                }
+                StdioA2aResponse::Error { id: response_id, message } if pending_decisions.contains_key(&response_id) => {
+                    let approval_id = pending_decisions.remove(&response_id).unwrap_or_default();
+                    let _ = events.send(ExternalAgentEvent {
+                        kind: "approval_decision_error".into(),
+                        task_id: assigned_task.clone(),
+                        context_id: Some(context_id.clone()),
+                        payload: json!({"id": approval_id, "message": message}),
+                    });
+                }
+                StdioA2aResponse::Error {
+                    id: response_id,
+                    message,
+                } if response_id == id => anyhow::bail!(message),
+                _ => {}
+            }
+        }
+        if terminal.is_some_and(|state| state != TaskState::Completed) {
+            anyhow::bail!("external agent task did not complete successfully");
+        }
+        anyhow::ensure!(
+            !answer.is_empty(),
+            "external agent completed without an answer artifact"
+        );
+        Ok(answer)
+    }
+
     pub(crate) async fn shutdown(mut self) -> anyhow::Result<()> {
         let id = uuid::Uuid::new_v4().to_string();
         let _ = write_frame(
@@ -218,6 +465,30 @@ impl ExternalAgentClient {
             anyhow::bail!("local external agent exited with {status}");
         }
         Ok(())
+    }
+}
+
+fn ssh_a2a_command(reference: &str, workspace: Option<&str>) -> anyhow::Result<String> {
+    let mut command = "RUST_LOG=off remi-cat a2a stdio".to_string();
+    if reference != "default" {
+        command.push_str(&format!(" --profile {reference}"));
+    }
+    if let Some(path) = workspace {
+        anyhow::ensure!(path.starts_with('/') && !path.contains('\0'), "invalid absolute SSH workspace");
+        let quoted = path.replace('\'', "'\"'\"'");
+        command.push_str(&format!(" --workspace '{quoted}'"));
+    }
+    Ok(command)
+}
+
+fn find_activity<'a>(value: &'a serde_json::Value, kind: &str) -> Option<&'a serde_json::Value> {
+    if value.get("event").and_then(serde_json::Value::as_str) == Some(kind) {
+        return Some(value);
+    }
+    match value {
+        serde_json::Value::Array(rows) => rows.iter().find_map(|row| find_activity(row, kind)),
+        serde_json::Value::Object(rows) => rows.values().find_map(|row| find_activity(row, kind)),
+        _ => None,
     }
 }
 
@@ -260,10 +531,10 @@ fn append_parts(parts: &[Part], answer: &mut String) {
     }
 }
 
-fn stable_context_id(caller: &str, target: &str, named: &str, agent_id: Option<&str>) -> String {
+fn stable_context_id(_caller: &str, target: &str, named: &str, agent_id: Option<&str>) -> String {
     let digest = Sha256::digest(
         format!(
-            "remi:a2a:{caller}:{target}:{}:{named}",
+            "remi:a2a:{target}:{}:{named}",
             agent_id.unwrap_or("default")
         )
         .as_bytes(),
@@ -275,13 +546,15 @@ fn hex_string(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-pub(crate) async fn ask_profile(
+pub async fn ask_profile(
     registry_root: &Path,
     caller_profile_id: &str,
     reference: &str,
     task: &str,
     named: &str,
     agent_id: Option<&str>,
+    output_context: Option<&crate::OutputProtocolContext>,
+    handoff_context: Option<&crate::A2aConversationContext>,
     profile_hubs: &[ProfileHubClient],
 ) -> anyhow::Result<String> {
     if let Some(remote) = reference.strip_prefix("hub:") {
@@ -304,6 +577,9 @@ pub(crate) async fn ask_profile(
                 "agentId": agent_id,
                 "namedSession": named,
                 "chain": [caller_profile_id, reference],
+                "conversationId": named,
+                "outputContext": output_context,
+                "handoffContext": handoff_context,
             }),
         );
         let request = SendMessageRequest {
@@ -351,6 +627,8 @@ pub(crate) async fn ask_profile(
                     named,
                     task,
                     agent_id,
+                    output_context,
+                    handoff_context,
                 )
                 .await;
             let shutdown = client.shutdown().await;
@@ -365,6 +643,105 @@ pub(crate) async fn ask_profile(
             profile.manifest.id
         ),
     }
+}
+
+pub async fn ask_profile_stream(
+    registry_root: &Path,
+    caller_profile_id: &str,
+    reference: &str,
+    task: &str,
+    named: &str,
+    agent_id: Option<&str>,
+    events: tokio::sync::mpsc::UnboundedSender<ExternalAgentEvent>,
+    cancel: tokio::sync::watch::Receiver<bool>,
+) -> anyhow::Result<String> {
+    let registry = ProfileRegistry::load(registry_root)?;
+    let profile = registry.resolve(reference)?;
+    anyhow::ensure!(
+        profile.manifest.id != caller_profile_id,
+        "external agent profile `{caller_profile_id}` cannot ask itself"
+    );
+    match &profile.endpoint {
+        ProfileEndpoint::Local { .. } => {
+            let mut client = ExternalAgentClient::spawn(&profile, registry_root).await?;
+            let (_, approvals) = tokio::sync::mpsc::unbounded_channel();
+            let result = client.ask_stream(caller_profile_id, &profile.manifest.id, named, task, agent_id, &events, cancel, approvals, None).await;
+            let shutdown = client.shutdown().await;
+            match (result, shutdown) { (Ok(answer), Ok(())) => Ok(answer), (Err(error), _) => Err(error), (Ok(_), Err(error)) => Err(error) }
+        }
+        ProfileEndpoint::Remote { .. } => anyhow::bail!("REMOTE_AGENT_NOT_IMPLEMENTED: remote profile `{}` is declared but remote transport is not implemented", profile.manifest.id),
+    }
+}
+
+pub async fn ask_ssh_profile_stream(
+    host: &str,
+    caller_profile_id: &str,
+    reference: &str,
+    task: &str,
+    named: &str,
+    events: tokio::sync::mpsc::UnboundedSender<ExternalAgentEvent>,
+    cancel: tokio::sync::watch::Receiver<bool>,
+    approvals: tokio::sync::mpsc::UnboundedReceiver<(String, bot_core::ToolApprovalDecision)>,
+) -> anyhow::Result<String> {
+    ask_ssh_profile_stream_in_workspace(host, caller_profile_id, reference, None, task, named, events, cancel, approvals).await
+}
+
+pub async fn ask_ssh_profile_stream_in_workspace(
+    host: &str,
+    caller_profile_id: &str,
+    reference: &str,
+    workspace: Option<&str>,
+    task: &str,
+    named: &str,
+    events: tokio::sync::mpsc::UnboundedSender<ExternalAgentEvent>,
+    cancel: tokio::sync::watch::Receiver<bool>,
+    approvals: tokio::sync::mpsc::UnboundedReceiver<(String, bot_core::ToolApprovalDecision)>,
+) -> anyhow::Result<String> {
+    ask_ssh_profile_stream_with_questions(host, caller_profile_id, reference, workspace, task, named, events, cancel, approvals, None).await
+}
+
+pub async fn ask_ssh_profile_stream_with_questions(
+    host: &str,
+    caller_profile_id: &str,
+    reference: &str,
+    workspace: Option<&str>,
+    task: &str,
+    named: &str,
+    events: tokio::sync::mpsc::UnboundedSender<ExternalAgentEvent>,
+    cancel: tokio::sync::watch::Receiver<bool>,
+    approvals: tokio::sync::mpsc::UnboundedReceiver<(String, bot_core::ToolApprovalDecision)>,
+    questions: Option<tokio::sync::mpsc::UnboundedReceiver<bot_core::UserQuestionResponse>>,
+) -> anyhow::Result<String> {
+    let mut client = ExternalAgentClient::spawn_ssh(host, reference, workspace).await?;
+    let mut stderr = client.child.stderr.take().context("SSH stderr unavailable")?;
+    let diagnostic = tokio::spawn(async move {
+        let mut message = Vec::new();
+        let mut buffer = [0; 4096];
+        while let Ok(count) = stderr.read(&mut buffer).await {
+            if count == 0 { break; }
+            message.extend_from_slice(&buffer[..count.min(4096 - message.len())]);
+        }
+        message
+    });
+    let result = client.ask_stream(
+        caller_profile_id,
+        &format!("ssh:{host}/{reference}"),
+        named,
+        task,
+        None,
+        &events,
+        cancel,
+        approvals,
+        questions,
+    ).await;
+    let shutdown = client.shutdown().await;
+    let result = result.and_then(|answer| shutdown.map(|_| answer));
+    let diagnostic = diagnostic.await.unwrap_or_default();
+    let diagnostic = String::from_utf8_lossy(&diagnostic);
+    if !diagnostic.trim().is_empty() {
+        return result.with_context(|| format!("Remote A2A: {}", diagnostic.trim()));
+    }
+    result
 }
 
 pub(crate) fn external_agent_tools(
@@ -456,6 +833,8 @@ pub(crate) fn external_agent_tools_for(
                     &task,
                     &named,
                     agent_id.as_deref(),
+                    None,
+                    None,
                     &profile_hubs,
                 )
                 .await
@@ -540,6 +919,62 @@ async fn discover_profiles(
     Ok(matches)
 }
 
+/// Discover the profiles visible to a Desktop caller using the caller's
+/// configured Profile Hubs. Hub references remain opaque.
+pub async fn discover_available_profiles(
+    registry_root: &Path,
+    caller_reference: &str,
+    credentials: &std::collections::BTreeMap<String, String>,
+) -> anyhow::Result<Vec<serde_json::Value>> {
+    let registry = ProfileRegistry::load(registry_root)?;
+    let caller = registry.resolve(caller_reference)?;
+    let config_path = std::env::var_os("REMI_RUNTIME_CONFIG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| caller.runtime_config.clone());
+    let hubs = match crate::runtime_config::load_runtime_config_at(
+        &config_path,
+        &caller.data_dir,
+    )? {
+        Some(config) => crate::profile_hub::clients_from_runtime_with_tokens(&config, &config_path, credentials)?,
+        None => Vec::new(),
+    };
+    discover_profiles(registry_root, &caller.manifest.id, &[], &[], &hubs).await
+}
+
+pub async fn ask_discovered_profile(
+    registry_root: &Path,
+    caller_reference: &str,
+    target_reference: &str,
+    task: &str,
+    named: &str,
+    credentials: &std::collections::BTreeMap<String, String>,
+) -> anyhow::Result<String> {
+    let registry = ProfileRegistry::load(registry_root)?;
+    let caller = registry.resolve(caller_reference)?;
+    let config_path = std::env::var_os("REMI_RUNTIME_CONFIG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| caller.runtime_config.clone());
+    let hubs = match crate::runtime_config::load_runtime_config_at(
+        &config_path,
+        &caller.data_dir,
+    )? {
+        Some(config) => crate::profile_hub::clients_from_runtime_with_tokens(&config, &config_path, credentials)?,
+        None => Vec::new(),
+    };
+    ask_profile(
+        registry_root,
+        &caller.manifest.id,
+        target_reference,
+        task,
+        named,
+        None,
+        None,
+        None,
+        &hubs,
+    )
+    .await
+}
+
 fn string_array(value: &serde_json::Value, key: &str) -> Vec<String> {
     value
         .get(key)
@@ -567,6 +1002,27 @@ mod tests {
     use axum::routing::get;
     use axum::{Json, Router};
     use remi_agentloop::prelude::Tool;
+
+    #[test]
+    fn ssh_workspace_is_one_shell_argument_and_is_optional() {
+        assert_eq!(
+            ssh_a2a_command("default", None).unwrap(),
+            "RUST_LOG=off remi-cat a2a stdio",
+        );
+        assert_eq!(
+            ssh_a2a_command("@travel", Some("/srv/a b'$`c`")).unwrap(),
+            "RUST_LOG=off remi-cat a2a stdio --profile @travel --workspace '/srv/a b'\"'\"'$`c`'",
+        );
+        assert!(ssh_a2a_command("default", Some("relative")).is_err());
+    }
+
+    #[test]
+    fn approval_activity_is_found_without_treating_other_artifacts_as_approval() {
+        let activity = json!([{"data":{"event":"approval_requested","data":{"id":"approval-1","tool_name":"bash"}}}]);
+        let found = find_activity(&activity, "approval_requested").unwrap();
+        assert_eq!(found["data"]["id"], "approval-1");
+        assert!(find_activity(&activity, "approval_resolved").is_none());
+    }
 
     #[cfg(windows)]
     use tokio::io::AsyncReadExt;
@@ -598,6 +1054,11 @@ mod tests {
         assert_ne!(
             stable_context_id("a", "b", "summer", Some("planner")),
             stable_context_id("a", "b", "summer", Some("accounting"))
+        );
+        assert_eq!(
+            stable_context_id("caller-a", "target", "shared", None),
+            stable_context_id("caller-b", "target", "shared", None),
+            "the target-local A2A session must survive caller changes"
         );
     }
 
@@ -677,6 +1138,8 @@ mod tests {
             "hub:office/remote-1",
             "delegate this",
             "default",
+            None,
+            None,
             None,
             &[],
         )
@@ -775,6 +1238,8 @@ mod tests {
             "@ferret",
             "delegate this",
             "default",
+            None,
+            None,
             None,
             &[],
         )

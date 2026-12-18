@@ -51,11 +51,14 @@ pub(crate) struct ChatRequest {
     pub(crate) im_documents: Vec<ImDocument>,
     pub(crate) cancel: Option<CancellationToken>,
     pub(crate) command_preprocess: bool,
+    pub(crate) steer_existing_turn: bool,
     pub(crate) sub_session_routing: bool,
     pub(crate) async_agent: bool,
     pub(crate) model_profile_id: Option<String>,
     pub(crate) reasoning_effort: Option<bot_core::ReasoningEffort>,
     pub(crate) agent_id: Option<String>,
+    pub(crate) output_protocol_prompt: Option<String>,
+    pub(crate) host_context: Option<serde_json::Value>,
 }
 
 impl ChatRequest {
@@ -78,11 +81,14 @@ impl ChatRequest {
             im_documents: Vec::new(),
             cancel: None,
             command_preprocess: true,
+            steer_existing_turn: true,
             sub_session_routing: true,
             async_agent: false,
             model_profile_id: None,
             reasoning_effort: None,
             agent_id: None,
+            output_protocol_prompt: None,
+            host_context: None,
         }
     }
 
@@ -147,6 +153,15 @@ impl ChatRequest {
         self
     }
 
+    pub(crate) fn with_output_protocol_prompt(mut self, prompt: Option<String>) -> Self {
+        self.output_protocol_prompt = prompt;
+        self
+    }
+    pub(crate) fn with_host_context(mut self, context: Option<serde_json::Value>) -> Self {
+        self.host_context = context;
+        self
+    }
+
     pub(crate) fn enable_sdk_todo(self) -> Self {
         self
     }
@@ -177,6 +192,9 @@ impl From<ChatRequest> for SteerInput {
             chat_type: request.chat_type,
             platform: request.platform.or_else(|| request.channel.as_platform()),
             app_id: request.app_id,
+            host_context: request.host_context,
+            im_attachments: request.im_attachments,
+            im_documents: request.im_documents,
         }
     }
 }
@@ -194,6 +212,12 @@ pub(crate) enum CoreChatEvent {
     /// An active workflow is about to be evaluated by its supervisor.
     SupervisorStarted,
     Bot(CatEvent),
+    /// Authoritative final response. Channel side effects must key off this
+    /// event rather than streamed text deltas.
+    ResponseCompleted {
+        message_id: String,
+        text: String,
+    },
     Done,
 }
 
@@ -207,9 +231,25 @@ impl Runtime {
     }
 
     pub(crate) fn chat(self: Rc<Self>, request: ChatRequest) -> impl Stream<Item = CoreChatEvent> {
+        let mut inner = Box::pin(self.chat_inner(request));
+        async_stream::stream! {
+            let mut responses = FinalResponseTracker::default();
+            while let Some(event) = inner.next().await {
+                if let Some(text) = responses.observe(&event) {
+                    yield CoreChatEvent::ResponseCompleted {
+                        message_id: uuid::Uuid::new_v4().to_string(),
+                        text,
+                    };
+                }
+                yield event;
+            }
+        }
+    }
+
+    fn chat_inner(self: Rc<Self>, request: ChatRequest) -> impl Stream<Item = CoreChatEvent> {
         async_stream::stream! {
             let user_text = request.content.text_content();
-            if !user_text.trim_start().starts_with('/') {
+            if request.steer_existing_turn && !user_text.trim_start().starts_with('/') {
                 match self.submit_steer(request.clone()) {
                     SteerSubmitResult::Queued(event) => {
                         yield CoreChatEvent::Bot(CatEvent::SteerQueued(event.clone()));
@@ -223,10 +263,9 @@ impl Runtime {
                     SteerSubmitResult::NotRunning => {}
                 }
             }
-            let mut session_id = request.session_id.clone();
+            let session_id = request.session_id.clone();
             let mut content = request.content.clone();
             let mut skill_injections = Vec::new();
-            let mut persist_agent_child_turn = false;
 
             // Session-local runtime commands must be handled before a TUI
             // channel session is routed to its underlying sub-session. The
@@ -261,6 +300,7 @@ impl Runtime {
                 None
             };
 
+            let mut sub_session_agent_id = None;
             match sub_session_target {
                 Some(SubSessionInputTarget::Acp { acp_session_id, .. }) => {
                     match self.bot.acp_bound_message(&acp_session_id, user_text.trim()).await {
@@ -275,9 +315,11 @@ impl Runtime {
                     yield CoreChatEvent::Done;
                     return;
                 }
-                Some(SubSessionInputTarget::Agent { sub_thread_id, .. }) => {
-                    session_id = sub_thread_id;
-                    persist_agent_child_turn = true;
+                Some(SubSessionInputTarget::Agent { agent_name, .. }) => {
+                    // The channel session contains the mirrored conversation.
+                    // Continue it with the child agent instead of starting the
+                    // parent agent on the delegate's transport thread id.
+                    sub_session_agent_id = Some(agent_name);
                 }
                 None if request.command_preprocess => {
                     match process_runtime_commands(&self, &request.session_id, user_text.trim()).await {
@@ -302,10 +344,12 @@ impl Runtime {
                                 )
                             };
                             let opts = StreamOptions {
+                                host_context: request.host_context.clone(),
                                 app_id: request.app_id.clone(),
                                 model_profile_id,
                                 reasoning_effort,
                                 agent_id,
+                                output_protocol_prompt: request.output_protocol_prompt.clone(),
                                 sender_user_id: request.sender_user_id,
                                 sender_username: request.sender_username,
                                 message_id: request.message_id,
@@ -373,14 +417,16 @@ impl Runtime {
             };
             let model_profile_id = request.model_profile_id.clone().or(stored_model_profile_id);
             let reasoning_effort = request.reasoning_effort.or(stored_reasoning_effort);
-            let agent_id = request.agent_id.clone().or(stored_agent_id);
+            let agent_id = request.agent_id.clone().or(sub_session_agent_id).or(stored_agent_id);
             let platform = request.platform();
             let opts = StreamOptions {
+                host_context: request.host_context.clone(),
                 app_id: request.app_id.clone(),
                 model_profile_id,
                 reasoning_effort,
                 agent_id,
                 skill_injections,
+                output_protocol_prompt: request.output_protocol_prompt.clone(),
                 sender_user_id: request.sender_user_id,
                 sender_username: request.sender_username,
                 message_id: request.message_id,
@@ -392,8 +438,6 @@ impl Runtime {
                 async_agent: request.async_agent,
                 ..StreamOptions::default()
             };
-            let user_text_for_history = content.text_content();
-            let mut assistant_text_for_history = String::new();
             if self
                 .bot
                 .workflow_status(&session_id)
@@ -412,35 +456,159 @@ impl Runtime {
                     .stream_active_workflow_with_options(&session_id, content, opts),
             );
             while let Some(event) = stream.next().await {
-                if persist_agent_child_turn {
-                    if let CatEvent::Text(delta) = &event {
-                        assistant_text_for_history.push_str(delta);
-                    }
-                }
                 let done = matches!(event, CatEvent::Done);
                 yield CoreChatEvent::Bot(event);
                 if done {
                     break;
                 }
             }
-            if persist_agent_child_turn {
-                append_direct_sub_session_turn(
-                    &self,
-                    &request.session_id,
-                    user_text_for_history.trim(),
-                    &assistant_text_for_history,
-                )
-                .await;
-            }
             yield CoreChatEvent::Done;
         }
     }
 }
 
+#[derive(Default)]
+struct FinalResponseTracker {
+    text: String,
+    failed: bool,
+}
+
+impl FinalResponseTracker {
+    fn observe(&mut self, event: &CoreChatEvent) -> Option<String> {
+        match event {
+            CoreChatEvent::Prefix(text) | CoreChatEvent::Reply(text) => {
+                self.failed = false;
+                self.text.clear();
+                self.text.push_str(text);
+            }
+            CoreChatEvent::Bot(CatEvent::Text(delta)) => {
+                self.failed = false;
+                self.text.push_str(delta);
+            }
+            CoreChatEvent::Bot(CatEvent::BackgroundTasksWaiting { .. })
+            | CoreChatEvent::Done => return self.complete(),
+            CoreChatEvent::Bot(CatEvent::Error(_) | CatEvent::Cancelled) => {
+                self.text.clear();
+                self.failed = true;
+            }
+            CoreChatEvent::Bot(CatEvent::SteerInjected(_)) => {
+                self.text.clear();
+                self.failed = false;
+            }
+            CoreChatEvent::Bot(event) if breaks_final_response(event) => self.text.clear(),
+            _ => {}
+        }
+        None
+    }
+
+    fn complete(&mut self) -> Option<String> {
+        if self.failed || self.text.trim().is_empty() {
+            self.text.clear();
+            None
+        } else {
+            Some(std::mem::take(&mut self.text))
+        }
+    }
+}
+
+fn breaks_final_response(event: &CatEvent) -> bool {
+    matches!(
+        event,
+        CatEvent::Thinking(_)
+            | CatEvent::ToolCallStart { .. }
+            | CatEvent::ToolCallArgumentsDelta { .. }
+            | CatEvent::ToolCall { .. }
+            | CatEvent::ToolCallResult { .. }
+            | CatEvent::SubSession(_)
+            | CatEvent::ToolTaskCompleted(_)
+            | CatEvent::SteerInjected(_)
+            | CatEvent::Supervisor(_)
+            | CatEvent::SupervisorProgress(_)
+            | CatEvent::Cancelled
+            | CatEvent::Error(_)
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{apply_preprocessed_text, ChatChannel, ChatRequest};
-    use bot_core::{Content, ContentPart, ReasoningEffort};
+    use super::{
+        apply_preprocessed_text, ChatChannel, ChatRequest, CoreChatEvent, FinalResponseTracker,
+    };
+    use bot_core::{
+        CatEvent, Content, ContentPart, ImAttachment, ImDocument, ReasoningEffort,
+        SteerInjectedEvent, SteerInput,
+    };
+
+    #[test]
+    fn chat_request_preserves_feishu_im_context_when_steered() {
+        let request = ChatRequest::text("session", ChatChannel::Feishu, "read the file")
+            .with_im_context(
+                vec![ImAttachment {
+                    key: "message\\file".into(),
+                    ..Default::default()
+                }],
+                vec![ImDocument {
+                    token: "doc-token".into(),
+                    ..Default::default()
+                }],
+            );
+        let steer: SteerInput = request.into();
+        assert_eq!(steer.im_attachments[0].key, "message\\file");
+        assert_eq!(steer.im_documents[0].token, "doc-token");
+        assert_eq!(steer.platform.as_deref(), Some("feishu"));
+    }
+
+    #[test]
+    fn foreground_response_completes_once_before_background_and_next_turn() {
+        let mut responses = FinalResponseTracker::default();
+        assert_eq!(
+            responses.observe(&CoreChatEvent::Bot(CatEvent::Text("first".into()))),
+            None
+        );
+        assert_eq!(
+            responses.observe(&CoreChatEvent::Bot(CatEvent::BackgroundTasksWaiting {
+                count: 1
+            })),
+            Some("first".into())
+        );
+        assert_eq!(responses.observe(&CoreChatEvent::Done), None);
+        let injected = SteerInjectedEvent {
+            steer_ids: vec!["next".into()],
+            session_id: "thread".into(),
+            preview: "second question".into(),
+            count: 1,
+            message_id: None,
+            next_turn: true,
+        };
+        assert_eq!(
+            responses.observe(&CoreChatEvent::Bot(CatEvent::SteerInjected(injected))),
+            None
+        );
+        assert_eq!(
+            responses.observe(&CoreChatEvent::Bot(CatEvent::Text("second".into()))),
+            None
+        );
+        assert_eq!(
+            responses.observe(&CoreChatEvent::Done),
+            Some("second".into())
+        );
+        assert_eq!(responses.observe(&CoreChatEvent::Done), None);
+    }
+
+    #[test]
+    fn failed_or_interrupted_response_never_completes() {
+        let mut responses = FinalResponseTracker::default();
+        responses.observe(&CoreChatEvent::Bot(CatEvent::Text("partial".into())));
+        responses.observe(&CoreChatEvent::Bot(CatEvent::Cancelled));
+        assert_eq!(responses.observe(&CoreChatEvent::Done), None);
+
+        responses.observe(&CoreChatEvent::Bot(CatEvent::Text("stale".into())));
+        responses.observe(&CoreChatEvent::Bot(CatEvent::ToolCallStart {
+            id: "tool".into(),
+            name: "agent__explorer".into(),
+        }));
+        assert_eq!(responses.observe(&CoreChatEvent::Done), None);
+    }
 
     #[test]
     fn text_request_enables_user_turn_preprocessing_and_sub_session_routing() {

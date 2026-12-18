@@ -5,6 +5,7 @@ pub(super) struct StatusLine {
     pub(super) prompt_tokens: u32,
     pub(super) completion_tokens: u32,
     pub(super) max_prompt_tokens: u32,
+    pub(super) context_estimated: bool,
     pub(super) model_elapsed_ms: u64,
     pub(super) elapsed_ms: u64,
     pub(super) last_error: Option<String>,
@@ -35,6 +36,7 @@ impl Default for StatusLine {
             prompt_tokens: 0,
             completion_tokens: 0,
             max_prompt_tokens: 0,
+            context_estimated: false,
             model_elapsed_ms: 0,
             elapsed_ms: 0,
             last_error: None,
@@ -758,12 +760,26 @@ impl HistoryCell {
             lines.push(Line::from(""));
             return lines;
         }
-        let title = if self.meta.is_empty() {
-            self.title.clone()
-        } else if self.status == ToolVisualStatus::Neutral {
-            format!("{} {}", self.title, self.meta)
+        let compact_bash = matches!(self.kind, CellKind::Tool { .. })
+            && self.title == "执行 bash"
+            && self.body.trim_start().starts_with("$ ")
+            && !self.body.contains('\n');
+        let display_title = if compact_bash {
+            format!("{} {}", self.title, self.body.trim())
         } else {
-            format!("{} · {} · {}", self.title, self.status.label(), self.meta)
+            self.title.clone()
+        };
+        let title = if self.meta.is_empty() {
+            display_title
+        } else if self.status == ToolVisualStatus::Neutral {
+            format!("{} {}", display_title, self.meta)
+        } else {
+            format!(
+                "{} · {} · {}",
+                display_title,
+                self.status.label(),
+                self.meta
+            )
         };
         let title_width = width.saturating_sub(HISTORY_GUTTER_WIDTH);
         let title = truncate_for_width(&sanitize_tui_text(&title), title_width);
@@ -771,6 +787,10 @@ impl HistoryCell {
             Span::styled(history_gutter(prefix), title_style),
             Span::styled(title, title_style),
         ]));
+        if compact_bash {
+            lines.push(Line::from(""));
+            return lines;
+        }
         if self.body.trim().is_empty()
             && matches!(
                 self.kind,
@@ -918,19 +938,24 @@ pub(super) fn context_compaction_cell(event: ContextCompactionEvent) -> HistoryC
         ContextCompactionStatus::Failed => ("context compression failed", ToolVisualStatus::Error),
     };
     let body = match event.status {
-        ContextCompactionStatus::Started => "using the current session model".to_string(),
+        ContextCompactionStatus::Started => match event.before_tokens {
+            Some(tokens) => {
+                format!("request estimated at {tokens} tokens; using the current session model")
+            }
+            None => "using the current session model".to_string(),
+        },
         ContextCompactionStatus::Failed => event
             .error
             .unwrap_or_else(|| "context compression failed".to_string()),
         ContextCompactionStatus::Completed => {
-            if event.remaining_messages > 0 {
-                format!(
-                    "compacted {} messages; remaining {} messages",
-                    event.compacted_messages, event.remaining_messages
-                )
-            } else {
-                format!("compacted {} messages", event.compacted_messages)
+            let mut detail = format!(
+                "compacted {} messages; {} raw messages in context",
+                event.compacted_messages, event.remaining_messages
+            );
+            if let (Some(before), Some(after)) = (event.before_tokens, event.after_tokens) {
+                detail.push_str(&format!("; estimated tokens {before} → {after}"));
             }
+            detail
         }
     };
     HistoryCell::context_compaction(event.id, title.to_string(), body, status)
@@ -1275,16 +1300,6 @@ pub(super) fn sub_session_kind(event: &SubSessionEvent) -> SubSessionKind {
     }
 }
 
-pub(super) fn sub_session_final_output(event: &ProtocolEvent) -> Option<String> {
-    match event {
-        ProtocolEvent::Custom { event_type, extra } if event_type == "sub_session_done" => extra
-            .get("final_output")
-            .and_then(|value| value.as_str())
-            .map(ToOwned::to_owned),
-        _ => None,
-    }
-}
-
 pub(super) fn sub_session_status_label(event: &ProtocolEvent) -> &'static str {
     match event {
         ProtocolEvent::Done => "done",
@@ -1314,44 +1329,9 @@ pub(super) fn sub_session_input(event: &SubSessionEvent) -> Option<String> {
         .map(|title| truncate_chars(&single_line(title), 96))
 }
 
+#[cfg(test)]
 pub(super) fn sub_session_history_messages(event: &SubSessionEvent) -> Vec<Message> {
-    match event.event.as_ref() {
-        ProtocolEvent::RunStart { .. } => {
-            let input = event
-                .title
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| {
-                    format!(
-                        "Sub-session started: {} / {}",
-                        event.agent_name, event.sub_thread_id.0
-                    )
-                });
-            vec![Message::user(input)]
-        }
-        ProtocolEvent::Delta { content, .. } => {
-            if content.trim().is_empty() {
-                Vec::new()
-            } else {
-                vec![Message::assistant(content.clone())]
-            }
-        }
-        ProtocolEvent::Custom { event_type, .. } if event_type == "sub_session_done" => {
-            sub_session_final_output(event.event.as_ref())
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(|value| vec![Message::assistant(value.to_string())])
-                .unwrap_or_default()
-        }
-        ProtocolEvent::Error { message, .. } => {
-            vec![Message::assistant(format!("Error: {message}"))]
-        }
-        ProtocolEvent::Cancelled => vec![Message::assistant("Error: cancelled")],
-        _ => Vec::new(),
-    }
+    crate::sub_session::history_messages(event)
 }
 
 #[cfg(test)]
@@ -1504,37 +1484,20 @@ pub(super) struct ApprovalOption {
     pub(super) decision: ToolApprovalDecision,
 }
 
-pub(super) fn approval_options() -> [ApprovalOption; 4] {
+pub(super) fn approval_options() -> [ApprovalOption; 3] {
     [
-        ApprovalOption {
-            label: "Yes, proceed",
-            key: "y",
-            decision: ToolApprovalDecision::AllowOnce,
-        },
-        ApprovalOption {
-            label: "Always allow same command in this session",
-            key: "s/p",
-            decision: ToolApprovalDecision::AllowSameCommandSession,
-        },
-        ApprovalOption {
-            label: "Always allow this risk level in this session (low/medium)",
-            key: "m",
-            decision: ToolApprovalDecision::AllowRiskLevelSession,
-        },
-        ApprovalOption {
-            label: "No, and tell Remi what to do differently",
-            key: "esc",
-            decision: ToolApprovalDecision::Deny,
-        },
+        ApprovalOption { label: "Deny", key: "n/esc", decision: ToolApprovalDecision::Deny },
+        ApprovalOption { label: "Allow once", key: "y", decision: ToolApprovalDecision::AllowOnce },
+        ApprovalOption { label: "Allow similar commands in this session", key: "s", decision: ToolApprovalDecision::AllowSimilarSession },
     ]
 }
 
-pub(super) fn approval_options_len() -> usize {
-    approval_options().len()
+pub(super) fn approval_options_len(request: &bot_core::ToolApprovalRequest) -> usize {
+    approval_options().into_iter().filter(|option| request.supports_decision(option.decision)).count()
 }
 
-pub(super) fn approval_option(index: usize) -> Option<ApprovalOption> {
-    approval_options().get(index).copied()
+pub(super) fn approval_option(request: &bot_core::ToolApprovalRequest, index: usize) -> Option<ApprovalOption> {
+    approval_options().into_iter().filter(|option| request.supports_decision(option.decision)).nth(index)
 }
 
 pub(super) fn approval_cell(
@@ -1595,11 +1558,13 @@ pub(super) fn approval_cell(
         ));
     }
     lines.push(String::new());
-    for (index, option) in approval_options().iter().enumerate() {
+    for (index, (shortcut, option)) in approval_options().into_iter().enumerate()
+        .filter(|(_, option)| request.supports_decision(option.decision)).enumerate()
+    {
         let marker = if index == selected { "›" } else { " " };
         lines.push(format!(
             "{marker} {}. {} ({})",
-            index + 1,
+            shortcut + 1,
             option.label,
             option.key
         ));

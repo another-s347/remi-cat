@@ -18,15 +18,8 @@ pub(crate) fn feishu_topic_channel_id(chat_id: &str, thread_id: &str) -> String 
     format!("{}:thread:{}", chat_id.trim(), thread_id.trim())
 }
 
-pub(crate) fn should_ignore_unaddressed_topic_start(
-    msg: &FeishuMessage,
-    session_exists: bool,
-) -> bool {
+pub(crate) fn should_ignore_group_message(msg: &FeishuMessage, session_exists: bool) -> bool {
     msg.chat_type == "group"
-        && msg
-            .thread_id
-            .as_deref()
-            .is_some_and(|value| !value.trim().is_empty())
-        && !session_exists
         && !msg.at_bot
+        && !(session_exists && msg.thread_id.as_deref().is_some_and(|id| !id.trim().is_empty()))
 }

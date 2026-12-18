@@ -1,5 +1,7 @@
 use anyhow::Context;
 
+pub(crate) mod chatgpt;
+pub(crate) mod chatgpt_login;
 mod doctor;
 mod feedback;
 mod feishu;
@@ -37,8 +39,8 @@ use crate::app::{
 use crate::cli::parse_secret_command;
 use crate::core::Runtime;
 use bot_core::{
-    api_key_from_env, model_profile_key_status, AccountBalance, AccountUsage, AccountUsageStatus,
-    CatBot, GoalMaxRounds, ModelProfileConfig, ReasoningEffort, SkillDocument, SkillLoadDiagnostic,
+    model_profile_key_status, AccountBalance, AccountUsage, AccountUsageStatus, CatBot,
+    GoalMaxRounds, ModelProfileConfig, ReasoningEffort, SkillDocument, SkillLoadDiagnostic,
     SkillLoadDiagnosticSeverity, ToolTaskRecord,
 };
 
@@ -698,39 +700,31 @@ async fn handle_permissions_command(
     let manager = runtime.bot.approval_manager();
 
     let policy = match rest {
-        "" | "status" => None,
-        "low" | "ask" | "default" | "prompt" | "reset" => Some(ApprovalSessionPolicy::Low),
-        "medium" | "auto" | "model-auto" | "model_auto" => Some(ApprovalSessionPolicy::Medium),
-        "allow" | "allow-session" | "allow_session" | "bypass" | "trusted" => {
-            Some(ApprovalSessionPolicy::Medium)
-        }
-        _ => {
-            return Ok(format!(
-                "用法：/permissions status | low | medium\n\n{}",
-                format_permissions_status(session_id, manager.session_policy(session_id).await)
-            ));
-        }
+        "" | "status" => restore_approval_mode(runtime, session_id).await,
+        "smart" | "智能审批" => ApprovalSessionPolicy::Smart,
+        "strict" | "严格审批" => ApprovalSessionPolicy::Strict,
+        _ => return Ok("用法：/permissions smart | strict | status".into()),
     };
-
-    if let Some(policy) = policy {
+    if !matches!(rest, "" | "status") {
+        anyhow::ensure!(runtime.sessions.lock().await.set_metadata_string(
+            session_id, ApprovalSessionPolicy::METADATA_KEY, policy.label(),
+        )?, "session not found: {session_id}");
         manager.set_session_policy(session_id, policy).await;
     }
-
-    Ok(format_permissions_status(
-        session_id,
-        manager.session_policy(session_id).await,
-    ))
+    Ok(format!("当前会话使用{}\n切换模式：/permissions smart 或 /permissions strict", policy.description()))
 }
 
-fn format_permissions_status(
-    session_id: &str,
-    policy: bot_core::approval::ApprovalSessionPolicy,
-) -> String {
-    format!(
-        "**permissions**\n\nsession_id: `{session_id}`\nmode: `{}`\n{}\n\nmodes:\n- `low`: low 自动通过；medium/high 请求审批\n- `medium`: low/medium 自动通过；high 请求审批",
-        policy.label(),
-        policy.description()
-    )
+pub(crate) async fn restore_approval_mode(runtime: &Runtime, session_id: &str) -> bot_core::approval::ApprovalSessionPolicy {
+    use bot_core::approval::ApprovalSessionPolicy;
+    let manager = runtime.bot.approval_manager();
+    let stored = runtime.sessions.lock().await.metadata_string(session_id, ApprovalSessionPolicy::METADATA_KEY);
+    let mode = match stored.as_deref() {
+        Some("smart") => ApprovalSessionPolicy::Smart,
+        Some(_) => ApprovalSessionPolicy::Strict,
+        None => return manager.session_policy(session_id).await,
+    };
+    manager.set_session_policy(session_id, mode).await;
+    mode
 }
 
 async fn handle_model_command(
@@ -899,7 +893,7 @@ async fn switch_model_profile(
         anyhow::bail!("unknown model profile `{id}`. Use `/model list` to see available profiles.");
     };
     let profile_id = profile.id.clone();
-    api_key_from_env(profile)?;
+    runtime.bot.ensure_model_authenticated(profile)?;
     let stored_reasoning_before_switch = runtime
         .sessions
         .lock()
@@ -1080,13 +1074,19 @@ fn format_model_list(bot: &CatBot, stored_model_profile_id: Option<&str>) -> Str
             format!(" [{}]", markers.join(", "))
         };
         let key_status = model_profile_key_status(profile);
-        let key_label = if key_status.configured {
+        let key_label = if profile.provider.as_deref() == Some("chatgpt") {
+            if key_status.configured {
+                "ChatGPT authorized".to_string()
+            } else {
+                "run chatgpt login".to_string()
+            }
+        } else if key_status.configured {
             "ok".to_string()
         } else {
             format!("missing ({})", key_status.env_keys.join(" or "))
         };
         lines.push(format!(
-            "- `{}`{}: {} / `{}` / context={} / images={} / reasoning={} / key={}",
+            "- `{}`{}: {} / `{}` / context={} / images={} / reasoning={} / auth={}",
             profile.id,
             marker,
             profile.provider.as_deref().unwrap_or("unknown"),

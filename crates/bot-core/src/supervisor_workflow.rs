@@ -522,9 +522,12 @@ pub fn embedded_goal_definition() -> WorkflowDefinition {
 }
 
 pub fn list_definitions(data_dir: &Path) -> Result<Vec<WorkflowDefinition>, String> {
+    list_definitions_in(&workflow_definitions_dir(data_dir))
+}
+
+pub fn list_definitions_in(dir: &Path) -> Result<Vec<WorkflowDefinition>, String> {
     let mut definitions = vec![embedded_goal_definition()];
-    let dir = workflow_definitions_dir(data_dir);
-    let entries = match std::fs::read_dir(&dir) {
+    let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(definitions),
         Err(err) => return Err(format!("reading {}: {err}", dir.display())),
@@ -616,13 +619,17 @@ pub async fn clear_instance(data_dir: &Path, thread_id: &str) -> Result<(), std:
 }
 
 pub async fn load_definition(data_dir: &Path, id: &str) -> Result<WorkflowDefinition, String> {
+    load_definition_in(&workflow_definitions_dir(data_dir), id).await
+}
+
+pub async fn load_definition_in(dir: &Path, id: &str) -> Result<WorkflowDefinition, String> {
     if id == "goal" {
         return Ok(embedded_goal_definition());
     }
     if id.is_empty() || sanitize_id(id) != id {
         return Err("workflow id may only contain letters, numbers, '-' and '_'".into());
     }
-    let path = workflow_definitions_dir(data_dir).join(format!("{}.json", sanitize_id(id)));
+    let path = dir.join(format!("{}.json", sanitize_id(id)));
     let text = tokio::fs::read_to_string(&path)
         .await
         .map_err(|err| format!("reading {}: {err}", path.display()))?;

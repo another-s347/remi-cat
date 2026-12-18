@@ -228,7 +228,10 @@ pub struct ModelProfileConfig {
     #[serde(default, rename = "short_term_tokens", skip_serializing)]
     pub legacy_short_term_tokens: Option<usize>,
     pub overflow_bytes: usize,
-    pub auto_compress: bool,
+    /// Context compaction policy. Legacy `auto_compress: true/false` values
+    /// deserialize as `hard/off` through the field alias.
+    #[serde(default, alias = "auto_compress")]
+    pub context_compaction: ContextCompactionMode,
     #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
@@ -237,8 +240,63 @@ pub struct ModelProfileConfig {
     pub extra_options: serde_json::Map<String, serde_json::Value>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextCompactionMode {
+    Hard,
+    Agent,
+    Off,
+}
+
+impl Default for ContextCompactionMode {
+    fn default() -> Self {
+        Self::Hard
+    }
+}
+
+impl<'de> Deserialize<'de> for ContextCompactionMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Bool(bool),
+            Name(String),
+        }
+
+        match Repr::deserialize(deserializer)? {
+            Repr::Bool(true) => Ok(Self::Hard),
+            Repr::Bool(false) => Ok(Self::Off),
+            Repr::Name(name) => match name.trim().to_ascii_lowercase().as_str() {
+                "hard" => Ok(Self::Hard),
+                "agent" => Ok(Self::Agent),
+                "off" => Ok(Self::Off),
+                _ => Err(serde::de::Error::custom(
+                    "context_compaction must be one of: hard, agent, off",
+                )),
+            },
+        }
+    }
+}
+
 impl ModelProfileConfig {
     pub fn validate(&self) -> Result<()> {
+        if self.provider.as_deref() == Some("chatgpt") {
+            if self
+                .base_url
+                .as_deref()
+                .is_some_and(|url| url.trim_end_matches('/') != crate::chatgpt::API_BASE)
+            {
+                bail!("ChatGPT subscription provider requires the official API endpoint");
+            }
+            for key in self.extra_options.keys() {
+                if !matches!(key.as_str(), "reasoning" | "reasoning_effort") {
+                    bail!("unsupported ChatGPT model option: {key}");
+                }
+            }
+        }
         if self.id.trim().is_empty() {
             bail!("model profile id is required");
         }
@@ -253,6 +311,14 @@ impl ModelProfileConfig {
         }
         if self.context_tokens == 0 {
             bail!("model profile {} context_tokens must be > 0", self.id);
+        }
+        if self.max_output_tokens >= self.context_tokens {
+            bail!(
+                "model profile {} max_output_tokens ({}) must be smaller than context_tokens ({})",
+                self.id,
+                self.max_output_tokens,
+                self.context_tokens
+            );
         }
         if self.overflow_bytes == 0 {
             bail!("model profile {} overflow_bytes must be > 0", self.id);
@@ -333,6 +399,16 @@ fn apply_reasoning_options(
         || lower.contains("kimi")
     {
         return apply_kimi_reasoning_options(profile, thinking, effort, options);
+    }
+
+    if provider == "chatgpt" {
+        if thinking.is_some_and(|v| v != ThinkingMode::Auto) {
+            bail!("ChatGPT uses reasoning_effort rather than thinking.type");
+        }
+        if let Some(value) = effort.and_then(ReasoningEffort::request_value) {
+            options.insert("reasoning".into(), serde_json::json!({"effort": value}));
+        }
+        return Ok(());
     }
 
     if provider == "openai"
@@ -667,6 +743,14 @@ pub struct ModelProfileKeyStatus {
 }
 
 pub fn model_profile_key_status(profile: &ModelProfileConfig) -> ModelProfileKeyStatus {
+    if profile.provider.as_deref() == Some("chatgpt") {
+        return ModelProfileKeyStatus {
+            env_keys: vec![],
+            configured: crate::chatgpt::ChatGptAuthManager::from_env()
+                .ensure_configured()
+                .is_ok(),
+        };
+    }
     let env_keys = api_key_env_keys_for_profile(profile);
     let configured = env_keys.iter().any(|key| {
         std::env::var(key)
@@ -709,6 +793,31 @@ pub fn api_key_from_values(
 }
 
 pub async fn validate_model_profile_api_key(profile: &ModelProfileConfig) -> Result<()> {
+    let dir = std::env::var_os("REMI_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| ".remi-cat".into());
+    validate_model_profile_auth(profile, &dir).await
+}
+
+pub async fn validate_model_profile_auth(
+    profile: &ModelProfileConfig,
+    data_dir: &Path,
+) -> Result<()> {
+    if profile.provider.as_deref() == Some("chatgpt") {
+        profile.validate()?;
+        let client = crate::chatgpt::ChatGptResponsesClient::new(
+            crate::chatgpt::ChatGptAuthManager::new(data_dir),
+        );
+        client
+            .complete_text(
+                &profile.model,
+                "Reply briefly.",
+                "Say hello.",
+                profile.merged_extra_options(None, None)?,
+            )
+            .await?;
+        return Ok(());
+    }
     let api_key = api_key_from_env(profile)?;
     let endpoint = format!(
         "{}/models",
@@ -870,7 +979,7 @@ fn legacy_profile_from_env() -> Result<ModelProfileConfig> {
         ),
         legacy_short_term_tokens: None,
         overflow_bytes,
-        auto_compress: true,
+        context_compaction: ContextCompactionMode::Hard,
         extra_options: serde_json::Map::new(),
     };
     profile.validate()?;
@@ -947,7 +1056,7 @@ mod tests {
             supports_images: false,
             legacy_short_term_tokens: None,
             overflow_bytes: 16384,
-            auto_compress: true,
+            context_compaction: ContextCompactionMode::Hard,
             extra_options: serde_json::Map::new(),
         }
     }
@@ -967,7 +1076,7 @@ max_output_tokens: 4096
 context_tokens: 128000
 supports_images: true
 overflow_bytes: 16384
-auto_compress: true
+context_compaction: hard
 "#,
         );
         write_profile(
@@ -982,7 +1091,7 @@ max_output_tokens: 8192
 context_tokens: 128000
 supports_images: false
 overflow_bytes: 24000
-auto_compress: false
+context_compaction: off
 "#,
         );
 
@@ -990,6 +1099,24 @@ auto_compress: false
         assert_eq!(registry.list().len(), 2);
         assert!(registry.get("default").is_some());
         assert!(registry.get("deepseek-v4-flash").is_some());
+    }
+
+    #[test]
+    fn context_compaction_accepts_agent_and_legacy_boolean_values() {
+        let parse = |line: &str| {
+            serde_yaml::from_str::<ModelProfileConfig>(&format!(
+                "id: test\nname: Test\nmodel: test\nmax_output_tokens: 1024\ncontext_tokens: 8192\nsupports_images: false\noverflow_bytes: 1024\n{line}\n"
+            ))
+            .unwrap()
+            .context_compaction
+        };
+
+        assert_eq!(
+            parse("context_compaction: agent"),
+            ContextCompactionMode::Agent
+        );
+        assert_eq!(parse("auto_compress: true"), ContextCompactionMode::Hard);
+        assert_eq!(parse("auto_compress: false"), ContextCompactionMode::Off);
     }
 
     #[test]
@@ -1004,7 +1131,7 @@ context_tokens: 128000
 supports_images: true
 short_term_tokens: 16000
 overflow_bytes: 16384
-auto_compress: true
+context_compaction: hard
 "#,
         )
         .expect("retired field remains configuration-compatible");
@@ -1024,10 +1151,10 @@ id: same
 name: One
 model: a
 max_output_tokens: 1
-context_tokens: 1
+context_tokens: 2
 supports_images: false
 overflow_bytes: 1
-auto_compress: true
+context_compaction: hard
 "#,
         );
         write_profile(
@@ -1038,10 +1165,10 @@ id: same
 name: Two
 model: b
 max_output_tokens: 1
-context_tokens: 1
+context_tokens: 2
 supports_images: false
 overflow_bytes: 1
-auto_compress: true
+context_compaction: hard
 "#,
         );
 
@@ -1063,11 +1190,25 @@ max_output_tokens: 4096
 context_tokens: 128000
 supports_images: true
 overflow_bytes: 16384
-auto_compress: true
+context_compaction: hard
 "#,
         );
         let err = ModelProfileRegistry::load(temp.path()).unwrap_err();
         assert!(err.to_string().contains("missing name"));
+    }
+
+    #[test]
+    fn output_budget_must_leave_room_for_input() {
+        let temp = tempdir().unwrap();
+        write_profile(
+            temp.path(),
+            "bad-budget.yaml",
+            "id: bad-budget\nname: Bad budget\nmodel: test\nmax_output_tokens: 100000\ncontext_tokens: 100000\nsupports_images: false\noverflow_bytes: 1024\n",
+        );
+        let err = ModelProfileRegistry::load(temp.path()).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("must be smaller than context_tokens"));
     }
 
     #[test]
@@ -1090,7 +1231,7 @@ max_output_tokens: 4096
 context_tokens: 128000
 supports_images: true
 overflow_bytes: 16384
-auto_compress: true
+context_compaction: hard
 "#,
         );
         write_profile(
@@ -1105,7 +1246,7 @@ max_output_tokens: 8192
 context_tokens: 128000
 supports_images: false
 overflow_bytes: 24000
-auto_compress: false
+context_compaction: off
 "#,
         );
         unsafe {
@@ -1139,7 +1280,7 @@ max_output_tokens: 4096
 context_tokens: 128000
 supports_images: true
 overflow_bytes: 16384
-auto_compress: true
+context_compaction: hard
 "#,
         );
         unsafe {
@@ -1199,7 +1340,7 @@ auto_compress: true
             supports_images: false,
             legacy_short_term_tokens: None,
             overflow_bytes: 16384,
-            auto_compress: true,
+            context_compaction: ContextCompactionMode::Hard,
             extra_options: serde_json::Map::new(),
         };
 
@@ -1321,7 +1462,7 @@ auto_compress: true
             supports_images: false,
             legacy_short_term_tokens: None,
             overflow_bytes: 32000,
-            auto_compress: true,
+            context_compaction: ContextCompactionMode::Hard,
             extra_options: serde_json::Map::new(),
         };
 
@@ -1351,7 +1492,7 @@ auto_compress: true
             supports_images: false,
             legacy_short_term_tokens: None,
             overflow_bytes: 32000,
-            auto_compress: true,
+            context_compaction: ContextCompactionMode::Hard,
             extra_options: serde_json::Map::new(),
         };
 
@@ -1381,7 +1522,7 @@ auto_compress: true
             supports_images: false,
             legacy_short_term_tokens: None,
             overflow_bytes: 32000,
-            auto_compress: true,
+            context_compaction: ContextCompactionMode::Hard,
             extra_options: serde_json::Map::new(),
         };
 
@@ -1417,7 +1558,7 @@ auto_compress: true
             supports_images: false,
             legacy_short_term_tokens: None,
             overflow_bytes: 32000,
-            auto_compress: true,
+            context_compaction: ContextCompactionMode::Hard,
             extra_options: serde_json::Map::new(),
         };
 

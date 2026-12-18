@@ -7,6 +7,7 @@ use aho_corasick::{AhoCorasick, MatchKind};
 /// search.  Thread-safe; intended to be held behind `Arc<RwLock<_>>` and rebuilt
 /// when the secret set changes.
 pub struct SecretRedactor {
+    entries:HashMap<String,String>,
     /// Built automaton, `None` when there are no secrets.
     ac: Option<AhoCorasick>,
     /// Replacement labels — index-aligned with the AhoCorasick patterns.
@@ -17,6 +18,7 @@ impl SecretRedactor {
     /// Construct a redactor with no patterns (identity transform).
     pub fn empty() -> Self {
         Self {
+            entries:HashMap::new(),
             ac: None,
             labels: Vec::new(),
         }
@@ -26,12 +28,13 @@ impl SecretRedactor {
     ///
     /// Only non-empty values are included; values shorter than 4 bytes are
     /// skipped to avoid spurious matches of very short strings.
-    pub fn from_entries(entries: &HashMap<String, String>) -> Self {
+    pub fn from_entries(entries: &HashMap<String, String>) -> Self {Self::build(entries,4)}
+    fn build(entries:&HashMap<String,String>,minimum_length:usize)->Self {
         let mut patterns: Vec<&str> = Vec::new();
         let mut labels: Vec<String> = Vec::new();
 
         for (key, val) in entries {
-            if val.len() < 4 {
+            if val.len() < minimum_length {
                 continue;
             }
             patterns.push(val);
@@ -48,9 +51,20 @@ impl SecretRedactor {
             .expect("AhoCorasick build failed");
 
         Self {
+            entries:entries.clone(),
             ac: Some(ac),
             labels,
         }
+    }
+
+    /// Add newly saved secrets without forgetting older values in this runtime.
+    pub fn extend_entries(&mut self, additions:&HashMap<String,String>){
+        let mut entries=self.entries.clone();
+        for (key,value) in additions {
+            if let Some(old)=entries.get(key).cloned().filter(|old|old!=value){entries.insert(format!("{key}_previous_{}",entries.len()),old);}
+            entries.insert(key.clone(),value.clone());
+        }
+        *self=Self::build(&entries,1);
     }
 
     /// Replace all secret values in `text` with `[REDACTED:<KEY>]`.

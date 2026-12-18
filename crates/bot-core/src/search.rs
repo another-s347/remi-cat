@@ -5,13 +5,16 @@ use remi_agentloop::prelude::{AgentError, Tool, ToolOutput, ToolResult};
 use remi_agentloop::types::ResumePayload;
 use serde_json::json;
 use std::sync::Arc;
-use std::time::Duration;
 
 use crate::memory::tool::{memory_agent_from_args, memory_thread_id_from_args_or_context};
 use crate::memory::MemoryStore;
 use crate::skill::SkillStore;
 
-const EXA_API_URL: &str = "https://api.exa.ai/search";
+mod web;
+
+use web::WebSearchResult;
+pub use web::{WebSearch, WebSearchBackend, BACKEND_ENV as WEB_SEARCH_BACKEND_ENV};
+
 const DEFAULT_LIMIT: usize = 8;
 const MAX_LIMIT: usize = 20;
 
@@ -68,6 +71,7 @@ impl SearchScope {
 }
 
 pub struct SearchTool<S> {
+    pub web_search: WebSearch,
     pub skill_store: Arc<S>,
     pub memory_store: Arc<MemoryStore>,
     pub agent_id: String,
@@ -81,7 +85,7 @@ impl<S: SkillStore + 'static> Tool for SearchTool<S> {
     fn description(&self) -> &str {
         "Unified search tool. By default scope=local searches memory and skills. \
          Set scope=memory for named/thread memory, scope=skills for local skills, \
-         scope=web for Exa web search, or scope=all for every available source. \
+         scope=web for web search, or scope=all for every available source. \
          Use scope=memory before answering questions about prior conversations, saved user facts, \
          preferences, or details that are not visible in the current short context."
     }
@@ -143,7 +147,7 @@ impl<S: SkillStore + 'static> Tool for SearchTool<S> {
 
         if scope.includes_memory() {
             let thread_id =
-                memory_thread_id_from_args_or_context(&arguments, ctx, &self.agent_id, "search")?;
+                memory_thread_id_from_args_or_context(&arguments, ctx.clone(), &self.agent_id, "search")?;
             let memory_agent_id = memory_agent_from_args(&arguments, &self.agent_id, "search")?;
 
             for item in self
@@ -167,7 +171,7 @@ impl<S: SkillStore + 'static> Tool for SearchTool<S> {
         if scope.includes_skills() {
             for skill in self
                 .skill_store
-                .search(&query)
+                .search_for(&query, ctx.clone())
                 .await?
                 .into_iter()
                 .take(limit)
@@ -179,15 +183,32 @@ impl<S: SkillStore + 'static> Tool for SearchTool<S> {
                     "description": skill.description,
                     "parent_id": skill.parent_id,
                     "source": skill.source,
+                    "association": skill.association,
                     "skill_file_path": skill.skill_file_path,
                     "resource_root_path": skill.resource_root_path,
+                }));
+            }
+            for notice in self.skill_store.search_notices(&query, ctx.clone()).await?.into_iter().take(limit) {
+                results.push(json!({
+                    "scope": "skills",
+                    "kind": "availability",
+                    "name": notice.name,
+                    "source": notice.source,
+                    "status": notice.status,
                 }));
             }
         }
 
         if scope.includes_web() {
-            match search_web(&query, limit).await {
-                Ok(web_results) => results.extend(web_results),
+            match self.web_search.search(&query, limit).await {
+                Ok(web_results) => results.extend(web_results.into_iter().map(|item| {
+                    json!({
+                        "scope": "web",
+                        "title": item.title,
+                        "url": item.url,
+                        "text": item.text,
+                    })
+                })),
                 Err(err) => errors.push(err),
             }
         }
@@ -207,108 +228,86 @@ impl<S: SkillStore + 'static> Tool for SearchTool<S> {
     }
 }
 
-async fn search_web(query: &str, limit: usize) -> Result<Vec<serde_json::Value>, String> {
-    let api_key = std::env::var("EXA_API_KEY")
-        .ok()
-        .filter(|key| !key.trim().is_empty())
-        .ok_or_else(|| "EXA_API_KEY is not set; web search is unavailable".to_string())?;
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|err| format!("failed to build web search client: {err}"))?;
-    let body = json!({
-        "query": query,
-        "numResults": limit,
-        "contents": { "text": { "maxCharacters": 1000 } }
-    });
-
-    let response = client
-        .post(EXA_API_URL)
-        .header("x-api-key", api_key)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|err| format!("web search request failed: {err}"))?;
-    let status = response.status().as_u16();
-    let body = response
-        .text()
-        .await
-        .map_err(|err| format!("web search response read failed: {err}"))?;
-    parse_exa_search_response(status, &body, limit)
+/// Legacy web search entry point with a text response.
+#[derive(Default)]
+pub struct WebSearchTool {
+    pub(crate) search: WebSearch,
 }
 
-fn parse_exa_search_response(
-    status: u16,
-    body: &str,
-    limit: usize,
-) -> Result<Vec<serde_json::Value>, String> {
-    let data: serde_json::Value = serde_json::from_str(body).map_err(|err| {
-        format!(
-            "web search response parse failed: {err}; body={}",
-            preview(body)
-        )
-    })?;
-    if !(200..300).contains(&status) {
-        return Err(format!(
-            "web search HTTP {status}: {}",
-            exa_error_message(&data).unwrap_or_else(|| preview(body))
+impl WebSearchTool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl Tool for WebSearchTool {
+    fn name(&self) -> &str {
+        "web_search"
+    }
+
+    fn description(&self) -> &str {
+        "Search the web. Returns titles, URLs, and content highlights. \
+         Use for current events, documentation, or any topic needing fresh data."
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "query": { "type": "string", "description": "Search query" },
+                "num_results": { "type": "integer", "description": "Max results (default 5)" }
+            },
+            "required": ["query"]
+        })
+    }
+
+    async fn execute(
+        &self,
+        arguments: serde_json::Value,
+        _resume: Option<ResumePayload>,
+        _ctx: ToolContext,
+    ) -> Result<ToolResult<impl Stream<Item = ToolOutput> + 'static>, AgentError> {
+        let (backend, api_key) = self.search
+            .connection()
+            .map_err(|err| AgentError::tool("web_search", err))?;
+        let query = arguments["query"]
+            .as_str()
+            .ok_or_else(|| AgentError::tool("web_search", "missing 'query'"))?
+            .to_string();
+        let limit = arguments["num_results"]
+            .as_u64()
+            .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+            .unwrap_or(5);
+
+        Ok(ToolResult::Output(stream! {
+            match backend.search(&api_key, &query, limit).await {
+                Ok(results) => yield ToolOutput::text(format_web_results(results)),
+                Err(err) => yield ToolOutput::text(format!("Error: {err}")),
+            }
+        }))
+    }
+}
+
+fn format_web_results(results: Vec<WebSearchResult>) -> String {
+    if results.is_empty() {
+        return "No results found.".into();
+    }
+    let mut output = String::new();
+    for (index, item) in results.iter().enumerate() {
+        output.push_str(&format!(
+            "{}. **{}**\n   {}\n   {}\n\n",
+            index + 1,
+            item.title,
+            item.url,
+            item.text.trim(),
         ));
     }
-    let mut results = Vec::new();
-    let items = data["results"].as_array().ok_or_else(|| {
-        let keys = data
-            .as_object()
-            .map(|object| object.keys().cloned().collect::<Vec<_>>().join(", "))
-            .unwrap_or_else(|| data.to_string());
-        format!("web search response missing results array; response keys: {keys}")
-    })?;
-    for item in items.iter().take(limit) {
-        results.push(json!({
-            "scope": "web",
-            "title": item["title"].as_str().unwrap_or("(no title)"),
-            "url": item["url"].as_str().unwrap_or(""),
-            "text": item["text"].as_str().unwrap_or(""),
-        }));
-    }
-    Ok(results)
-}
-
-fn exa_error_message(data: &serde_json::Value) -> Option<String> {
-    for key in ["message", "error", "detail"] {
-        let Some(value) = data.get(key) else {
-            continue;
-        };
-        if let Some(text) = value.as_str() {
-            return Some(text.to_string());
-        }
-        if !value.is_null() {
-            return Some(value.to_string());
-        }
-    }
-    None
-}
-
-fn preview(text: &str) -> String {
-    const MAX: usize = 500;
-    if text.len() <= MAX {
-        return text.to_string();
-    }
-    let end = safe_utf8_prefix_len(text, MAX);
-    format!("{}...", &text[..end])
-}
-
-fn safe_utf8_prefix_len(text: &str, max_bytes: usize) -> usize {
-    let mut index = max_bytes.min(text.len());
-    while index > 0 && !text.is_char_boundary(index) {
-        index -= 1;
-    }
-    index
+    output.trim_end().to_string()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_exa_search_response, preview, SearchTool};
+    use super::SearchTool;
     use crate::memory::{LlmCompressor, MemoryStore};
     use crate::skill::store::{BuiltinSkill, BuiltinSkillStore, FileSkillStore};
     use bot_runtime_core::ToolContext;
@@ -378,14 +377,68 @@ mod tests {
         ))
     }
 
-    #[test]
-    fn preview_truncates_on_utf8_boundary() {
-        let text = format!("{}🙂tail", "a".repeat(499));
+    use super::AgentError;
 
-        let value = preview(&text);
+    struct ScopedProvider;
 
-        assert!(value.ends_with("..."));
-        assert!(!value.contains("tail"));
+    #[async_trait::async_trait]
+    impl crate::skill::store::SkillProvider for ScopedProvider {
+        fn namespace(&self) -> &str { "apps/" }
+        async fn search(&self, _: &str) -> Result<Vec<crate::skill::store::SkillSummary>, AgentError> {
+            panic!("Agent search lost its accepted context")
+        }
+        async fn get(&self, _: &str) -> Result<Option<crate::skill::store::SkillDocument>, AgentError> {
+            panic!("Agent Skill read lost its accepted context")
+        }
+        async fn get_for(&self, name: &str, ctx: ToolContext) -> Result<Option<crate::skill::store::SkillDocument>, AgentError> {
+            use crate::skill::store::{SkillAssociation, SkillDocument};
+            let metadata = ctx.metadata().unwrap();
+            let revision = metadata["host_context"]["revision"].as_str().unwrap();
+            if name != format!("apps/{revision}/timer") { return Ok(None); }
+            Ok(Some(SkillDocument {
+                association: Some(SkillAssociation { app_ref: revision.into(), version: revision.into() }),
+                id: name.into(), name: name.into(), description: "Timer".into(), pin: false,
+                content: format!("frozen timer revision {revision}"), source: "scoped-host".into(),
+                root: None, skill_file_path: None, resource_root_path: None, parent_id: None, children: vec![],
+            }))
+        }
+        async fn search_for(&self, _: &str, ctx: ToolContext) -> Result<Vec<crate::skill::store::SkillSummary>, AgentError> {
+            let revision = ctx.metadata().unwrap()["host_context"]["revision"].as_str().unwrap().to_owned();
+            let doc = self.get_for(&format!("apps/{revision}/timer"), ctx).await?.unwrap();
+            Ok(vec![crate::skill::store::SkillSummary {
+                association: doc.association, id: doc.id, name: doc.name, description: doc.description,
+                source: doc.source, parent_id: None, has_children: false, pin: false,
+                skill_file_path: None, resource_root_path: None,
+            }])
+        }
+    }
+
+    #[tokio::test]
+    async fn search_and_skill_get_preserve_the_same_accepted_host_scope() {
+        use crate::skill::tools::SkillGetTool;
+        let root = tempfile::tempdir().unwrap();
+        // Nest stores so wrappers must forward the context as well as providers.
+        let inner = BuiltinSkillStore::new(FileSkillStore::with_roots([]), [])
+            .with_providers(vec![Arc::new(ScopedProvider)]);
+        let store = Arc::new(BuiltinSkillStore::new(inner, []));
+        let search = SearchTool { web_search: super::WebSearch::default(), skill_store: store.clone(),
+            memory_store: memory_store(root.path().into()), agent_id: "default".into() };
+        let get = SkillGetTool { store };
+        for revision in ["old", "new"] {
+            let ctx: ToolContext = serde_json::from_value(json!({
+                "thread_id":"scope-test", "run_id":"scope-run", "user_state":{},
+                "metadata":{"host_context":{"revision":revision}}
+            })).unwrap();
+            let result = collect_text(search.execute(json!({"query":"timer","scope":"skills"}), None, ctx.clone()).await.unwrap()).await;
+            let name = format!("apps/{revision}/timer");
+            assert!(result.contains(&name));
+            let other = if revision == "old" { "new" } else { "old" };
+            assert!(!result.contains(&format!("apps/{other}/timer")));
+            let document = collect_text(get.execute(json!({"name":name}), None, ctx.clone()).await.unwrap()).await;
+            assert!(document.contains(&format!("frozen timer revision {revision}")));
+            let missing = collect_text(get.execute(json!({"name":format!("apps/{other}/timer")}), None, ctx).await.unwrap()).await;
+            assert!(!missing.contains("frozen timer revision"));
+        }
     }
 
     #[tokio::test]
@@ -401,6 +454,7 @@ mod tests {
             .await
             .unwrap();
         let tool = SearchTool {
+            web_search: super::WebSearch::default(),
             skill_store: skill_store(),
             memory_store: memory,
             agent_id: "default".to_string(),
@@ -434,6 +488,7 @@ mod tests {
             .await
             .unwrap();
         let tool = SearchTool {
+            web_search: super::WebSearch::default(),
             skill_store: skill_store(),
             memory_store: memory,
             agent_id: "default".to_string(),
@@ -478,6 +533,7 @@ mod tests {
             .await
             .unwrap();
         let tool = SearchTool {
+            web_search: super::WebSearch::default(),
             skill_store: skill_store(),
             memory_store: memory,
             agent_id: "default".to_string(),
@@ -510,70 +566,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn web_scope_reports_missing_exa_key_without_thread_id() {
-        std::env::remove_var("EXA_API_KEY");
-        let tmp = tempfile::tempdir().unwrap();
-        let tool = SearchTool {
-            skill_store: skill_store(),
-            memory_store: memory_store(tmp.path().to_path_buf()),
-            agent_id: "default".to_string(),
-        };
-
-        let text = collect_text(
-            <SearchTool<_> as Tool>::execute(
-                &tool,
-                json!({ "query": "aurora", "scope": "web" }),
-                None,
-                tool_context(None),
-            )
-            .await
-            .unwrap(),
-        )
-        .await;
-        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(value["scope"], "web");
-        assert!(value["errors"][0]
-            .as_str()
-            .unwrap()
-            .contains("EXA_API_KEY is not set"));
-    }
-
-    #[test]
-    fn exa_http_error_is_reported_instead_of_empty_results() {
-        let error = parse_exa_search_response(401, r#"{"message":"Invalid API key"}"#, 5)
-            .expect_err("non-2xx Exa responses should fail");
-
-        assert!(error.contains("HTTP 401"), "{error}");
-        assert!(error.contains("Invalid API key"), "{error}");
-    }
-
-    #[test]
-    fn exa_missing_results_array_is_reported() {
-        let error = parse_exa_search_response(200, r#"{"requestId":"req_1","error":"quota"}"#, 5)
-            .expect_err("missing results should fail clearly");
-
-        assert!(error.contains("missing results array"), "{error}");
-        assert!(error.contains("requestId"), "{error}");
-    }
-
-    #[test]
-    fn exa_results_are_parsed() {
-        let results = parse_exa_search_response(
-            200,
-            r#"{"results":[{"title":"Example","url":"https://example.com","text":"Body"}]}"#,
-            5,
-        )
-        .expect("valid Exa response should parse");
-
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0]["scope"], "web");
-        assert_eq!(results[0]["title"], "Example");
-    }
-
-    #[tokio::test]
     async fn invalid_scope_returns_clear_error() {
         let tmp = tempfile::tempdir().unwrap();
         let tool = SearchTool {
+            web_search: super::WebSearch::default(),
             skill_store: skill_store(),
             memory_store: memory_store(tmp.path().to_path_buf()),
             agent_id: "default".to_string(),

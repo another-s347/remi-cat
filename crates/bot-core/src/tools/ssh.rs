@@ -253,7 +253,7 @@ impl SshRunner {
         command: &str,
         timeout_ms: u64,
     ) -> anyhow::Result<SandboxBashOutput> {
-        let mut cmd = TokioCommand::new("ssh");
+        let mut cmd = crate::background_process::tokio_command("ssh");
         cmd.args(ssh_command_args(&target, Some(command)));
         run_ssh_command_with_timeout(cmd, timeout_ms, self.tasks.clone()).await
     }
@@ -362,7 +362,7 @@ struct SshSession {
 
 impl SshSession {
     async fn start(target: &SshTarget) -> anyhow::Result<Self> {
-        let mut cmd = TokioCommand::new("ssh");
+        let mut cmd = crate::background_process::tokio_command("ssh");
         cmd.args(ssh_command_args(target, None));
         cmd.stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -729,7 +729,11 @@ fn new_ssh_pid() -> String {
 }
 
 async fn ensure_ssh_available() -> anyhow::Result<()> {
-    match TokioCommand::new("ssh").arg("-V").output().await {
+    match crate::background_process::tokio_command("ssh")
+        .arg("-V")
+        .output()
+        .await
+    {
         Ok(_) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             Err(anyhow::anyhow!("ssh executable not found in host PATH"))

@@ -38,6 +38,35 @@ pub fn start(
     reference: &str,
     instance: &str,
 ) -> anyhow::Result<ProfileInstanceStatus> {
+    start_with_executable(
+        registry_root,
+        registry,
+        reference,
+        instance,
+        std::env::current_exe().context("resolving current remi-cat executable")?,
+    )
+}
+
+pub fn start_with_executable(
+    registry_root: &Path,
+    registry: &ProfileRegistry,
+    reference: &str,
+    instance: &str,
+    executable: impl AsRef<Path>,
+) -> anyhow::Result<ProfileInstanceStatus> {
+    start_with_executable_and_env(registry_root, registry, reference, instance, executable, &std::collections::BTreeMap::new())
+}
+
+/// Host-supplied credentials are inherited by this child only, never written to
+/// command-line arguments, instance records, logs or the Host's global environment.
+pub fn start_with_executable_and_env(
+    registry_root: &Path,
+    registry: &ProfileRegistry,
+    reference: &str,
+    instance: &str,
+    executable: impl AsRef<Path>,
+    environment: &std::collections::BTreeMap<String, String>,
+) -> anyhow::Result<ProfileInstanceStatus> {
     validate_instance_name(instance)?;
     let profile = registry.resolve(reference)?;
     let manifest_path = profile.manifest_path.clone().ok_or_else(|| {
@@ -72,8 +101,9 @@ pub fn start(
         .try_clone()
         .with_context(|| format!("cloning {}", log_path.display()))?;
 
-    let executable = std::env::current_exe().context("resolving current remi-cat executable")?;
-    let mut command = Command::new(&executable);
+    let executable = executable.as_ref();
+    let mut command = Command::new(executable);
+    command.envs(environment);
     command
         .arg("--profile")
         .arg(&manifest_path)
@@ -157,6 +187,34 @@ pub fn restart(
         stop(registry_root, registry, reference, instance, force)?;
     }
     start(registry_root, registry, reference, instance)
+}
+
+pub fn restart_with_executable(
+    registry_root: &Path,
+    registry: &ProfileRegistry,
+    reference: &str,
+    instance: &str,
+    force: bool,
+    executable: impl AsRef<Path>,
+) -> anyhow::Result<ProfileInstanceStatus> {
+    restart_with_executable_and_env(registry_root, registry, reference, instance, force, executable, &std::collections::BTreeMap::new())
+}
+
+pub fn restart_with_executable_and_env(
+    registry_root: &Path,
+    registry: &ProfileRegistry,
+    reference: &str,
+    instance: &str,
+    force: bool,
+    executable: impl AsRef<Path>,
+    environment: &std::collections::BTreeMap<String, String>,
+) -> anyhow::Result<ProfileInstanceStatus> {
+    let profile = registry.resolve(reference)?;
+    let path = record_path(registry_root, &profile.manifest.id, instance);
+    if path.exists() {
+        stop(registry_root, registry, reference, instance, force)?;
+    }
+    start_with_executable_and_env(registry_root, registry, reference, instance, executable, environment)
 }
 
 pub fn status(
@@ -320,7 +378,7 @@ fn managed_process_command_line(pid: u32) -> Option<String> {
 #[cfg(windows)]
 fn managed_process_command_line(pid: u32) -> Option<String> {
     let script = format!("(Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}').CommandLine");
-    let output = Command::new("powershell.exe")
+    let output = bot_core::background_process::std_command("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .output()
         .ok()?;
@@ -342,7 +400,7 @@ fn process_is_running(pid: u32) -> bool {
 
 #[cfg(windows)]
 fn process_is_running(pid: u32) -> bool {
-    Command::new("tasklist")
+    bot_core::background_process::std_command("tasklist")
         .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
         .output()
         .is_ok_and(|output| {
@@ -367,6 +425,8 @@ fn terminate_process(pid: u32, force: bool) -> anyhow::Result<()> {
 #[cfg(windows)]
 fn terminate_process(pid: u32, force: bool) -> anyhow::Result<()> {
     let mut command = Command::new("taskkill");
+    use std::os::windows::process::CommandExt;
+    command.creation_flags(0x0800_0000);
     command.args(["/PID", &pid.to_string(), "/T"]);
     if force {
         command.arg("/F");

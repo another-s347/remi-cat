@@ -2,28 +2,31 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::process::Command as StdCommand;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agent_client_protocol::schema::v1::{
-    ContentBlock as AcpContentBlock, ContentChunk as AcpContentChunk, InitializeRequest,
-    LoadSessionRequest, NewSessionRequest, NewSessionResponse, SessionNotification,
-    SessionUpdate as AcpSessionUpdate,
+    CancelNotification, ContentBlock as AcpContentBlock, ContentChunk as AcpContentChunk,
+    InitializeRequest, LoadSessionRequest, NewSessionRequest, NewSessionResponse, PermissionOption,
+    PermissionOptionKind, RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, SelectedPermissionOutcome, SessionNotification,
+    SessionUpdate as AcpSessionUpdate, ToolCall as AcpToolCall,
+    ToolCallContent as AcpToolCallContent, ToolCallStatus as AcpToolCallStatus, ToolKind,
 };
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::util::MatchDispatch;
 use agent_client_protocol::{AcpAgent, Agent, Client, SessionMessage};
 use anyhow::{Context, Result};
 use chrono::Utc;
+use futures::FutureExt;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-use crate::approval::{ToolApprovalDecision, ToolApprovalRequest};
+use crate::approval::{ToolApprovalDecision, ToolApprovalRequest, ToolRiskLevel};
 use crate::im_tools::{AcpBindingDeleteRequest, AcpBindingUpsertRequest, ImFileBridge};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -50,6 +53,8 @@ struct AcpSessionRecord {
     updated_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     external_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    working_directory: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -107,10 +112,6 @@ impl AcpRemoteClient {
             Self::Other(value) => value,
         }
     }
-
-    fn is_codex(&self) -> bool {
-        matches!(self, Self::Other(value) if value == "codex")
-    }
 }
 
 impl std::fmt::Display for AcpRemoteClient {
@@ -132,8 +133,8 @@ impl AcpConfig {
             .to_ascii_lowercase();
         let client = AcpRemoteClient::from_env();
         if mode == "local" || mode == "stub" {
-            let local_args = local_acp_args_from_env(&client);
-            let local_bin = local_acp_binary_from_env(&client);
+            let local_args = local_acp_args_from_env();
+            let local_bin = local_acp_binary_from_env();
             return Self::Local {
                 client,
                 agent_name,
@@ -161,8 +162,8 @@ impl AcpConfig {
             }
         }
 
-        let local_args = local_acp_args_from_env(&client);
-        let local_bin = local_acp_binary_from_env(&client);
+        let local_args = local_acp_args_from_env();
+        let local_bin = local_acp_binary_from_env();
         Self::Local {
             client,
             agent_name,
@@ -189,6 +190,17 @@ impl AcpConfig {
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| default_tool_name_for_client(self.client().as_str()))
     }
+
+    fn needs_prompt_history(&self) -> bool {
+        matches!(
+            self,
+            Self::Local {
+                client: AcpRemoteClient::Remi,
+                local_bin: None,
+                ..
+            } | Self::Remote { .. }
+        )
+    }
 }
 
 fn default_tool_name_for_client(client: &str) -> String {
@@ -205,6 +217,7 @@ pub struct AcpToolRequest {
     pub title: Option<String>,
     pub current_channel: Option<AcpBoundChannel>,
     pub startup_args: Vec<String>,
+    pub working_directory: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -235,6 +248,10 @@ pub enum AcpToolTaskEvent {
     ToolCallStart {
         id: String,
         name: String,
+    },
+    ToolCallArguments {
+        id: String,
+        arguments: String,
     },
     ToolDelta {
         id: String,
@@ -277,6 +294,7 @@ pub struct PreparedToolTurn {
     pub prompt: String,
     pub message: String,
     pub startup_args: Vec<String>,
+    pub working_directory: PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -315,6 +333,7 @@ struct AcpToolTask {
     session_id: String,
     sub_session_id: String,
     handle: JoinHandle<Result<AcpToolResponse>>,
+    cancel_tx: Option<oneshot::Sender<()>>,
 }
 
 impl AcpBackend {
@@ -393,6 +412,17 @@ impl AcpBackend {
                 "startup_args are not supported by the ACP backend; configure local adapter args in the ACP profile"
             );
         }
+        if request.working_directory.is_some()
+            && !matches!(
+                &self.config,
+                AcpConfig::Local {
+                    local_bin: Some(_),
+                    ..
+                }
+            )
+        {
+            anyhow::bail!("working_directory requires a local external ACP agent");
+        }
         tracing::info!(
             acp_session_id = request.session_id.as_deref().unwrap_or(""),
             title_present = request
@@ -427,6 +457,8 @@ impl AcpBackend {
             .unwrap_or_else(|| Uuid::new_v4().to_string());
 
         if is_new {
+            let working_directory =
+                resolve_acp_working_directory(request.working_directory.as_deref())?;
             let mut record = AcpSessionRecord {
                 session_id: session_id.clone(),
                 sub_session_id: Uuid::new_v4().to_string(),
@@ -434,6 +466,7 @@ impl AcpBackend {
                 created_at: now.clone(),
                 updated_at: now.clone(),
                 external_session_id: None,
+                working_directory: Some(working_directory),
                 last_summary: None,
                 bound_channel: None,
                 transcript: Vec::new(),
@@ -451,14 +484,42 @@ impl AcpBackend {
             .get(&session_id)
             .cloned()
             .with_context(|| format!("ACP session not found: {session_id}"))?;
+        let working_directory = match record.working_directory.as_deref() {
+            Some(saved) => {
+                if let Some(requested) = request.working_directory.as_deref() {
+                    let requested = resolve_acp_working_directory(Some(requested))?;
+                    if requested != saved {
+                        anyhow::bail!(
+                            "ACP session {session_id} uses working_directory {}; start a new session to use {}",
+                            saved.display(),
+                            requested.display()
+                        );
+                    }
+                }
+                saved.to_path_buf()
+            }
+            None => resolve_acp_working_directory(request.working_directory.as_deref())?,
+        };
+        if record.working_directory.is_none() {
+            store
+                .sessions
+                .get_mut(&session_id)
+                .expect("session was just loaded")
+                .working_directory = Some(working_directory.clone());
+            save_store(&self.store_path, &store)?;
+        }
 
-        let prompt = build_prompt_with_recent_summaries(
-            &self.config,
-            &store,
-            &session_id,
-            &record.transcript,
-            &message,
-        );
+        let prompt = if self.config.needs_prompt_history() {
+            build_prompt_with_recent_summaries(
+                &self.config,
+                &store,
+                &session_id,
+                &record.transcript,
+                &message,
+            )
+        } else {
+            message.clone()
+        };
 
         tracing::info!(
             acp_session_id = %session_id,
@@ -477,6 +538,7 @@ impl AcpBackend {
             prompt,
             message,
             startup_args: request.startup_args,
+            working_directory,
         })
     }
 
@@ -515,6 +577,7 @@ impl AcpBackend {
             .invoke_remote(
                 &prepared.session_id,
                 prepared.external_session_id.as_deref(),
+                &prepared.working_directory,
                 &prepared.message,
                 &prepared.prompt,
                 &prepared.startup_args,
@@ -569,7 +632,8 @@ impl AcpBackend {
         &self,
         prepared: PreparedToolTurn,
         event_tx: Option<mpsc::UnboundedSender<AcpToolTaskEvent>>,
-        _decision_rx: Option<mpsc::UnboundedReceiver<AcpApprovalDecision>>,
+        decision_rx: Option<mpsc::UnboundedReceiver<AcpApprovalDecision>>,
+        cancel_rx: Option<oneshot::Receiver<()>>,
     ) -> Result<AcpToolResponse> {
         let started = Instant::now();
         tracing::info!(
@@ -591,9 +655,12 @@ impl AcpBackend {
                         local_bin,
                         &prepared.session_id,
                         prepared.external_session_id.as_deref(),
+                        &prepared.working_directory,
                         &prepared.prompt,
                         local_args,
                         event_tx,
+                        decision_rx,
+                        cancel_rx,
                     )
                     .await
                 } else {
@@ -620,9 +687,12 @@ impl AcpBackend {
                     local_bin,
                     &prepared.session_id,
                     prepared.external_session_id.as_deref(),
+                    &prepared.working_directory,
                     &prepared.prompt,
                     local_args,
                     event_tx,
+                    decision_rx,
+                    cancel_rx,
                 )
                 .await
             }
@@ -715,6 +785,12 @@ impl AcpBackend {
             (None, None)
         };
         let backend = Arc::clone(self);
+        let (cancel_tx, cancel_rx) = if self.uses_inprocess_local_runner() {
+            (None, None)
+        } else {
+            let (tx, rx) = oneshot::channel();
+            (Some(tx), Some(rx))
+        };
         let handle = if self.uses_inprocess_local_runner() {
             drop(event_tx);
             tokio::task::spawn_blocking(move || {
@@ -724,7 +800,12 @@ impl AcpBackend {
         } else {
             tokio::spawn(async move {
                 backend
-                    .run_prepared_streaming_tool_turn(prepared, Some(event_tx), decision_rx)
+                    .run_prepared_streaming_tool_turn(
+                        prepared,
+                        Some(event_tx),
+                        decision_rx,
+                        cancel_rx,
+                    )
                     .await
             })
         };
@@ -734,6 +815,7 @@ impl AcpBackend {
                 session_id: session_id.clone(),
                 sub_session_id: sub_session_id.clone(),
                 handle,
+                cancel_tx,
             },
         );
 
@@ -747,7 +829,13 @@ impl AcpBackend {
     }
 
     fn approval_decisions_supported(&self) -> bool {
-        false
+        matches!(
+            &self.config,
+            AcpConfig::Local {
+                local_bin: Some(_),
+                ..
+            }
+        )
     }
 
     fn uses_inprocess_local_runner(&self) -> bool {
@@ -832,6 +920,7 @@ impl AcpBackend {
                 title: None,
                 current_channel: None,
                 startup_args: Vec::new(),
+                working_directory: None,
             })
             .await?;
         let response = self.run_prepared_tool_turn(prepared).await?;
@@ -842,7 +931,13 @@ impl AcpBackend {
         let Some(task) = self.tool_tasks.lock().await.remove(task_id) else {
             return false;
         };
-        task.handle.abort();
+        if let Some(cancel_tx) = task.cancel_tx {
+            if cancel_tx.send(()).is_err() {
+                task.handle.abort();
+            }
+        } else {
+            task.handle.abort();
+        }
         true
     }
 
@@ -944,6 +1039,7 @@ impl AcpBackend {
         &self,
         session_id: &str,
         external_session_id: Option<&str>,
+        working_directory: &std::path::Path,
         message: &str,
         prompt: &str,
         startup_args: &[String],
@@ -968,9 +1064,12 @@ impl AcpBackend {
                             local_bin,
                             session_id,
                             external_session_id,
+                            working_directory,
                             prompt,
                             local_args,
                             event_tx,
+                            None,
+                            None,
                         )
                         .await;
                     }
@@ -1020,9 +1119,12 @@ impl AcpBackend {
                         local_bin,
                         session_id,
                         external_session_id,
+                        working_directory,
                         prompt,
                         local_args,
                         event_tx,
+                        None,
+                        None,
                     )
                     .await
                 }
@@ -1108,45 +1210,27 @@ async fn invoke_remote_http(
     Ok(text)
 }
 
-fn local_acp_binary_from_env(client: &AcpRemoteClient) -> Option<String> {
+fn local_acp_binary_from_env() -> Option<String> {
     std::env::var("REMI_ACP_LOCAL_BIN")
         .ok()
         .filter(|value| !value.trim().is_empty())
-        .or_else(|| {
-            if client.is_codex()
-                && (std::env::var("REMI_ACP_CODEX_BIN")
-                    .ok()
-                    .map(|value| !value.trim().is_empty())
-                    .unwrap_or(false)
-                    || std::env::var("REMI_ACP_CODEX_ARGS")
-                        .ok()
-                        .map(|value| !value.trim().is_empty())
-                        .unwrap_or(false))
-            {
-                std::env::current_exe()
-                    .ok()
-                    .map(|path| path.to_string_lossy().to_string())
-            } else {
-                None
-            }
-        })
 }
 
 fn local_acp_binary_available(bin: &str) -> bool {
-    StdCommand::new(bin)
+    crate::background_process::std_command(bin)
         .arg("--version")
         .output()
         .map(|output| output.status.success())
         .unwrap_or(false)
 }
 
-fn local_acp_args_from_env(client: &AcpRemoteClient) -> Vec<String> {
+fn local_acp_args_from_env() -> Vec<String> {
     let Ok(value) = std::env::var("REMI_ACP_LOCAL_ARGS") else {
-        return legacy_codex_adapter_args_from_env(client);
+        return Vec::new();
     };
     let value = value.trim();
     if value.is_empty() {
-        return legacy_codex_adapter_args_from_env(client);
+        return Vec::new();
     }
     match serde_json::from_str::<Vec<String>>(value) {
         Ok(args) => args,
@@ -1160,61 +1244,42 @@ fn local_acp_args_from_env(client: &AcpRemoteClient) -> Vec<String> {
     }
 }
 
-fn legacy_codex_adapter_args_from_env(client: &AcpRemoteClient) -> Vec<String> {
-    if !client.is_codex() {
-        return Vec::new();
-    }
-    let codex_bin = std::env::var("REMI_ACP_CODEX_BIN")
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
-    let codex_args = string_array_env("REMI_ACP_CODEX_ARGS");
-    if codex_bin.is_none() && codex_args.is_empty() {
-        return Vec::new();
-    }
-    let mut args = vec!["acp-adapter".to_string(), "codex".to_string()];
-    if let Some(bin) = codex_bin {
-        args.push("--bin".to_string());
-        args.push(bin);
-    }
-    for arg in codex_args {
-        args.push("--arg".to_string());
-        args.push(arg);
-    }
-    args
-}
-
-fn string_array_env(key: &str) -> Vec<String> {
-    let Ok(value) = std::env::var(key) else {
-        return Vec::new();
-    };
-    let value = value.trim();
-    if value.is_empty() {
-        return Vec::new();
-    }
-    match serde_json::from_str::<Vec<String>>(value) {
-        Ok(args) => args,
-        Err(err) => {
-            tracing::warn!(
-                key,
-                error = %err,
-                "ignoring invalid string array env; expected JSON string array"
-            );
-            Vec::new()
+fn resolve_acp_working_directory(requested: Option<&std::path::Path>) -> Result<PathBuf> {
+    let process_cwd =
+        std::env::current_dir().context("failed to resolve current directory for ACP")?;
+    let path = match requested {
+        Some(path) if path.as_os_str().is_empty() => {
+            anyhow::bail!("working_directory must not be empty")
         }
+        Some(path) if path.is_absolute() => path.to_path_buf(),
+        Some(path) => process_cwd.join(path),
+        None => process_cwd,
+    };
+    let canonical = path
+        .canonicalize()
+        .with_context(|| format!("ACP working_directory does not exist: {}", path.display()))?;
+    if !canonical.is_dir() {
+        anyhow::bail!(
+            "ACP working_directory is not a directory: {}",
+            canonical.display()
+        );
     }
+    Ok(canonical)
 }
 
 async fn invoke_local_acp_stdio(
     program: &str,
     session_id: &str,
     external_session_id: Option<&str>,
+    working_directory: &std::path::Path,
     message: &str,
     configured_startup_args: &[String],
     event_tx: Option<mpsc::UnboundedSender<AcpToolTaskEvent>>,
+    decision_rx: Option<mpsc::UnboundedReceiver<AcpApprovalDecision>>,
+    cancel_rx: Option<oneshot::Receiver<()>>,
 ) -> Result<AcpInvocationResult> {
     let started = Instant::now();
-    let cwd = std::env::current_dir().context("failed to resolve current directory for ACP")?;
+    let cwd = working_directory.to_path_buf();
     let mut argv = Vec::with_capacity(1 + configured_startup_args.len());
     argv.push(program.to_string());
     argv.extend(configured_startup_args.iter().cloned());
@@ -1230,8 +1295,58 @@ async fn invoke_local_acp_stdio(
     let prompt_text = message.to_string();
     let remi_session_id = session_id.to_string();
     let external_session_id = external_session_id.map(str::to_string);
+    let approvals_enabled = event_tx.is_some() && decision_rx.is_some();
+    let pending_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<ToolApprovalDecision>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let decision_dispatch = decision_rx.map(|mut decisions| {
+        let pending_approvals = Arc::clone(&pending_approvals);
+        tokio::spawn(async move {
+            while let Some(decision) = decisions.recv().await {
+                if let Some(reply) = pending_approvals.lock().await.remove(&decision.approval_id) {
+                    let _ = reply.send(decision.decision);
+                }
+            }
+        })
+    });
+    let cancel_pending_approvals = Arc::clone(&pending_approvals);
     let result = Client
         .builder()
+        .on_receive_request(
+            {
+                let event_tx = event_tx.clone();
+                let pending_approvals = Arc::clone(&pending_approvals);
+                async move |request: RequestPermissionRequest, responder, _connection| {
+                    let approval_id = Uuid::new_v4().to_string();
+                    let decision = if approvals_enabled {
+                        let event_tx = event_tx
+                            .as_ref()
+                            .expect("checked before enabling approvals");
+                        let (reply_tx, reply_rx) = oneshot::channel();
+                        pending_approvals
+                            .lock()
+                            .await
+                            .insert(approval_id.clone(), reply_tx);
+                        let approval = acp_permission_approval(&request, approval_id.clone());
+                        if event_tx
+                            .send(AcpToolTaskEvent::ApprovalRequested(approval))
+                            .is_ok()
+                        {
+                            reply_rx.await.ok()
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    pending_approvals.lock().await.remove(&approval_id);
+                    responder.respond(RequestPermissionResponse::new(acp_permission_outcome(
+                        &request.options,
+                        decision,
+                    )))
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
         .connect_with(
             agent,
             |connection: agent_client_protocol::ConnectionTo<Agent>| async move {
@@ -1239,8 +1354,15 @@ async fn invoke_local_acp_stdio(
                     .send_request(InitializeRequest::new(ProtocolVersion::V1))
                     .block_task()
                     .await?;
+                let resuming = external_session_id.is_some();
                 let (mut session, actual_external_session_id) =
                     if let Some(external_session_id) = external_session_id {
+                        // Register before loading so replay notifications are
+                        // dispatched before the load response completes.
+                        let session = connection.attach_session(
+                            NewSessionResponse::new(external_session_id.clone()),
+                            Vec::new(),
+                        )?;
                         connection
                             .send_request(LoadSessionRequest::new(
                                 external_session_id.clone(),
@@ -1248,10 +1370,6 @@ async fn invoke_local_acp_stdio(
                             ))
                             .block_task()
                             .await?;
-                        let session = connection.attach_session(
-                            NewSessionResponse::new(external_session_id.clone()),
-                            Vec::new(),
-                        )?;
                         (session, external_session_id)
                     } else {
                         let response = connection
@@ -1262,14 +1380,53 @@ async fn invoke_local_acp_stdio(
                         let session = connection.attach_session(response, Vec::new())?;
                         (session, external_session_id)
                     };
+                if resuming {
+                    // session/load replays old messages before its response.
+                    // They belong to history, not this prompt's streamed reply.
+                    while let Some(update) = session.read_update().now_or_never() {
+                        update?;
+                    }
+                }
                 session.send_prompt(prompt_text)?;
                 let mut output = String::new();
+                let mut tool_calls = HashMap::new();
+                let mut cancel_rx = cancel_rx;
                 loop {
+                    let message = if let Some(mut cancel) = cancel_rx.take() {
+                        tokio::select! {
+                            result = &mut cancel => {
+                                if result.is_ok() {
+                                    cancel_pending_approvals.lock().await.clear();
+                                    connection.send_notification(CancelNotification::new(
+                                        actual_external_session_id.clone(),
+                                    ))?;
+                                    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                                        while let Ok(update) = session.read_update().await {
+                                            if matches!(update, SessionMessage::StopReason(_)) {
+                                                break;
+                                            }
+                                        }
+                                    }).await;
+                                    return Err(agent_client_protocol::util::internal_error(
+                                        "ACP task cancelled",
+                                    ));
+                                }
+                                continue;
+                            }
+                            update = session.read_update() => {
+                                cancel_rx = Some(cancel);
+                                update?
+                            }
+                        }
+                    } else {
+                        session.read_update().await?
+                    };
                     let stopped = handle_external_acp_session_message(
-                        session.read_update().await?,
+                        message,
                         &actual_external_session_id,
                         &mut output,
                         event_tx.as_ref(),
+                        &mut tool_calls,
                     )
                     .await?;
                     if stopped {
@@ -1282,6 +1439,7 @@ async fn invoke_local_acp_stdio(
                                 &actual_external_session_id,
                                 &mut output,
                                 event_tx.as_ref(),
+                                &mut tool_calls,
                             )
                             .await?;
                         }
@@ -1294,8 +1452,11 @@ async fn invoke_local_acp_stdio(
                 })
             },
         )
-        .await
-        .map_err(|err| anyhow::anyhow!(err.to_string()))?;
+        .await;
+    if let Some(dispatch) = decision_dispatch {
+        dispatch.abort();
+    }
+    let result = result.map_err(|err| anyhow::anyhow!(err.to_string()))?;
     let text = result.reply.trim().to_string();
     if text.is_empty() {
         anyhow::bail!("external ACP agent completed without a readable final message");
@@ -1314,11 +1475,163 @@ async fn invoke_local_acp_stdio(
     })
 }
 
+fn acp_permission_approval(request: &RequestPermissionRequest, id: String) -> ToolApprovalRequest {
+    let title = request
+        .tool_call
+        .fields
+        .title
+        .as_deref()
+        .unwrap_or("Codex tool call");
+    let operation = request.tool_call.fields.raw_input.as_ref().filter(|input| {
+        request.tool_call.fields.kind == Some(ToolKind::Execute)
+            && request.options.iter().any(|option| option.kind == PermissionOptionKind::AllowOnce)
+            && input.as_object().is_some_and(|args| args.len() == 1)
+            && input.get("command").and_then(Value::as_str).is_some()
+    }).map(|input| serde_json::json!({
+        "command": input["command"],
+        "acp_session_id": request.session_id.to_string(),
+    }));
+    let risk = operation.as_ref().map_or(ToolRiskLevel::Risky, |args| {
+        crate::approval::classify_tool_risk("acp_bash", args)
+    });
+    ToolApprovalRequest {
+        id,
+        session_id: request.session_id.to_string(),
+        run_id: String::new(),
+        tool_call_id: request.tool_call.tool_call_id.to_string(),
+        tool_name: if operation.is_some() { "acp_bash" } else { "codex_acp" }.into(),
+        risk,
+        args_summary: operation.as_ref().map(crate::approval::summarize_tool_args).unwrap_or_else(|| title.into()),
+        command_key: operation.as_ref().map(|args| crate::approval::command_key("acp_bash", args)),
+        model_review_reason: None,
+        platform: None,
+        app_id: None,
+        review: None,
+    }
+}
+
+fn acp_permission_outcome(
+    options: &[PermissionOption],
+    decision: Option<ToolApprovalDecision>,
+) -> RequestPermissionOutcome {
+    let desired = match decision {
+        Some(
+            ToolApprovalDecision::AllowOnce
+            | ToolApprovalDecision::AllowSimilarSession,
+        ) => PermissionOptionKind::AllowOnce,
+        Some(ToolApprovalDecision::Deny) => PermissionOptionKind::RejectOnce,
+        None => return RequestPermissionOutcome::Cancelled,
+    };
+    let option = options.iter().find(|option| option.kind == desired);
+    match option {
+        Some(option) => RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
+            option.option_id.clone(),
+        )),
+        None => RequestPermissionOutcome::Cancelled,
+    }
+}
+
+struct ExternalAcpToolState {
+    call: AcpToolCall,
+    announced: bool,
+    input_sent: bool,
+    completed: bool,
+    output: String,
+}
+
+impl ExternalAcpToolState {
+    fn new(call: AcpToolCall) -> Self {
+        Self {
+            call,
+            announced: false,
+            input_sent: false,
+            completed: false,
+            output: String::new(),
+        }
+    }
+
+    fn forward(&mut self, tx: Option<&mpsc::UnboundedSender<AcpToolTaskEvent>>) {
+        let Some(tx) = tx else {
+            return;
+        };
+        if self.completed {
+            return;
+        }
+        let id = self.call.tool_call_id.to_string();
+        let name = self.call.title.clone();
+        if !self.announced {
+            let _ = tx.send(AcpToolTaskEvent::ToolCallStart {
+                id: id.clone(),
+                name: name.clone(),
+            });
+            self.announced = true;
+        }
+        if !self.input_sent {
+            if let Some(input) = &self.call.raw_input {
+                let _ = tx.send(AcpToolTaskEvent::ToolCallArguments {
+                    id: id.clone(),
+                    arguments: input.to_string(),
+                });
+                self.input_sent = true;
+            }
+        }
+        let content: String = self
+            .call
+            .content
+            .iter()
+            .filter_map(|content| match content {
+                AcpToolCallContent::Content(content) => match &content.content {
+                    AcpContentBlock::Text(text) => Some(text.text.as_str()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let result = if content.is_empty() {
+            self.call
+                .raw_output
+                .as_ref()
+                .map(|output| {
+                    output
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| output.to_string())
+                })
+                .unwrap_or_default()
+        } else {
+            content
+        };
+        if matches!(
+            self.call.status,
+            AcpToolCallStatus::Completed | AcpToolCallStatus::Failed
+        ) {
+            let result = if self.call.status == AcpToolCallStatus::Failed {
+                serde_json::json!({"error": result}).to_string()
+            } else {
+                result
+            };
+            let _ = tx.send(AcpToolTaskEvent::ToolResult { id, name, result });
+            self.completed = true;
+        } else if result != self.output {
+            let delta = result
+                .strip_prefix(&self.output)
+                .unwrap_or(&result)
+                .to_owned();
+            self.output = result;
+            if !delta.is_empty() {
+                let _ = tx.send(AcpToolTaskEvent::ToolDelta { id, name, delta });
+            }
+        }
+    }
+}
+
 async fn handle_external_acp_session_message(
     message: SessionMessage,
     expected_session_id: &str,
     output: &mut String,
     event_tx: Option<&mpsc::UnboundedSender<AcpToolTaskEvent>>,
+    tool_calls: &mut HashMap<String, ExternalAcpToolState>,
 ) -> agent_client_protocol::Result<bool> {
     match message {
         SessionMessage::SessionMessage(dispatch) => {
@@ -1331,6 +1644,7 @@ async fn handle_external_acp_session_message(
                         expected_session_id,
                         output,
                         event_tx,
+                        tool_calls,
                     );
                     return Ok(false);
                 }
@@ -1349,6 +1663,7 @@ async fn handle_external_acp_session_message(
                     expected_session_id,
                     output,
                     event_tx,
+                    tool_calls,
                 );
             }
             Ok(false)
@@ -1363,6 +1678,7 @@ fn handle_external_acp_notification(
     expected_session_id: &str,
     output: &mut String,
     event_tx: Option<&mpsc::UnboundedSender<AcpToolTaskEvent>>,
+    tool_calls: &mut HashMap<String, ExternalAcpToolState>,
 ) {
     if notification.session_id.to_string() != expected_session_id {
         return;
@@ -1384,6 +1700,22 @@ fn handle_external_acp_notification(
             if let Some(tx) = event_tx {
                 let _ = tx.send(AcpToolTaskEvent::Thinking(text.text));
             }
+        }
+        AcpSessionUpdate::ToolCall(call) => {
+            let id = call.tool_call_id.to_string();
+            let state = tool_calls
+                .entry(id)
+                .or_insert_with(|| ExternalAcpToolState::new(call.clone()));
+            state.call = call;
+            state.forward(event_tx);
+        }
+        AcpSessionUpdate::ToolCallUpdate(update) => {
+            let id = update.tool_call_id.to_string();
+            let state = tool_calls
+                .entry(id.clone())
+                .or_insert_with(|| ExternalAcpToolState::new(AcpToolCall::new(id, "ACP tool")));
+            state.call.update(update.fields);
+            state.forward(event_tx);
         }
         _ => {}
     }
@@ -1642,17 +1974,72 @@ fn extract_text_from_response(value: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        invoke_local_acp_stdio, invoke_local_stub, AcpBackend, AcpConfig, AcpRemoteClient,
-        AcpToolRequest, AcpToolTaskEvent,
+        invoke_local_acp_stdio, invoke_local_stub, AcpApprovalDecision, AcpBackend, AcpConfig,
+        AcpRemoteClient, AcpToolRequest, AcpToolTaskEvent,
     };
+    use crate::approval::{ToolApprovalDecision, ToolRiskLevel};
     use anyhow::Result;
     use std::future::Future;
     use std::io::Write;
     use std::pin::Pin;
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
     use tempfile::tempdir;
+    use tokio::sync::mpsc;
 
     static ACP_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn external_acp_tool_updates_preserve_lifecycle_without_duplicate_output() {
+        use super::{AcpContentBlock, AcpToolCall, AcpToolCallStatus, ExternalAcpToolState};
+        use agent_client_protocol::schema::v1::{TextContent, ToolCallUpdateFields};
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut state = ExternalAcpToolState::new(
+            AcpToolCall::new("call", "Read source")
+                .raw_input(serde_json::json!({"path":"src/sub_session.rs"}))
+                .status(AcpToolCallStatus::InProgress),
+        );
+        state.forward(Some(&tx));
+        for text in ["one", "one", "one two"] {
+            state.call.update(
+                ToolCallUpdateFields::new()
+                    .content(vec![AcpContentBlock::Text(TextContent::new(text)).into()]),
+            );
+            state.forward(Some(&tx));
+        }
+        state
+            .call
+            .update(ToolCallUpdateFields::new().status(AcpToolCallStatus::Completed));
+        state.forward(Some(&tx));
+        state.forward(Some(&tx));
+        assert!(
+            matches!(rx.try_recv().unwrap(), AcpToolTaskEvent::ToolCallStart { id, .. } if id == "call")
+        );
+        assert!(
+            matches!(rx.try_recv().unwrap(), AcpToolTaskEvent::ToolCallArguments { arguments, .. } if arguments.contains("src/sub_session.rs"))
+        );
+        assert!(
+            matches!(rx.try_recv().unwrap(), AcpToolTaskEvent::ToolDelta { delta, .. } if delta == "one")
+        );
+        assert!(
+            matches!(rx.try_recv().unwrap(), AcpToolTaskEvent::ToolDelta { delta, .. } if delta == " two")
+        );
+        assert!(
+            matches!(rx.try_recv().unwrap(), AcpToolTaskEvent::ToolResult { result, .. } if result == "one two")
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn external_acp_owns_its_session_history() {
+        let official = AcpConfig::Local {
+            client: AcpRemoteClient::Other("codex".to_string()),
+            agent_name: "default".to_string(),
+            local_args: Vec::new(),
+            local_bin: Some("codex-acp".to_string()),
+        };
+        assert!(!official.needs_prompt_history());
+    }
 
     fn with_acp_client_env<T>(client: Option<&str>, f: impl FnOnce() -> T) -> T {
         let _guard = ACP_ENV_LOCK
@@ -1662,8 +2049,6 @@ mod tests {
             "REMI_ACP_CLIENT",
             "REMI_ACP_LOCAL_BIN",
             "REMI_ACP_LOCAL_ARGS",
-            "REMI_ACP_CODEX_BIN",
-            "REMI_ACP_CODEX_ARGS",
         ]
         .into_iter()
         .map(|key| (key, std::env::var(key).ok()))
@@ -1675,8 +2060,6 @@ mod tests {
             }
             std::env::remove_var("REMI_ACP_LOCAL_BIN");
             std::env::remove_var("REMI_ACP_LOCAL_ARGS");
-            std::env::remove_var("REMI_ACP_CODEX_BIN");
-            std::env::remove_var("REMI_ACP_CODEX_ARGS");
         }
         let result = f();
         unsafe {
@@ -1745,6 +2128,7 @@ mod tests {
                 title: Some("demo".to_string()),
                 current_channel: None,
                 startup_args: Vec::new(),
+                working_directory: None,
             })
             .await
             .unwrap();
@@ -1760,6 +2144,7 @@ mod tests {
                 title: None,
                 current_channel: None,
                 startup_args: Vec::new(),
+                working_directory: None,
             })
             .await
             .unwrap();
@@ -1783,6 +2168,7 @@ mod tests {
                 title: Some("runner test".to_string()),
                 current_channel: None,
                 startup_args: Vec::new(),
+                working_directory: None,
             })
             .await
             .unwrap();
@@ -1810,6 +2196,7 @@ mod tests {
                 title: Some("spawn runner test".to_string()),
                 current_channel: None,
                 startup_args: Vec::new(),
+                working_directory: None,
             })
             .await
             .unwrap();
@@ -1847,6 +2234,7 @@ mod tests {
                 title: None,
                 current_channel: None,
                 startup_args: vec!["--config".to_string()],
+                working_directory: None,
             })
             .await
             .unwrap_err();
@@ -1941,9 +2329,12 @@ for raw in sys.stdin:
             &program,
             "acp-session-1",
             None,
+            dir.path(),
             "hello stdio",
             &[],
             Some(tx),
+            None,
+            None,
         )
         .await
         .unwrap();
@@ -1958,6 +2349,296 @@ for raw in sys.stdin:
         );
     }
 
+    #[test]
+    fn approval_acp_exec_requires_structured_operation_and_once_capability() {
+        let mut envelope = serde_json::json!({
+            "sessionId": "acp-test",
+            "toolCall": {
+                "toolCallId": "tool",
+                "kind": "execute",
+                "title": "ignored",
+                "rawInput": { "command": "remi-cat profile agent --help" },
+            },
+            "options": [{ "optionId": "once", "name": "Allow once", "kind": "allow_once" }],
+        });
+        let classify = |value: &serde_json::Value| {
+            let request = serde_json::from_value(value.clone()).unwrap();
+            super::acp_permission_approval(&request, "approval".into())
+        };
+        let request = classify(&envelope);
+        assert_eq!(request.risk, ToolRiskLevel::Safe);
+        assert!(request.verified_args().is_some());
+
+        envelope["options"][0]["kind"] = serde_json::json!("allow_always");
+        let request = classify(&envelope);
+        assert_eq!(request.risk, ToolRiskLevel::Risky);
+        assert!(request.verified_args().is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn local_external_acp_permission_uses_decision_channel() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let bin_path = dir.path().join("permission-acp-agent.py");
+        std::fs::write(
+            &bin_path,
+            r#"#!/usr/bin/env python3
+import json
+import sys
+
+session_id = "permission-session"
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    method = msg.get("method")
+    request_id = msg.get("id")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": request_id, "result": {
+            "protocolVersion": 1, "agentCapabilities": {"loadSession": True}
+        }}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc": "2.0", "id": request_id,
+            "result": {"sessionId": session_id}}), flush=True)
+    elif method == "session/prompt":
+        prompt_id = request_id
+        print(json.dumps({"jsonrpc": "2.0", "id": 100,
+            "method": "session/request_permission", "params": {
+                "sessionId": session_id,
+                "toolCall": {"toolCallId": "tool-1", "title": "Run test command"},
+                "options": [
+                    {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
+                    {"optionId": "reject", "name": "Reject", "kind": "reject_once"}
+                ]
+            }}), flush=True)
+    elif request_id == 100 and "result" in msg:
+        outcome = msg["result"]["outcome"]
+        selected = outcome.get("optionId", outcome["outcome"])
+        print(json.dumps({"jsonrpc": "2.0", "method": "sessionUpdate", "params": {
+            "sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": selected}}
+        }}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": prompt_id,
+            "result": {"stopReason": "end_turn"}}), flush=True)
+"#,
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&bin_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&bin_path, perms).unwrap();
+
+        let (event_tx, mut events) = mpsc::unbounded_channel();
+        let (decision_tx, decision_rx) = mpsc::unbounded_channel();
+        let program = bin_path.to_string_lossy().to_string();
+        let working_directory = dir.path().to_path_buf();
+        let invocation = tokio::spawn(async move {
+            invoke_local_acp_stdio(
+                &program,
+                "remi-session",
+                None,
+                &working_directory,
+                "run",
+                &[],
+                Some(event_tx),
+                Some(decision_rx),
+                None,
+            )
+            .await
+        });
+        let approval = match tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            AcpToolTaskEvent::ApprovalRequested(approval) => approval,
+            other => panic!("expected approval request, got {other:?}"),
+        };
+        assert_eq!(approval.tool_call_id, "tool-1");
+        assert_eq!(approval.risk, ToolRiskLevel::Risky);
+        assert_eq!(approval.args_summary, "Run test command");
+        decision_tx
+            .send(AcpApprovalDecision {
+                approval_id: approval.id,
+                decision: ToolApprovalDecision::AllowOnce,
+            })
+            .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(5), invocation)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.reply, "allow");
+
+        let cancelled = tokio::time::timeout(
+            Duration::from_secs(5),
+            invoke_local_acp_stdio(
+                &bin_path.to_string_lossy(),
+                "remi-session-2",
+                None,
+                dir.path(),
+                "run",
+                &[],
+                None,
+                None,
+                None,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(cancelled.reply, "cancelled");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn local_external_acp_cancel_sends_protocol_notification() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let bin_path = dir.path().join("cancel-acp-agent.py");
+        let marker = dir.path().join("cancelled.txt");
+        std::fs::write(
+            &bin_path,
+            r#"#!/usr/bin/env python3
+import json
+import sys
+
+prompt_id = None
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    method = msg.get("method")
+    request_id = msg.get("id")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": request_id, "result": {
+            "protocolVersion": 1, "agentCapabilities": {"loadSession": True}
+        }}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc": "2.0", "id": request_id,
+            "result": {"sessionId": "cancel-session"}}), flush=True)
+    elif method == "session/prompt":
+        prompt_id = request_id
+        print(json.dumps({"jsonrpc": "2.0", "method": "sessionUpdate", "params": {
+            "sessionId": "cancel-session", "update": {"sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "ready"}}
+        }}), flush=True)
+    elif method == "session/cancel":
+        with open(sys.argv[1], "w", encoding="utf-8") as marker:
+            marker.write(msg["params"]["sessionId"])
+        print(json.dumps({"jsonrpc": "2.0", "id": prompt_id,
+            "result": {"stopReason": "cancelled"}}), flush=True)
+"#,
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&bin_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&bin_path, perms).unwrap();
+
+        let mut backend = Arc::new(AcpBackend::new(dir.path().to_path_buf(), None));
+        Arc::get_mut(&mut backend).unwrap().config = AcpConfig::Local {
+            client: AcpRemoteClient::Other("codex".to_string()),
+            agent_name: "default".to_string(),
+            local_args: vec![marker.to_string_lossy().to_string()],
+            local_bin: Some(bin_path.to_string_lossy().to_string()),
+        };
+        let prepared = backend
+            .prepare_tool_turn(AcpToolRequest {
+                message: "run".to_string(),
+                session_id: None,
+                title: None,
+                current_channel: None,
+                startup_args: Vec::new(),
+                working_directory: None,
+            })
+            .await
+            .unwrap();
+        let mut spawned = backend.spawn_prepared_tool_turn_with_events(prepared).await;
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), spawned.events.recv())
+                .await
+                .unwrap(),
+            Some(AcpToolTaskEvent::Delta(text)) if text == "ready"
+        ));
+        assert!(backend.abort_tool_task(&spawned.task_id).await);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !marker.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), "cancel-session");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "requires an installed codex-acp and Codex login"]
+    async fn official_codex_acp_resumes_across_processes() {
+        let program = std::env::var("REMI_CODEX_ACP_E2E_BIN")
+            .expect("set REMI_CODEX_ACP_E2E_BIN to the real codex-acp executable");
+        let dir = tempdir().unwrap();
+        let mut backend = AcpBackend::new(dir.path().to_path_buf(), None);
+        backend.config = AcpConfig::Local {
+            client: AcpRemoteClient::Other("codex".to_string()),
+            agent_name: "default".to_string(),
+            local_args: Vec::new(),
+            local_bin: Some(program),
+        };
+        let first_message = "Reply with OK. Do not use tools or change files.";
+        let first = backend
+            .prepare_tool_turn(AcpToolRequest {
+                message: first_message.to_string(),
+                session_id: None,
+                title: None,
+                current_channel: None,
+                startup_args: Vec::new(),
+                working_directory: Some(dir.path().to_path_buf()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(first.prompt, first_message);
+        let remi_session_id = first.session_id.clone();
+        assert!(!backend
+            .run_prepared_tool_turn(first)
+            .await
+            .unwrap()
+            .reply
+            .is_empty());
+        let external_session_id = backend
+            .store
+            .lock()
+            .await
+            .sessions
+            .get(&remi_session_id)
+            .unwrap()
+            .external_session_id
+            .clone()
+            .unwrap();
+
+        let second_message = "Reply with DONE. Do not use tools or change files.";
+        let second = backend
+            .prepare_tool_turn(AcpToolRequest {
+                message: second_message.to_string(),
+                session_id: Some(remi_session_id.clone()),
+                title: None,
+                current_channel: None,
+                startup_args: Vec::new(),
+                working_directory: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(second.prompt, second_message);
+        assert_eq!(second.working_directory, dir.path().canonicalize().unwrap());
+        assert_eq!(
+            second.external_session_id.as_deref(),
+            Some(external_session_id.as_str())
+        );
+        assert!(!backend
+            .run_prepared_tool_turn(second)
+            .await
+            .unwrap()
+            .reply
+            .is_empty());
+    }
+
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn local_external_acp_persists_external_session_id_for_resume() {
@@ -1969,6 +2650,9 @@ for raw in sys.stdin:
         let dir = tempdir().unwrap();
         let bin_path = dir.path().join("fake-acp-agent.py");
         let log_path = dir.path().join("acp.log");
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let expected_cwd = workspace.canonicalize().unwrap();
         let mut file = std::fs::File::create(&bin_path).unwrap();
         writeln!(
             file,
@@ -1997,14 +2681,21 @@ for raw in sys.stdin:
             }},
         }}), flush=True)
     elif method == "session/new":
-        log("session/new")
+        log("session/new:" + params["cwd"])
         print(json.dumps({{
             "jsonrpc": "2.0",
             "id": request_id,
             "result": {{"sessionId": "external-session-resume"}},
         }}), flush=True)
     elif method == "session/load":
-        log("session/load:" + params["sessionId"])
+        log("session/load:" + params["sessionId"] + ":" + params["cwd"])
+        print(json.dumps({{
+            "jsonrpc": "2.0", "method": "sessionUpdate",
+            "params": {{"sessionId": params["sessionId"], "update": {{
+                "sessionUpdate": "agent_message_chunk",
+                "content": {{"type": "text", "text": "REPLAY_OLD_REPLY"}},
+            }}}},
+        }}), flush=True)
         print(json.dumps({{
             "jsonrpc": "2.0",
             "id": request_id,
@@ -2059,12 +2750,27 @@ for raw in sys.stdin:
                 title: Some("external resume".to_string()),
                 current_channel: None,
                 startup_args: Vec::new(),
+                working_directory: Some(workspace.clone()),
             })
             .await
             .unwrap();
+        assert_eq!(prepared.working_directory, expected_cwd);
         let remi_session_id = prepared.session_id.clone();
         backend.run_prepared_tool_turn(prepared).await.unwrap();
 
+        let backend = AcpBackend::new(dir.path().join("store"), None);
+        let mismatched = backend
+            .prepare_tool_turn(AcpToolRequest {
+                message: "wrong directory".to_string(),
+                session_id: Some(remi_session_id.clone()),
+                title: None,
+                current_channel: None,
+                startup_args: Vec::new(),
+                working_directory: Some(dir.path().to_path_buf()),
+            })
+            .await
+            .unwrap_err();
+        assert!(mismatched.to_string().contains("start a new session"));
         let prepared = backend
             .prepare_tool_turn(AcpToolRequest {
                 message: "second external".to_string(),
@@ -2072,20 +2778,29 @@ for raw in sys.stdin:
                 title: None,
                 current_channel: None,
                 startup_args: Vec::new(),
+                working_directory: None,
             })
             .await
             .unwrap();
+        assert_eq!(prepared.working_directory, expected_cwd);
         assert_eq!(
             prepared.external_session_id.as_deref(),
             Some("external-session-resume")
         );
-        backend.run_prepared_tool_turn(prepared).await.unwrap();
+        let response = backend.run_prepared_tool_turn(prepared).await.unwrap();
+        assert_eq!(response.reply, "resume external saw: second external");
 
         let log = std::fs::read_to_string(&log_path).unwrap();
         let lines = log.lines().collect::<Vec<_>>();
-        assert_eq!(lines[0], "session/new");
+        assert_eq!(lines[0], format!("session/new:{}", expected_cwd.display()));
         assert_eq!(lines[1], "session/prompt:external-session-resume");
-        assert_eq!(lines[2], "session/load:external-session-resume");
+        assert_eq!(
+            lines[2],
+            format!(
+                "session/load:external-session-resume:{}",
+                expected_cwd.display()
+            )
+        );
         assert_eq!(lines[3], "session/prompt:external-session-resume");
         assert!(!log.contains(&format!("session/load:{remi_session_id}")));
 
@@ -2184,6 +2899,7 @@ for raw in sys.stdin:
                 title: Some("slow external".to_string()),
                 current_channel: None,
                 startup_args: Vec::new(),
+                working_directory: None,
             })
             .await
             .unwrap();
@@ -2209,8 +2925,7 @@ for raw in sys.stdin:
         let response = completed
             .response
             .expect("completed task should include response");
-        assert!(response.reply.contains("slow external saw: ACP agent"));
-        assert!(response.reply.contains("hello slow external"));
+        assert_eq!(response.reply, "slow external saw: hello slow external");
 
         let store = backend.store.lock().await;
         let record = store.sessions.get(&response.session_id).unwrap();
@@ -2242,51 +2957,6 @@ for raw in sys.stdin:
                 AcpRemoteClient::Other("codex".to_string())
             );
         });
-    }
-
-    #[test]
-    fn local_codex_uses_legacy_codex_env_as_adapter_config() {
-        with_acp_env(
-            &[
-                ("REMI_ACP_CLIENT", Some("codex")),
-                ("REMI_ACP_MODE", Some("local")),
-                ("REMI_ACP_LOCAL_BIN", None),
-                ("REMI_ACP_LOCAL_ARGS", None),
-                ("REMI_ACP_CODEX_BIN", Some("/usr/local/bin/codex")),
-                (
-                    "REMI_ACP_CODEX_ARGS",
-                    Some(r#"["--config","model=\"gpt-5-codex\""]"#),
-                ),
-            ],
-            || {
-                let config = AcpConfig::from_env();
-                match config {
-                    AcpConfig::Local {
-                        client,
-                        local_bin,
-                        local_args,
-                        ..
-                    } => {
-                        assert_eq!(client, AcpRemoteClient::Other("codex".to_string()));
-                        assert!(local_bin.is_some());
-                        assert_eq!(
-                            local_args,
-                            vec![
-                                "acp-adapter".to_string(),
-                                "codex".to_string(),
-                                "--bin".to_string(),
-                                "/usr/local/bin/codex".to_string(),
-                                "--arg".to_string(),
-                                "--config".to_string(),
-                                "--arg".to_string(),
-                                "model=\"gpt-5-codex\"".to_string(),
-                            ]
-                        );
-                    }
-                    other => panic!("expected local config, got {other:?}"),
-                }
-            },
-        );
     }
 
     #[test]

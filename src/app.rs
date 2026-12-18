@@ -9,14 +9,15 @@ use crate::channel::cli::{process_cli_message, process_prompt_message};
 #[cfg(test)]
 pub(crate) use crate::channel::feishu::{
     feishu_session_channel_id, feishu_topic_channel_id, format_context_compaction_line,
-    format_feishu_tool_line, should_ignore_unaddressed_topic_start,
+    format_feishu_tool_line, should_ignore_group_message,
 };
 use crate::channel::Channel;
+use crate::cli::MessageCommand;
 #[cfg(test)]
 pub(crate) use crate::cli::UpdateCommand;
 pub(crate) use crate::cli::{
-    parse_cli_args, try_parse_cli_args, AcpAdapterCommand, AcpCommand, AppCommand, CliConfig,
-    FeishuCommand, TasksCommand, CLI_USER_ID,
+    parse_cli_args, try_parse_cli_args, AcpCommand, AppCommand, CliConfig, FeishuCommand,
+    TasksCommand, CLI_USER_ID,
 };
 #[cfg(test)]
 pub(crate) use crate::cli::{parse_command, parse_global_args};
@@ -51,6 +52,7 @@ use crate::core::Runtime;
 use crate::instance_profile::{
     profile_registry_home_dir, tui_home_data_dir, InstanceProfile, DIAGNOSTIC_PROFILE_NAME,
 };
+use crate::proactive::{self, DeliveryRequest, ProfileLock};
 #[cfg(test)]
 pub(crate) use crate::profile_command::first_available_port;
 #[cfg(test)]
@@ -66,6 +68,7 @@ use crate::web_chat;
 use bot_core::im_tools::ImFileBridge;
 use bot_core::{install_embedded_agent_profiles, install_embedded_model_profiles, CatBotBuilder};
 use im_feishu::FeishuGateway;
+use tokio::io::AsyncReadExt;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 use user_store::UserStore;
@@ -87,6 +90,19 @@ pub(crate) fn parse_session_reasoning_effort(
     raw.as_deref()
         .and_then(bot_core::ReasoningEffort::parse)
         .filter(|effort| *effort != bot_core::ReasoningEffort::Auto)
+}
+
+// Service/CLI startup inherits the resolved runtime configuration. Only the
+// TUI owns an explicit async/sync selection (including its async default).
+fn apply_cli_async_agent_override(cli: &CliConfig) {
+    if cli.tui {
+        unsafe {
+            std::env::set_var(
+                "REMI_ASYNC_AGENT",
+                if cli.async_agent { "true" } else { "false" },
+            );
+        }
+    }
 }
 
 fn apply_runtime_env_defaults(data_dir: &mut PathBuf, tui_mode: bool) {
@@ -146,7 +162,13 @@ pub(crate) async fn run() -> anyhow::Result<()> {
     let command = parsed.command;
     let tui_mode = matches!(&command, AppCommand::Run(cli) if cli.tui);
     let acp_agent_mode = matches!(&command, AppCommand::Acp(AcpCommand::Agent));
-    let a2a_stdio_mode = matches!(&command, AppCommand::A2a(crate::cli::A2aCommand::Stdio));
+    let a2a_stdio_mode = matches!(&command, AppCommand::A2a(crate::cli::A2aCommand::Stdio { .. }));
+    let a2a_workspace = match &command {
+        AppCommand::A2a(crate::cli::A2aCommand::Stdio { workspace: Some(path) }) => {
+            Some(validate_a2a_workspace(path)?)
+        }
+        _ => None,
+    };
     let explicit_runtime_config = std::env::var_os("REMI_RUNTIME_CONFIG").map(PathBuf::from);
     let explicit_data_dir = if tui_mode {
         None
@@ -160,7 +182,7 @@ pub(crate) async fn run() -> anyhow::Result<()> {
         parsed.profile,
         explicit_data_dir.clone(),
         tui_mode,
-        acp_agent_mode,
+        acp_agent_mode || matches!(&command, AppCommand::ChatGpt(_)),
     )?;
     selected_profile.apply_resource_env();
     if let Some(path) = explicit_runtime_config {
@@ -287,7 +309,12 @@ pub(crate) async fn run() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    let mut offline_message: Option<(DeliveryRequest, bool)> = None;
     match command {
+        AppCommand::ChatGpt(command) => {
+            crate::command::chatgpt::run(&selected_profile, &command).await?;
+            return Ok(());
+        }
         AppCommand::Setup(entries) => {
             if entries.is_empty() {
                 run_setup(&selected_profile, &mut data_dir, Arc::clone(&secret_store)).await?;
@@ -379,7 +406,7 @@ pub(crate) async fn run() -> anyhow::Result<()> {
             return Ok(());
         }
         AppCommand::Profile(_) => unreachable!(),
-        AppCommand::A2a(crate::cli::A2aCommand::Stdio) => {
+        AppCommand::A2a(crate::cli::A2aCommand::Stdio { .. }) => {
             unsafe { std::env::set_var("REMI_DATA_DIR", &data_dir) };
             apply_runtime_env_defaults(&mut data_dir, false);
             if !matches!(
@@ -397,9 +424,6 @@ pub(crate) async fn run() -> anyhow::Result<()> {
         AppCommand::Feishu(FeishuCommand::Doctor) => {
             run_feishu_doctor().await?;
             return Ok(());
-        }
-        AppCommand::AcpAdapter(AcpAdapterCommand::Codex { bin, args }) => {
-            return crate::codex_acp_adapter::run_codex_adapter(bin, args).await;
         }
         AppCommand::Acp(AcpCommand::Agent) => {
             unsafe {
@@ -459,15 +483,7 @@ pub(crate) async fn run() -> anyhow::Result<()> {
                 std::env::set_var("REMI_DATA_DIR", &data_dir);
             }
             apply_runtime_env_defaults(&mut data_dir, cli.tui);
-            if cli.async_agent {
-                unsafe {
-                    std::env::set_var("REMI_ASYNC_AGENT", "true");
-                }
-            } else {
-                unsafe {
-                    std::env::set_var("REMI_ASYNC_AGENT", "false");
-                }
-            }
+            apply_cli_async_agent_override(cli);
             if cli.tui && selected_profile.workspace.is_none() {
                 let workspace_dir =
                     std::env::current_dir().context("resolving current workspace")?;
@@ -492,6 +508,70 @@ pub(crate) async fn run() -> anyhow::Result<()> {
                 anyhow::bail!(
                     "remi-cat is not initialized yet. Run `remi-cat setup` first, or provide legacy env config."
                 );
+            }
+        }
+        AppCommand::Message(ref message) => {
+            unsafe {
+                std::env::set_var("REMI_DATA_DIR", &data_dir);
+            }
+            apply_runtime_env_defaults(&mut data_dir, false);
+            match message {
+                MessageCommand::Status {
+                    session_id,
+                    idempotency_key,
+                    json,
+                } => {
+                    let receipt = match proactive::try_status_online(
+                        &data_dir,
+                        session_id.clone(),
+                        idempotency_key.clone(),
+                    )
+                    .await?
+                    {
+                        Some(receipt) => receipt,
+                        None => proactive::read_status(&data_dir, session_id, idempotency_key)?,
+                    };
+                    proactive::print_receipt(&receipt, *json)?;
+                    return Ok(());
+                }
+                MessageCommand::Send {
+                    session_id,
+                    text,
+                    stdin,
+                    idempotency_key,
+                    json,
+                } => {
+                    let text = if *stdin {
+                        let mut input = String::new();
+                        tokio::io::stdin().read_to_string(&mut input).await?;
+                        input
+                    } else {
+                        text.clone()
+                            .context("message send requires --text or --stdin")?
+                    };
+                    let request = DeliveryRequest {
+                        session_id: session_id.clone(),
+                        text,
+                        idempotency_key: idempotency_key.clone(),
+                    };
+                    if let Some(receipt) =
+                        proactive::try_send_online(&data_dir, request.clone()).await?
+                    {
+                        proactive::print_receipt(&receipt, *json)?;
+                        if !receipt.complete() {
+                            anyhow::bail!("proactive delivery {}", receipt.state);
+                        }
+                        return Ok(());
+                    }
+                    if !matches!(
+                        detect_setup_state_at(&selected_profile.runtime_config, &data_dir),
+                        SetupState::Initialized { .. }
+                    ) && !has_legacy_env_credentials()
+                    {
+                        anyhow::bail!("selected profile is not initialized");
+                    }
+                    offline_message = Some((request, *json));
+                }
             }
         }
         AppCommand::Tools(_) => {
@@ -543,21 +623,21 @@ pub(crate) async fn run() -> anyhow::Result<()> {
     install_embedded_agent_profiles(&selected_profile.agents_dir)?;
     std::fs::create_dir_all(&selected_profile.workflows_dir)?;
 
-    if matches!(&command, AppCommand::A2a(crate::cli::A2aCommand::Stdio)) {
+    if a2a_stdio_mode {
         let profile_hub_clients =
             load_profile_hub_clients(&selected_profile.runtime_config, &data_dir)?;
         let root_agent_id =
             std::env::var("REMI_AGENT_ID").unwrap_or_else(|_| "default".to_string());
-        let workspace = selected_profile
-            .workspace
-            .clone()
-            .unwrap_or(std::env::current_dir().context("resolving A2A workspace")?);
+        let workspace = match a2a_workspace.or_else(|| selected_profile.workspace.clone()) {
+            Some(path) => path,
+            None => std::env::current_dir().context("resolving A2A workspace")?,
+        };
         let (credentials, application_secret_store) = {
             let store = secret_store.lock().await;
             (store.entries()?, store.clone())
         };
         let mut builder = crate::application::ApplicationBuilder::new(data_dir.clone())
-            .profile(&selected_profile.manifest)
+            .resolved_profile(&selected_profile)
             .workspace(workspace)
             .credentials(credentials)
             .secret_store(application_secret_store)
@@ -587,9 +667,16 @@ pub(crate) async fn run() -> anyhow::Result<()> {
         return crate::acp_agent::run_stdio_agent(factory).await;
     }
 
+    let _profile_lock = if offline_message.is_some() || matches!(&command, AppCommand::Run(_)) {
+        Some(ProfileLock::try_acquire(&data_dir)?.context(
+            "profile runtime is locked but its local control endpoint is unavailable",
+        )?)
+    } else {
+        None
+    };
     let cli = match &command {
         AppCommand::Run(cli) => cli.clone(),
-        AppCommand::Tools(_) | AppCommand::Tasks(_) => CliConfig {
+        AppCommand::Tools(_) | AppCommand::Tasks(_) | AppCommand::Message(_) => CliConfig {
             enabled: false,
             tui: false,
             resume: false,
@@ -707,8 +794,17 @@ pub(crate) async fn run() -> anyhow::Result<()> {
         }
     }
 
+    let delivery_gateways = feishu_gateways.clone();
+    let runtime_config_path = std::env::var_os("REMI_RUNTIME_CONFIG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| selected_profile.runtime_config.clone());
+    let auto_open_sub_session_channel = load_runtime_config_at(&runtime_config_path, &data_dir)?
+        .is_some_and(|config| config.im.auto_open_sub_session_channel);
     let bridge: Arc<dyn ImFileBridge> = Arc::new(
-        crate::channel::feishu::LocalImFileBridge::with_gateways(feishu_gateways),
+        crate::channel::feishu::LocalImFileBridge::with_gateways(
+            feishu_gateways,
+            auto_open_sub_session_channel,
+        ).with_topic_anchors_path(data_dir.join("sub-session-topic-anchors.json"))?,
     );
     let mut bot_builder = CatBotBuilder::from_env()?
             .agent_tracing(if agent_tracing_enabled {
@@ -745,18 +841,40 @@ pub(crate) async fn run() -> anyhow::Result<()> {
         data_dir: data_dir.clone(),
     });
     let (web_chat, web_chat_rx) = web_chat::WebChatHandle::channel();
-    crate::a2a_channel::maybe_start(
-        web_chat.clone(),
-        Arc::clone(&runtime.sessions),
-        runtime.root_agent_id.clone(),
-        data_dir.clone(),
-        a2a_required_for_delegates,
-    )
-    .await?;
+    if offline_message.is_none() {
+        crate::a2a_channel::maybe_start(
+            web_chat.clone(),
+            Arc::clone(&runtime.sessions),
+            runtime.root_agent_id.clone(),
+            data_dir.clone(),
+            a2a_required_for_delegates,
+        )
+        .await?;
+    }
 
     let local_set = tokio::task::LocalSet::new();
     local_set
         .run_until(async move {
+            let delivery_service = Rc::new(proactive::DeliveryService::new(
+                Rc::clone(&runtime),
+                delivery_gateways,
+                data_dir.clone(),
+            ));
+            if let Some((request, json)) = offline_message {
+                let receipt = delivery_service.send(request).await?;
+                proactive::print_receipt(&receipt, json)?;
+                if !receipt.complete() {
+                    anyhow::bail!("proactive delivery {}", receipt.state);
+                }
+                return Ok(());
+            }
+            let _control_guard = if !cli.enabled && cli.once.is_none() {
+                let (rx, guard) = proactive::start_control(&data_dir).await?;
+                tokio::task::spawn_local(proactive::run_control(rx, Rc::clone(&delivery_service)));
+                Some(guard)
+            } else {
+                None
+            };
             tokio::task::spawn_local(web_chat::run_dispatcher(Rc::clone(&runtime), web_chat_rx));
             if let Some(message) = cli.once.clone() {
                 if cli.pure_prompt {
@@ -864,10 +982,19 @@ fn resolve_profile_selector(selector: &str, data_root: &Path) -> anyhow::Result<
     InstanceProfile::from_label_in_data_root(selector, data_root)
 }
 
-fn resolve_profile_registry_root() -> PathBuf {
+pub(crate) fn resolve_profile_registry_root() -> PathBuf {
     std::env::var_os("REMI_PROFILE_REGISTRY_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(profile_registry_home_dir)
+}
+
+fn validate_a2a_workspace(path: &Path) -> anyhow::Result<PathBuf> {
+    anyhow::ensure!(path.is_absolute(), "A2A workspace must be an absolute path");
+    let path = path.canonicalize()
+        .with_context(|| format!("resolving A2A workspace {}", path.display()))?;
+    std::fs::read_dir(&path)
+        .with_context(|| format!("opening A2A workspace {}", path.display()))?;
+    Ok(path)
 }
 
 fn looks_like_profile_path(value: &str) -> bool {
@@ -1037,7 +1164,7 @@ fn command_surface(command: &AppCommand) -> &'static str {
     match command {
         AppCommand::Run(cli) if cli.tui => "tui",
         AppCommand::Run(_) => "cli",
-        AppCommand::Acp(_) | AppCommand::AcpAdapter(_) => "acp",
+        AppCommand::Acp(_) => "acp",
         AppCommand::A2a(_) => "a2a-stdio",
         AppCommand::Feishu(_) => "feishu",
         AppCommand::Feedback(_) => "feedback",
@@ -1073,10 +1200,9 @@ mod cli_tests {
         parse_command, parse_global_args, parse_goal_max_rounds, parse_release_version,
         parse_workflow_start_options, prefix_short_config_entry, redact_known_secrets,
         resolve_instance_profile, resolve_profile_registry_root,
-        should_ignore_unaddressed_topic_start, try_parse_cli_args, update_available,
-        AcpAdapterCommand, AcpCommand, AppCommand, CliConfig, CodexCommand, FeedbackCommand,
-        FeishuCommand, FeishuDoctorStatus, HooksCommand, ProfileCommand, TelemetryCommand,
-        UpdateCommand,
+        should_ignore_group_message, try_parse_cli_args, update_available, AcpCommand,
+        AppCommand, CliConfig, CodexCommand, FeedbackCommand, FeishuCommand, FeishuDoctorStatus,
+        HooksCommand, ProfileCommand, TelemetryCommand, UpdateCommand,
     };
     #[cfg(unix)]
     use super::{run_streaming_command, run_streaming_command_with_stdin};
@@ -1097,6 +1223,39 @@ mod cli_tests {
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn service_startup_preserves_async_config_and_tui_can_override() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let old = std::env::var_os("REMI_ASYNC_AGENT");
+        for configured in ["true", "false"] {
+            unsafe {
+                std::env::set_var("REMI_ASYNC_AGENT", configured);
+            }
+            let AppCommand::Run(cli) = parse_command(&args(&[])).unwrap() else {
+                panic!("expected service command");
+            };
+            super::apply_cli_async_agent_override(&cli);
+            assert_eq!(std::env::var("REMI_ASYNC_AGENT").unwrap(), configured);
+        }
+        for (arguments, expected) in [
+            (vec!["tui"], "true"),
+            (vec!["tui", "--sync"], "false"),
+            (vec!["tui", "--async"], "true"),
+        ] {
+            let AppCommand::Run(cli) = parse_command(&args(&arguments)).unwrap() else {
+                panic!("expected TUI command");
+            };
+            super::apply_cli_async_agent_override(&cli);
+            assert_eq!(std::env::var("REMI_ASYNC_AGENT").unwrap(), expected);
+        }
+        unsafe {
+            match old {
+                Some(value) => std::env::set_var("REMI_ASYNC_AGENT", value),
+                None => std::env::remove_var("REMI_ASYNC_AGENT"),
+            };
+        }
     }
 
     #[test]
@@ -1648,7 +1807,12 @@ mod cli_tests {
         ));
         assert!(matches!(
             parse_command(&args(&["a2a", "stdio"])).unwrap(),
-            AppCommand::A2a(crate::cli::A2aCommand::Stdio)
+            AppCommand::A2a(crate::cli::A2aCommand::Stdio { workspace: None })
+        ));
+        assert!(matches!(
+            parse_command(&args(&["a2a", "stdio", "--workspace", "/tmp/remote project"])).unwrap(),
+            AppCommand::A2a(crate::cli::A2aCommand::Stdio { workspace: Some(path) })
+                if path == std::path::Path::new("/tmp/remote project")
         ));
         assert!(matches!(
             parse_command(&args(&["profile", "agent", "list", "dev"])).unwrap(),
@@ -1831,7 +1995,7 @@ mod cli_tests {
                 "codex",
                 "setup",
                 "--bin",
-                "/usr/local/bin/codex",
+                "/usr/local/bin/codex-acp",
                 "--agent",
                 "default",
                 "--arg=--config",
@@ -1839,7 +2003,7 @@ mod cli_tests {
             ]))
             .unwrap(),
             AppCommand::Codex(CodexCommand::Setup { bin, agent, args })
-                if bin.as_deref() == Some("/usr/local/bin/codex")
+                if bin.as_deref() == Some("/usr/local/bin/codex-acp")
                     && agent.as_deref() == Some("default")
                     && args == vec!["--config".to_string(), "model=\"gpt-5-codex\"".to_string()]
         ));
@@ -1916,24 +2080,6 @@ mod cli_tests {
                     && bin.as_deref() == Some("/usr/local/bin/remi-cat")
                     && tool_name.as_deref() == Some("acp__remi")
                     && args.is_empty()
-        ));
-    }
-
-    #[test]
-    fn acp_adapter_codex_command_is_recognized() {
-        assert!(matches!(
-            parse_command(&args(&[
-                "acp-adapter",
-                "codex",
-                "--bin",
-                "/usr/local/bin/codex",
-                "--arg=--config",
-                "--arg=model=\"gpt-5-codex\""
-            ]))
-            .unwrap(),
-            AppCommand::AcpAdapter(AcpAdapterCommand::Codex { bin, args })
-                if bin.as_deref() == Some("/usr/local/bin/codex")
-                    && args == vec!["--config".to_string(), "model=\"gpt-5-codex\"".to_string()]
         ));
     }
 
@@ -2151,6 +2297,8 @@ mod cli_tests {
             source: bot_core::ContextCompactionSource::Auto,
             compacted_messages: 5,
             remaining_messages: 3,
+            before_tokens: None,
+            after_tokens: None,
             error: None,
         };
         assert!(format_context_compaction_line(&event).contains("正在压缩上下文"));
@@ -2278,7 +2426,7 @@ mod cli_tests {
             "prompt",
             "--wait-background-tasks",
             "--permissions",
-            "medium",
+            "smart",
             "--session",
             "s1",
             "hello",
@@ -2288,7 +2436,7 @@ mod cli_tests {
             panic!("expected run command");
         };
         assert!(config.wait_background_tasks);
-        assert_eq!(config.permissions.as_deref(), Some("medium"));
+        assert_eq!(config.permissions.as_deref(), Some("smart"));
         assert_eq!(config.channel_id, "s1");
         assert_eq!(config.once.as_deref(), Some("hello"));
     }
@@ -2306,6 +2454,7 @@ mod cli_tests {
             documents: Vec::new(),
             parent_id: None,
             thread_id: Some("omt_topic".to_string()),
+            is_merge_forward: false,
             at_bot: true,
             mentions: Vec::new(),
         };
@@ -2333,6 +2482,7 @@ mod cli_tests {
             documents: Vec::new(),
             parent_id: Some("om_parent".to_string()),
             thread_id: None,
+            is_merge_forward: false,
             at_bot: true,
             mentions: Vec::new(),
         };
@@ -2352,11 +2502,12 @@ mod cli_tests {
             documents: Vec::new(),
             parent_id: None,
             thread_id: Some("omt_topic".to_string()),
+            is_merge_forward: false,
             at_bot: false,
             mentions: Vec::new(),
         };
-        assert!(should_ignore_unaddressed_topic_start(&msg, false));
-        assert!(!should_ignore_unaddressed_topic_start(&msg, true));
+        assert!(should_ignore_group_message(&msg, false));
+        assert!(!should_ignore_group_message(&msg, true));
     }
 
     #[test]
@@ -2372,14 +2523,15 @@ mod cli_tests {
             documents: Vec::new(),
             parent_id: None,
             thread_id: Some("omt_topic".to_string()),
+            is_merge_forward: false,
             at_bot: true,
             mentions: Vec::new(),
         };
-        assert!(!should_ignore_unaddressed_topic_start(&msg, false));
+        assert!(!should_ignore_group_message(&msg, false));
     }
 
     #[test]
-    fn unaddressed_non_topic_group_keeps_existing_behavior() {
+    fn unaddressed_non_topic_group_is_ignored_even_with_a_session() {
         let msg = FeishuMessage {
             message_id: "om_msg".to_string(),
             sender_user_id: "ou_user".to_string(),
@@ -2391,10 +2543,12 @@ mod cli_tests {
             documents: Vec::new(),
             parent_id: None,
             thread_id: None,
+            is_merge_forward: false,
             at_bot: false,
             mentions: Vec::new(),
         };
-        assert!(!should_ignore_unaddressed_topic_start(&msg, false));
+        assert!(should_ignore_group_message(&msg, false));
+        assert!(should_ignore_group_message(&msg, true));
     }
 
     #[test]
@@ -2521,9 +2675,12 @@ exit 1
         let path =
             std::env::temp_dir().join(format!("remi-cat-{name}-{}.sh", uuid::Uuid::new_v4()));
         fs::write(&path, body).unwrap();
-        let mut perms = fs::metadata(&path).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&path, perms).unwrap();
+        #[cfg(unix)]
+        {
+            let mut perms = fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&path, perms).unwrap();
+        }
         path
     }
 }

@@ -48,11 +48,21 @@ pub enum BashMode {
 pub struct WorkspaceBashTool {
     pub sandbox: Arc<dyn Sandbox>,
     pub redactor: SharedRedactor,
+    experimental_pty_default: bool,
 }
 
 impl WorkspaceBashTool {
     pub fn new(sandbox: Arc<dyn Sandbox>, redactor: SharedRedactor) -> Self {
-        Self { sandbox, redactor }
+        Self {
+            sandbox,
+            redactor,
+            experimental_pty_default: false,
+        }
+    }
+
+    pub fn experimental_pty_by_default(mut self, enabled: bool) -> Self {
+        self.experimental_pty_default = enabled;
+        self
     }
 }
 
@@ -63,6 +73,15 @@ fn bash_timeout_ms(arguments: &serde_json::Value) -> u64 {
         .filter(|value| *value > 0)
         .map(|seconds| seconds.saturating_mul(1000))
         .unwrap_or(u64::MAX / 2)
+}
+
+#[cfg(feature = "experimental-pty")]
+fn experimental_pty_enabled(
+    arguments: &serde_json::Value,
+    named: Option<&str>,
+    default: bool,
+) -> bool {
+    named.is_none() && arguments["experimental_pty"].as_bool().unwrap_or(default)
 }
 
 impl Tool for WorkspaceBashTool {
@@ -89,7 +108,8 @@ impl Tool for WorkspaceBashTool {
         {
             props["experimental_pty"] = serde_json::json!({
                 "type": "boolean",
-                "description": "Experimental: run in a PTY and return the rendered VT100 screen instead of raw terminal control bytes. Named sessions are not supported."
+                "default": self.experimental_pty_default,
+                "description": "Experimental: run in a PTY and return the rendered VT100 screen instead of raw terminal control bytes. Named sessions automatically use standard Bash execution."
             });
             props["pty_rows"] = serde_json::json!({
                 "type": "integer", "minimum": 5, "maximum": 100, "default": 24,
@@ -114,9 +134,17 @@ impl Tool for WorkspaceBashTool {
     ) -> impl std::future::Future<
         Output = Result<ToolResult<impl Stream<Item = ToolOutput> + 'static>, AgentError>,
     > {
-        let sandbox = Arc::clone(&self.sandbox);
+        let metadata = ctx.metadata();
+        let scope = crate::sandbox::execution_metadata(metadata.as_ref());
+        let powershell = scope.is_some_and(|scope| scope["shellBackend"] == "power_shell");
+        let sandbox = crate::sandbox::for_execution(&self.sandbox, metadata.as_ref());
         let redactor = Arc::clone(&self.redactor);
+        let experimental_pty_default = scope.and_then(|scope| scope["terminalEnabled"].as_bool())
+            .unwrap_or(self.experimental_pty_default);
         async move {
+            if powershell {
+                return Err(AgentError::tool("bash", "Use the powershell tool for this session"));
+            }
             let command = arguments["command"]
                 .as_str()
                 .ok_or_else(|| AgentError::tool("bash", "missing 'command'"))?
@@ -129,20 +157,13 @@ impl Tool for WorkspaceBashTool {
             let timeout_ms = bash_timeout_ms(&arguments);
             let cancel = ctx.runtime().cancellation();
             #[cfg(feature = "experimental-pty")]
-            let experimental_pty = arguments["experimental_pty"].as_bool().unwrap_or(false);
+            let experimental_pty =
+                experimental_pty_enabled(&arguments, named.as_deref(), experimental_pty_default);
             #[cfg(feature = "experimental-pty")]
             let pty_rows = arguments["pty_rows"].as_u64().unwrap_or(24).clamp(5, 100) as u16;
             #[cfg(feature = "experimental-pty")]
             let pty_cols = arguments["pty_cols"].as_u64().unwrap_or(80).clamp(20, 300) as u16;
-            #[cfg(feature = "experimental-pty")]
-            if experimental_pty && named.is_some() {
-                return Err(AgentError::tool(
-                    "bash",
-                    "experimental_pty cannot be combined with a named shell session",
-                ));
-            }
             Ok(ToolResult::Output(stream! {
-                yield ToolOutput::Delta(format!("$ {}", command));
                 let started = Instant::now();
                 let cmd_preview = log_preview(&command, 160);
                 tracing::info!(
@@ -168,6 +189,8 @@ impl Tool for WorkspaceBashTool {
                         Ok(mut process) => {
                             let mut parser = vt100::Parser::new(pty_rows, pty_cols, 0);
                             let mut last_screen = String::new();
+                            let mut last_screen_emitted_at = Instant::now()
+                                - std::time::Duration::from_millis(50);
                             let mut timed_out = false;
                             let mut output_open = true;
                             let exit_code = loop {
@@ -178,11 +201,19 @@ impl Tool for WorkspaceBashTool {
                                                 parser.process(&chunk);
                                                 let screen = parser.screen().contents();
                                                 let screen = redactor.read().unwrap().redact(&screen);
-                                                if screen != last_screen {
+                                                if screen != last_screen
+                                                    && last_screen_emitted_at.elapsed()
+                                                        >= std::time::Duration::from_millis(50)
+                                                {
                                                     last_screen = screen.clone();
+                                                    last_screen_emitted_at = Instant::now();
                                                     yield ToolOutput::custom(
                                                         "remi.experimental_pty.screen",
-                                                        serde_json::json!({ "screen": screen }),
+                                                        serde_json::json!({
+                                                            "screen": screen,
+                                                            "rows": pty_rows,
+                                                            "cols": pty_cols
+                                                        }),
                                                     );
                                                 }
                                             }
@@ -209,7 +240,7 @@ impl Tool for WorkspaceBashTool {
                                 }
                             };
                             let drain_deadline = tokio::time::Instant::now()
-                                + std::time::Duration::from_millis(100);
+                                + std::time::Duration::from_millis(250);
                             while output_open {
                                 tokio::select! {
                                     chunk = process.output_rx.recv() => {
@@ -228,7 +259,11 @@ impl Tool for WorkspaceBashTool {
                             if screen != last_screen {
                                 yield ToolOutput::custom(
                                     "remi.experimental_pty.screen",
-                                    serde_json::json!({ "screen": screen }),
+                                    serde_json::json!({
+                                        "screen": screen,
+                                        "rows": pty_rows,
+                                        "cols": pty_cols
+                                    }),
                                 );
                             }
                             let status = if timed_out {
@@ -404,6 +439,9 @@ impl Tool for WorkspaceBashTool {
 mod tests {
     use super::bash_timeout_ms;
 
+    #[cfg(feature = "experimental-pty")]
+    use super::experimental_pty_enabled;
+
     #[test]
     fn timeout_accepts_number_and_numeric_string() {
         assert_eq!(
@@ -414,5 +452,21 @@ mod tests {
             bash_timeout_ms(&serde_json::json!({"timeout": "300"})),
             300_000
         );
+    }
+
+    #[cfg(feature = "experimental-pty")]
+    #[test]
+    fn explicit_pty_overrides_the_instance_default_and_named_falls_back() {
+        assert!(experimental_pty_enabled(&serde_json::json!({}), None, true));
+        assert!(!experimental_pty_enabled(
+            &serde_json::json!({"experimental_pty": false}),
+            None,
+            true
+        ));
+        assert!(!experimental_pty_enabled(
+            &serde_json::json!({"experimental_pty": true}),
+            Some("session"),
+            true
+        ));
     }
 }

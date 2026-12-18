@@ -25,13 +25,16 @@
 //! time is never bounded by the deadline.
 
 pub mod client;
+mod context;
+pub use context::MessageContext;
 pub mod frame;
 pub mod streaming;
+pub mod structured_output;
 
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
@@ -45,7 +48,7 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tracing::{debug, error, info, warn};
 
-pub use crate::client::{CotEvent, CotMessage, FeishuClient};
+pub use crate::client::{CotEvent, CotMessage, FeishuClient, MessageTarget};
 use crate::frame::PbFrame;
 pub use crate::streaming::StreamingCard;
 
@@ -58,6 +61,7 @@ const TYPE_PING: &str = "ping";
 const TYPE_PONG: &str = "pong";
 const TYPE_EVENT: &str = "event";
 const TYPE_CARD: &str = "card";
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 // ── Public event types ────────────────────────────────────────────────────────
 
@@ -102,8 +106,10 @@ pub struct FeishuMessage {
     pub parent_id: Option<String>,
     /// Feishu topic/thread ID. Present for messages inside topic-enabled groups.
     pub thread_id: Option<String>,
-    /// `true` when this message @-mentions the bot (always `true` for p2p).
+    /// True for direct messages and for verified mentions of this bot in groups.
     pub at_bot: bool,
+    /// Only the outer event type triggers a deferred message detail lookup.
+    pub is_merge_forward: bool,
     /// Non-bot @mentions preserved from the original event payload.
     pub mentions: Vec<FeishuMention>,
 }
@@ -129,6 +135,8 @@ pub struct FeishuDocument {
 #[derive(Debug, Clone, Default)]
 pub struct FeishuMention {
     pub key: String,
+    /// Display name supplied by Feishu alongside the bound user ID.
+    pub name: Option<String>,
     pub open_id: Option<String>,
     pub user_id: Option<String>,
 }
@@ -269,6 +277,8 @@ struct RawMessage {
     chat_type: String,
     message_type: String,
     content: Option<String>,
+    #[serde(default)]
+    content_v2: Option<String>,
     parent_id: Option<String>,
     thread_id: Option<String>,
     #[serde(default)]
@@ -279,6 +289,8 @@ struct RawMessage {
 struct RawMention {
     /// Placeholder key in the text, e.g. `"@_user_1"`.
     key: String,
+    #[serde(default)]
+    name: Option<String>,
     id: RawSenderId,
 }
 
@@ -301,6 +313,8 @@ struct FileContent {
 #[derive(Debug, Deserialize)]
 struct RawSender {
     sender_id: RawSenderId,
+    #[serde(default)]
+    sender_type: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -332,45 +346,93 @@ impl FeishuGateway {
         }
     }
 
+    pub async fn create_session_group(&self, name: &str, uuid: &str) -> Result<String> {
+        let response = self.client.im_api_request(
+            reqwest::Method::POST,
+            "/im/v1/chats",
+            &[("uuid", uuid.to_owned())],
+            Some(json!({
+                "name": name, "chat_mode": "group", "chat_type": "private",
+                "group_message_type": "chat"
+            })),
+        ).await?;
+        Ok(response["data"]["chat_id"].as_str()
+            .filter(|id| id.starts_with("oc_"))
+            .context("missing Feishu chat id")?.to_owned())
+    }
+
+    pub async fn session_group_link(&self, chat: &str) -> Result<String> {
+        anyhow::ensure!(chat.starts_with("oc_") && chat.bytes().all(|c| c.is_ascii_alphanumeric()
+            || matches!(c, b'_' | b'-')), "invalid Feishu chat id");
+        let response = self.client.im_api_request(
+            reqwest::Method::POST,
+            &format!("/im/v1/chats/{chat}/link"),
+            &[],
+            Some(json!({"validity_period": "week"})),
+        ).await?;
+        Ok(response["data"]["share_link"].as_str()
+            .filter(|link| link.starts_with("https://applink.feishu.cn/"))
+            .context("missing Feishu group link")?.to_owned())
+    }
+
+    /// Display name cached during intake initialization, without an extra API call.
+    pub async fn bot_name(&self) -> Option<String> {
+        self.client.bot_name().await
+    }
+
     /// Acquire token, fetch bot info, spawn the WS reader task, return the event channel.
     pub async fn start(&self) -> Result<mpsc::Receiver<FeishuEvent>> {
+        Ok(self.start_web_socket(false).await?.0)
+    }
+
+    /// The observer reports the actual WebSocket state, including reconnects.
+    pub async fn start_observed(
+        &self,
+    ) -> Result<(mpsc::Receiver<FeishuEvent>, tokio::sync::watch::Receiver<bool>)> {
+        self.start_web_socket(true).await
+    }
+
+    async fn initialize_intake(&self, require_bot_identity: bool) -> Result<()> {
         self.client.refresh_token().await?;
+        if let Err(error) = self.client.init_bot_info().await {
+            if require_bot_identity {
+                return Err(error.context("Feishu bot identification is required to suppress its own messages"));
+            }
+            warn!("failed to fetch bot info: {error:#}");
+        }
+        Ok(())
+    }
 
-        if let Err(e) = self.client.init_bot_info().await {
-            warn!("failed to fetch bot info (group @mention filter disabled): {e:#}");
-        };
-
-        let (tx, rx) = mpsc::channel::<FeishuEvent>(256);
+    async fn start_web_socket(
+        &self,
+        require_bot_identity: bool,
+    ) -> Result<(mpsc::Receiver<FeishuEvent>, tokio::sync::watch::Receiver<bool>)> {
+        self.initialize_intake(require_bot_identity).await?;
+        let (tx, rx) = mpsc::channel(256);
+        let (connected, status) = tokio::sync::watch::channel(false);
         let this = self.clone();
-
         tokio::spawn(async move {
             let mut backoff = Duration::from_secs(1);
-            const MAX_BACKOFF: Duration = Duration::from_secs(60);
-
             loop {
-                match this.run_session(&tx).await {
-                    Ok(()) => {
-                        info!("WS session ended — reconnecting");
-                        backoff = Duration::from_secs(1);
-                    }
-                    Err(e) => {
-                        error!("WS error: {e:#} — reconnecting in {backoff:?}");
-                        tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(MAX_BACKOFF);
-                        if let Err(te) = this.client.refresh_token().await {
-                            error!("token refresh failed: {te:#}");
-                        }
-                    }
+                let result = tokio::select! {
+                    _ = tx.closed() => break,
+                    result = this.run_session(&tx, &connected) => result,
+                };
+                let was_connected = connected.send_replace(false);
+                if was_connected {
+                    backoff = Duration::from_secs(1);
                 }
-
-                if tx.is_closed() {
-                    info!("event receiver dropped — stopping WS task");
-                    break;
+                if result.is_err() {
+                    warn!("Feishu WebSocket disconnected with an error");
                 }
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(60));
             }
         });
-
-        Ok(rx)
+        Ok((rx, status))
     }
 
     /// Start an HTTP Event Hook receiver and return the event channel.
@@ -382,11 +444,22 @@ impl FeishuGateway {
         &self,
         config: FeishuEventHookConfig,
     ) -> Result<mpsc::Receiver<FeishuEvent>> {
-        self.client.refresh_token().await?;
+        self.run_event_hook(config, false).await
+    }
 
-        if let Err(e) = self.client.init_bot_info().await {
-            warn!("failed to fetch bot info (group @mention filter disabled): {e:#}");
-        };
+    pub async fn start_managed_event_hook(
+        &self,
+        config: FeishuEventHookConfig,
+    ) -> Result<mpsc::Receiver<FeishuEvent>> {
+        self.run_event_hook(config, true).await
+    }
+
+    async fn run_event_hook(
+        &self,
+        config: FeishuEventHookConfig,
+        require_bot_identity: bool,
+    ) -> Result<mpsc::Receiver<FeishuEvent>> {
+        self.initialize_intake(require_bot_identity).await?;
 
         let (tx, rx) = mpsc::channel::<FeishuEvent>(256);
         let state = FeishuEventHookState {
@@ -395,6 +468,7 @@ impl FeishuGateway {
             verification_token: config.verification_token,
         };
         let path = normalize_hook_path(&config.path);
+        let shutdown = state.tx.clone();
         let app = Router::new()
             .route(&path, post(feishu_event_hook))
             .with_state(state);
@@ -403,7 +477,9 @@ impl FeishuGateway {
 
         tokio::spawn(async move {
             info!("Feishu Event Hook listening on http://{local_addr}{path}");
-            if let Err(err) = axum::serve(listener, app).await {
+            if let Err(err) = axum::serve(listener, app)
+                .with_graceful_shutdown(async move { shutdown.closed().await })
+                .await {
                 error!("Feishu Event Hook server stopped: {err:#}");
             }
         });
@@ -412,11 +488,17 @@ impl FeishuGateway {
     }
 
     /// Run one WebSocket session until it closes or an error occurs.
-    async fn run_session(&self, tx: &mpsc::Sender<FeishuEvent>) -> Result<()> {
+    async fn run_session(
+        &self,
+        tx: &mpsc::Sender<FeishuEvent>,
+        connected: &tokio::sync::watch::Sender<bool>,
+    ) -> Result<()> {
         let endpoint = self.client.ws_endpoint().await?;
-        info!("connecting Feishu WS: {}", endpoint.url);
 
-        let (ws, _) = connect_async(&endpoint.url).await?;
+        let (ws, _) = tokio::time::timeout(WS_CONNECT_TIMEOUT, connect_async(&endpoint.url))
+            .await
+            .context("Feishu WS connection timed out")??;
+        connected.send_replace(true);
         info!("WS connected");
 
         let (mut sink, mut stream) = ws.split();
@@ -547,7 +629,23 @@ impl FeishuGateway {
                 let ev: MessageReceiveEvent = serde_json::from_value(event_body).ok()?;
                 let msg = &ev.message;
 
-                let content_str = msg.content.as_deref().unwrap_or("");
+                // Event acknowledgement only confirms transport delivery. Discard
+                // unrelated group traffic before reading or logging its content.
+                if msg.chat_type == "group"
+                    && msg.thread_id.as_deref().is_none_or(|id| id.trim().is_empty())
+                    && !bot_open_id.is_some_and(|bot| {
+                        !bot.is_empty() && msg.mentions.iter().any(|m| m.id.open_id.as_deref() == Some(bot))
+                    })
+                {
+                    return None;
+                }
+
+                let content_str = msg
+                    .content_v2
+                    .as_deref()
+                    .filter(|text| !text.trim().is_empty())
+                    .or(msg.content.as_deref())
+                    .unwrap_or("");
                 debug!(
                     message_id = %msg.message_id,
                     chat_id = %msg.chat_id,
@@ -559,72 +657,8 @@ impl FeishuGateway {
                     mention_count = msg.mentions.len(),
                     "extract_event: raw Feishu message"
                 );
-                let (raw_text, images, files, content_documents) = match msg.message_type.as_str() {
-                    "text" => {
-                        let tc: TextContent = match serde_json::from_str(content_str) {
-                            Ok(tc) => tc,
-                            Err(e) => {
-                                warn!(
-                                    message_id = %msg.message_id,
-                                    content_preview = %preview_message_content(content_str),
-                                    "extract_event: failed to parse text content: {e}"
-                                );
-                                return None;
-                            }
-                        };
-                        (tc.text.trim().to_string(), vec![], vec![], vec![])
-                    }
-                    "image" => {
-                        let ic: ImageContent = match serde_json::from_str(content_str) {
-                            Ok(ic) => ic,
-                            Err(e) => {
-                                warn!(
-                                    message_id = %msg.message_id,
-                                    content_preview = %preview_message_content(content_str),
-                                    "extract_event: failed to parse image content: {e}"
-                                );
-                                return None;
-                            }
-                        };
-                        (String::new(), vec![ic.image_key], vec![], vec![])
-                    }
-                    "file" | "folder" => {
-                        let fc: FileContent = match serde_json::from_str(content_str) {
-                            Ok(fc) => fc,
-                            Err(e) => {
-                                warn!(
-                                    message_id = %msg.message_id,
-                                    content_preview = %preview_message_content(content_str),
-                                    "extract_event: failed to parse file content: {e}"
-                                );
-                                return None;
-                            }
-                        };
-                        let ftype = msg.message_type.clone();
-                        (
-                            String::new(),
-                            vec![],
-                            vec![FeishuFile {
-                                file_key: fc.file_key,
-                                file_name: fc.file_name,
-                                mime_type: fc.mime_type,
-                                size_bytes: fc.file_size,
-                                file_type: ftype,
-                            }],
-                            vec![],
-                        )
-                    }
-                    "post" => extract_from_post(content_str),
-                    other => {
-                        debug!(
-                            message_id = %msg.message_id,
-                            message_type = other,
-                            content_preview = %preview_message_content(content_str),
-                            "extract_event: unsupported Feishu message type"
-                        );
-                        return None;
-                    }
-                };
+                let (raw_text, images, files, content_documents) =
+                    context::decode_body(&msg.message_type, content_str, false)?;
 
                 // Determine if the bot was @mentioned, and strip the mention
                 // placeholder from the text so the LLM sees clean input.
@@ -665,12 +699,19 @@ impl FeishuGateway {
                     .open_id
                     .or(ev.sender.sender_id.user_id)
                     .unwrap_or_default();
+                if bot_open_id.is_some_and(|id| id == sender_id)
+                    || (ev.sender.sender_type.as_deref() == Some("app") && !at_bot)
+                {
+                    debug!(message_id = %msg.message_id, "ignoring bot-authored Feishu message");
+                    return None;
+                }
                 let mentions = msg
                     .mentions
                     .iter()
                     .filter(|mention| mention.id.open_id.as_deref() != bot_open_id)
                     .map(|mention| FeishuMention {
                         key: mention.key.clone(),
+                        name: mention.name.clone(),
                         open_id: mention.id.open_id.clone(),
                         user_id: mention.id.user_id.clone(),
                     })
@@ -688,45 +729,12 @@ impl FeishuGateway {
                     parent_id: msg.parent_id.clone(),
                     thread_id: msg.thread_id.clone(),
                     at_bot,
+                    is_merge_forward: msg.message_type == "merge_forward",
                     mentions,
                 }))
             }
 
-            "im.message.reaction.created_v1" => {
-                // Ignore reactions added by the bot itself.
-                if event_body.get("operator_type").and_then(|v| v.as_str()) != Some("user") {
-                    return None;
-                }
-                let message_id = event_body.get("message_id")?.as_str()?.to_string();
-                let chat_id = event_body
-                    .get("chat_id")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string)
-                    .unwrap_or_default();
-                let thread_id = event_body
-                    .get("thread_id")
-                    .and_then(|v| v.as_str())
-                    .filter(|value| !value.trim().is_empty())
-                    .map(str::to_string);
-                let sender_user_id = event_body
-                    .get("user_id")?
-                    .get("open_id")?
-                    .as_str()?
-                    .to_string();
-                let emoji_type = event_body
-                    .get("reaction_type")?
-                    .get("emoji_type")?
-                    .as_str()?
-                    .to_string();
-
-                Some(FeishuEvent::ReactionReceived(FeishuReaction {
-                    message_id,
-                    chat_id,
-                    thread_id,
-                    sender_user_id,
-                    emoji_type,
-                }))
-            }
+            "im.message.reaction.created_v1" | "im.message.reaction.deleted_v1" => None,
 
             "card.action.trigger" => {
                 debug!(event_body = ?event_body, "card.action.trigger received");
@@ -904,8 +912,53 @@ impl FeishuGateway {
         self.client.send_card(chat_id, text).await
     }
 
+    /// Authenticate an outbound-only gateway without starting event intake.
+    pub async fn ensure_authenticated(&self) -> Result<()> {
+        self.client.ensure_authenticated().await
+    }
+
+    pub async fn send_card_with_uuid(
+        &self,
+        chat_id: &str,
+        text: &str,
+        uuid: &str,
+    ) -> Result<String> {
+        self.client
+            .send_card_with_uuid(chat_id, text, Some(uuid))
+            .await
+    }
+
     pub async fn reply_card(&self, message_id: &str, text: &str) -> Result<String> {
         self.client.reply_card(message_id, text).await
+    }
+
+    pub async fn reply_final_card(
+        &self,
+        message_id: &str,
+        text: &str,
+        uuid: &str,
+    ) -> Result<String> {
+        self.client.reply_final_card(message_id, text, uuid).await
+    }
+
+    pub async fn reply_final_text(
+        &self,
+        message_id: &str,
+        text: &str,
+        uuid: &str,
+    ) -> Result<String> {
+        self.client.reply_final_text(message_id, text, uuid).await
+    }
+
+    pub async fn reply_card_in_thread_with_uuid(
+        &self,
+        message_id: &str,
+        text: &str,
+        uuid: &str,
+    ) -> Result<String> {
+        self.client
+            .reply_card_in_thread_with_uuid(message_id, text, uuid)
+            .await
     }
 
     /// Reply to a message with a fully-built card JSON value.
@@ -1025,109 +1078,35 @@ impl FeishuGateway {
             .file_resource_url(message_id, file_key, file_type)
     }
 
+    /// Forward fork history into a chat or topic using native Feishu forwarding.
+    pub async fn forward_fork_history(
+        &self,
+        source_chat: &str,
+        source_thread: Option<&str>,
+        start_time: i64,
+        cutoff_message: &str,
+        target_channel: &str,
+        fork_id: &str,
+    ) -> Result<()> {
+        self.client
+            .forward_fork_history(
+                source_chat,
+                source_thread,
+                start_time,
+                cutoff_message,
+                target_channel,
+                fork_id,
+            )
+            .await
+    }
+
     /// Delete (withdraw) a message sent by the bot.
     pub async fn delete_message(&self, message_id: &str) -> Result<()> {
         self.client.delete_message(message_id).await
     }
-
-    /// Fetch plain-text content of a message by ID. Returns `None` for unsupported types.
-    pub async fn fetch_message_text(&self, message_id: &str) -> Result<Option<String>> {
-        let Some((msg_type, content_str)) = self.client.get_message_raw(message_id).await? else {
-            return Ok(None);
-        };
-        let text = match msg_type.as_str() {
-            "text" => {
-                let tc: TextContent = serde_json::from_str(&content_str)
-                    .map_err(|e| anyhow::anyhow!("parse text content: {e}"))?;
-                tc.text.trim().to_string()
-            }
-            "post" => {
-                let (text, _, _, _) = extract_from_post(&content_str);
-                text
-            }
-            "interactive" => extract_text_from_card(&content_str),
-            _ => return Ok(None),
-        };
-        Ok(if text.is_empty() { None } else { Some(text) })
-    }
-
-    /// Fetch the full content of a quoted/parent message.
-    ///
-    /// Returns `None` when the message cannot be found or has an unsupported type.
-    /// Images are returned as raw keys; callers must download them using this
-    /// `message_id` as the resource owner (not the replying message's ID).
-    pub async fn fetch_parent_content(&self, message_id: &str) -> Result<Option<ParentContent>> {
-        let Some((msg_type, content_str)) = self.client.get_message_raw(message_id).await? else {
-            return Ok(None);
-        };
-        let content = match msg_type.as_str() {
-            "text" => {
-                let tc: TextContent = serde_json::from_str(&content_str)
-                    .map_err(|e| anyhow::anyhow!("parse text content: {e}"))?;
-                ParentContent {
-                    text: Some(tc.text.trim().to_string()).filter(|s| !s.is_empty()),
-                    images: vec![],
-                    files: vec![],
-                }
-            }
-            "post" => {
-                let (text, images, files, _) = extract_from_post(&content_str);
-                ParentContent {
-                    text: Some(text).filter(|s| !s.is_empty()),
-                    images,
-                    files,
-                }
-            }
-            "interactive" => {
-                let text = extract_text_from_card(&content_str);
-                ParentContent {
-                    text: Some(text).filter(|s| !s.is_empty()),
-                    images: vec![],
-                    files: vec![],
-                }
-            }
-            "image" => {
-                let ic: ImageContent = serde_json::from_str(&content_str)
-                    .map_err(|e| anyhow::anyhow!("parse image content: {e}"))?;
-                ParentContent {
-                    text: None,
-                    images: vec![ic.image_key],
-                    files: vec![],
-                }
-            }
-            "file" | "folder" | "audio" | "media" => {
-                let fc: FileContent = serde_json::from_str(&content_str)
-                    .map_err(|e| anyhow::anyhow!("parse file content: {e}"))?;
-                ParentContent {
-                    text: None,
-                    images: vec![],
-                    files: vec![FeishuFile {
-                        file_key: fc.file_key,
-                        file_name: fc.file_name,
-                        mime_type: fc.mime_type,
-                        size_bytes: fc.file_size,
-                        file_type: msg_type.to_string(),
-                    }],
-                }
-            }
-            _ => return Ok(None),
-        };
-        Ok(Some(content))
-    }
 }
 
 // ── Content helpers ───────────────────────────────────────────────────────────
-
-/// Content extracted from a quoted / parent message.
-#[derive(Debug, Clone, Default)]
-pub struct ParentContent {
-    /// Plain-text body, if any.
-    pub text: Option<String>,
-    /// Raw image keys (must be downloaded using the parent message's ID).
-    pub images: Vec<String>,
-    /// File attachments.
-    pub files: Vec<FeishuFile>,
-}
 
 /// Check whether the bot was @-mentioned and strip its placeholder from `text`.
 ///
@@ -1141,10 +1120,8 @@ fn strip_bot_mention(
     mentions: &[RawMention],
     bot_open_id: Option<&str>,
 ) -> (String, bool) {
-    let Some(bot_id) = bot_open_id else {
-        // Bot info not yet fetched — pass text through unchanged, mark as at_bot
-        // so we don't silently drop messages.
-        return (text.to_string(), true);
+    let Some(bot_id) = bot_open_id.filter(|id| !id.is_empty()) else {
+        return (text.to_string(), false);
     };
 
     let mut result = text.to_string();
@@ -1163,6 +1140,7 @@ fn strip_bot_mention(
 /// Extract text content and image keys from a Feishu `post` message body.
 fn extract_from_post(
     content_str: &str,
+    quoted: bool,
 ) -> (String, Vec<String>, Vec<FeishuFile>, Vec<FeishuDocument>) {
     let v: serde_json::Value = match serde_json::from_str(content_str) {
         Ok(v) => v,
@@ -1185,67 +1163,213 @@ fn extract_from_post(
         return (String::new(), vec![], vec![], vec![]);
     };
 
-    let mut texts: Vec<&str> = Vec::new();
-    let mut images: Vec<String> = Vec::new();
-    let mut documents: Vec<FeishuDocument> = Vec::new();
-
+    let mut rows_text = Vec::new();
+    if let Some(title) = lang_val
+        .get("title")
+        .and_then(|value| value.as_str())
+        .filter(|title| !title.is_empty())
+    {
+        rows_text.push(title.to_string());
+    }
+    let mut images = Vec::new();
+    let mut documents = Vec::new();
     if let Some(rows) = lang_val.get("content").and_then(|c| c.as_array()) {
         for row in rows {
+            let mut text = String::new();
             if let Some(items) = row.as_array() {
                 for item in items {
                     match item.get("tag").and_then(|t| t.as_str()) {
-                        Some("text") => {
-                            if let Some(t) = item.get("text").and_then(|t| t.as_str()) {
-                                texts.push(t);
+                        Some("text" | "md" | "code_block") => {
+                            if let Some(value) = item.get("text").and_then(|v| v.as_str()) {
+                                text.push_str(value);
+                                if item.get("tag").and_then(|value| value.as_str()) == Some("md") {
+                                    collect_markdown_images(value, &mut images);
+                                }
                             }
+                        }
+                        // The event mention list controls live addressing. Mentions in
+                        // a quoted post are just part of the historical conversation.
+                        Some("at") if quoted => {
+                            if let Some(name) = item.get("user_name").and_then(|v| v.as_str()) {
+                                text.push_str(&format!("@{name}"));
+                            } else if let Some(key) = item.get("user_id").and_then(|v| v.as_str()) {
+                                text.push_str(key);
+                            }
+                        }
+                        Some("a") => {
+                            let href = item.get("href").and_then(|v| v.as_str()).unwrap_or("");
+                            let label = item.get("text").and_then(|v| v.as_str()).unwrap_or(href);
+                            text.push_str(&format!("[{label}]({href})"));
                         }
                         Some("img") => {
-                            if let Some(k) = item.get("image_key").and_then(|k| k.as_str()) {
-                                images.push(k.to_string());
+                            if let Some(key) = item.get("image_key").and_then(|v| v.as_str()) {
+                                push_image_key(&mut images, key);
                             }
                         }
+                        Some("hr") => text.push_str("---"),
                         _ => {}
                     }
                     collect_doc_links_from_value(item, &mut documents);
                 }
             }
+            rows_text.push(text);
         }
     }
-
     (
-        texts.join("").trim().to_string(),
+        rows_text.join("\n").trim().to_string(),
         images,
         vec![],
         unique_documents(documents),
     )
 }
 
+fn push_image_key(images: &mut Vec<String>, key: &str) {
+    if !key.is_empty() && !images.iter().any(|existing| existing == key) {
+        images.push(key.to_string());
+    }
+}
+
+fn collect_markdown_images(text: &str, images: &mut Vec<String>) {
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+    for event in Parser::new_ext(text, Options::all()) {
+        if let Event::Start(Tag::Image { dest_url, .. }) = event {
+            if dest_url.starts_with("img_") {
+                push_image_key(images, &dest_url);
+            }
+        }
+    }
+}
+
+/// Traverse display fields only; callback values must never become model inputs.
+fn extract_card_resources(content: &str) -> (Vec<String>, Vec<FeishuFile>) {
+    fn collect(value: &serde_json::Value, images: &mut Vec<String>, files: &mut Vec<FeishuFile>) {
+        match value {
+            serde_json::Value::Array(values) => {
+                for value in values {
+                    collect(value, images, files);
+                }
+            }
+            serde_json::Value::Object(object) => {
+                match object.get("tag").and_then(|v| v.as_str()) {
+                    Some("img" | "image") => {
+                        if let Some(key) = object
+                            .get("img_key")
+                            .or_else(|| object.get("image_key"))
+                            .and_then(|v| v.as_str())
+                        {
+                            push_image_key(images, key);
+                        }
+                    }
+                    Some("markdown" | "lark_md") => {
+                        if let Some(text) = object
+                            .get("content")
+                            .or_else(|| object.get("text"))
+                            .and_then(|v| v.as_str())
+                        {
+                            collect_markdown_images(text, images);
+                        }
+                    }
+                    Some("file") => {
+                        if let Some(key) = object.get("file_key").and_then(|v| v.as_str()) {
+                            if !files.iter().any(|file| file.file_key == key) {
+                                files.push(FeishuFile {
+                                    file_key: key.into(),
+                                    file_name: object
+                                        .get("file_name")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("attachment")
+                                        .into(),
+                                    mime_type: String::new(),
+                                    size_bytes: 0,
+                                    file_type: "file".into(),
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                for key in [
+                    "header", "title", "body", "elements", "columns", "items", "fields", "text",
+                ] {
+                    if let Some(child) = object.get(key) {
+                        collect(child, images, files);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut images = Vec::new();
+    let mut files = Vec::new();
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(content) {
+        collect(&value, &mut images, &mut files);
+    }
+    (images, files)
+}
+
 /// Extract plain text from a Feishu interactive card content JSON string.
 ///
-/// The card schema used by this bot is:
-/// `{"schema":"2.0","body":{"elements":[{"tag":"markdown","content":"..."}]},...}`
-///
-/// We join the `content` fields of all `markdown` elements, which covers both
-/// bot-generated cards and generic Feishu 2.0 cards.
+/// Supports schema 1/2 card elements and the flattened text elements returned
+/// by Feishu message events. Only display fields are traversed, not action data.
 fn extract_text_from_card(content_str: &str) -> String {
     let v: serde_json::Value = match serde_json::from_str(content_str) {
         Ok(v) => v,
         Err(_) => return String::new(),
     };
-    let mut parts: Vec<&str> = Vec::new();
-    if let Some(elements) = v
-        .get("body")
-        .and_then(|b| b.get("elements"))
-        .and_then(|e| e.as_array())
-    {
-        for el in elements {
-            if el.get("tag").and_then(|t| t.as_str()) == Some("markdown") {
-                if let Some(text) = el.get("content").and_then(|c| c.as_str()) {
-                    parts.push(text);
+    fn collect(value: &serde_json::Value, parts: &mut Vec<String>) {
+        match value {
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    collect(item, parts);
                 }
             }
+            serde_json::Value::Object(object) => {
+                if let Some(markdown) = crate::structured_output::component_markdown(value) {
+                    parts.push(markdown);
+                    return;
+                }
+                if object.get("tag").and_then(|v| v.as_str()) == Some("a") {
+                    let href = object.get("href").and_then(|v| v.as_str()).unwrap_or("");
+                    let label = object.get("text").and_then(|v| v.as_str()).unwrap_or(href);
+                    parts.push(format!("[{label}]({href})"));
+                    return;
+                }
+                if matches!(
+                    object.get("tag").and_then(|v| v.as_str()),
+                    Some("markdown" | "plain_text" | "lark_md" | "text")
+                ) {
+                    if let Some(text) = object
+                        .get("content")
+                        .or_else(|| object.get("text"))
+                        .and_then(|v| v.as_str())
+                    {
+                        if !text.trim().is_empty() {
+                            parts.push(text.to_string());
+                        }
+                    }
+                    return;
+                }
+                for key in [
+                    "header", "title", "body", "elements", "columns", "items", "fields", "text",
+                ] {
+                    if let Some(child) = object.get(key) {
+                        if key == "title" {
+                            if let Some(title) = child.as_str() {
+                                if !title.trim().is_empty() {
+                                    parts.push(title.to_string());
+                                }
+                                continue;
+                            }
+                        }
+                        collect(child, parts);
+                    }
+                }
+            }
+            _ => {}
         }
     }
+    let mut parts = Vec::new();
+    collect(&v, &mut parts);
     parts.join("\n").trim().to_string()
 }
 
@@ -1367,8 +1491,8 @@ pub(crate) fn parse_feishu_document_url(raw: &str) -> Option<FeishuDocument> {
 #[cfg(test)]
 mod tests {
     use super::{
-        extract_doc_links_from_text, extract_from_post, normalize_hook_path,
-        parse_feishu_document_url, token_matches, FeishuEvent, FeishuGateway,
+        extract_doc_links_from_text, extract_from_post, extract_text_from_card,
+        normalize_hook_path, parse_feishu_document_url, token_matches, FeishuEvent, FeishuGateway,
     };
     use serde_json::json;
 
@@ -1425,6 +1549,203 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_groups_require_a_verified_bot_mention() {
+        let mut event = json!({"header":{"event_type":"im.message.receive_v1"},"event":{
+            "sender":{"sender_type":"user","sender_id":{"open_id":"ou_sender"}},
+            "message":{"message_id":"om_test","chat_id":"oc_test","chat_type":"group",
+                "message_type":"text","content":"{\"text\":\"@_user_1 /stop\"}",
+                "mentions":[{"key":"@_user_1","id":{"open_id":"ou_other"}}]}
+        }});
+        let parse = |event: &serde_json::Value, bot| {
+            FeishuGateway::extract_event(&serde_json::to_vec(event).unwrap(), bot)
+        };
+        assert!(parse(&event, Some("ou_bot")).is_none());
+        assert!(parse(&event, None).is_none());
+        event["event"]["message"]["mentions"][0]["id"]["open_id"] = json!("ou_bot");
+        assert!(matches!(
+            parse(&event, Some("ou_bot")),
+            Some(FeishuEvent::MessageReceived(msg)) if msg.at_bot && msg.text == "/stop"
+        ));
+        event["event"]["message"]["mentions"] = json!([]);
+        assert!(parse(&event, Some("ou_bot")).is_none());
+        event["event"]["message"]["chat_type"] = json!("p2p");
+        assert!(matches!(
+            parse(&event, None),
+            Some(FeishuEvent::MessageReceived(msg)) if msg.at_bot
+        ));
+    }
+
+    #[test]
+    fn ignores_bot_authored_message_events() {
+        let event = |sender: serde_json::Value| {
+            json!({
+                "schema": "2.0",
+                "header": { "event_type": "im.message.receive_v1" },
+                "event": {
+                    "sender": sender,
+                    "message": {
+                        "message_id": "om_bot", "chat_id": "oc_chat", "chat_type": "p2p",
+                        "message_type": "text", "content": "{\"text\":\"echo\"}", "mentions": []
+                    }
+                }
+            })
+        };
+        let by_type = serde_json::to_vec(&event(
+            json!({"sender_type": "app", "sender_id": {"open_id": "ou_bot"}}),
+        ))
+        .unwrap();
+        assert!(FeishuGateway::extract_event(&by_type, Some("ou_bot")).is_none());
+        let by_id =
+            serde_json::to_vec(&event(json!({"sender_id": {"open_id": "ou_bot"}}))).unwrap();
+        assert!(FeishuGateway::extract_event(&by_id, Some("ou_bot")).is_none());
+    }
+
+    #[test]
+    fn incoming_mentions_keep_provider_names_bound_to_ids() {
+        let payload = json!({"header":{"event_type":"im.message.receive_v1"},"event":{
+            "sender":{"sender_type":"user","sender_id":{"open_id":"ou_sender"}},
+            "message":{"message_id":"om_test","chat_id":"oc_test","chat_type":"group","message_type":"text","content":"{\"text\":\"@_user_1 请通知 @_user_2\"}",
+                "mentions":[{"key":"@_user_1","id":{"open_id":"ou_bot"},"name":"Bot"},{"key":"@_user_2","id":{"open_id":"ou_target"},"name":"张三"}]}
+        }});
+        let Some(FeishuEvent::MessageReceived(message)) =
+            FeishuGateway::extract_event(&serde_json::to_vec(&payload).unwrap(), Some("ou_bot"))
+        else {
+            panic!("expected real message payload");
+        };
+        assert_eq!(message.mentions.len(), 1);
+        assert_eq!(message.mentions[0].name.as_deref(), Some("张三"));
+        assert_eq!(message.mentions[0].open_id.as_deref(), Some("ou_target"));
+    }
+
+    #[test]
+    fn accepts_external_app_mentions_and_interactive_messages() {
+        for (message_type, content, expected) in [
+            ("text", json!({"text": "@_user_1 hello"}), "hello"),
+            (
+                "interactive",
+                json!({"title": "Card", "elements": [[{"tag": "text", "text": "@_user_1 hello"}]]}),
+                "Card\n hello",
+            ),
+            (
+                "interactive",
+                json!({"schema": "2.0", "body": {"elements": [{"tag": "markdown", "content": "@_user_1 **hello**"}]}}),
+                "**hello**",
+            ),
+        ] {
+            let mut payload = json!({
+                "header": {"event_type": "im.message.receive_v1"},
+                "event": {
+                    "sender": {"sender_type": "app", "sender_id": {"open_id": "ou_external_app"}},
+                    "message": {
+                        "message_id": "om_external", "chat_id": "oc_group", "chat_type": "group",
+                        "message_type": message_type, "content": content.to_string(),
+                        "thread_id": "omt_topic", "parent_id": "om_parent",
+                        "mentions": [{"key": "@_user_1", "id": {"open_id": "ou_bot"}, "name": "Remi"}]
+                    }
+                }
+            });
+            let parse = |payload: &serde_json::Value| {
+                FeishuGateway::extract_event(&serde_json::to_vec(payload).unwrap(), Some("ou_bot"))
+            };
+            let Some(FeishuEvent::MessageReceived(message)) = parse(&payload) else {
+                panic!("external app mention should be accepted: {message_type}");
+            };
+            assert_eq!(message.text, expected);
+            assert!(message.at_bot);
+            assert_eq!(message.sender_user_id, "ou_external_app");
+            assert_eq!(message.thread_id.as_deref(), Some("omt_topic"));
+            assert_eq!(message.parent_id.as_deref(), Some("om_parent"));
+            payload["event"]["message"]["mentions"] = json!([]);
+            assert!(
+                parse(&payload).is_none(),
+                "unaddressed app message should be ignored"
+            );
+            payload["event"]["sender"]["sender_type"] = json!("user");
+            assert!(matches!(
+                parse(&payload),
+                Some(FeishuEvent::MessageReceived(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn ignores_reaction_events() {
+        for event_type in [
+            "im.message.reaction.created_v1",
+            "im.message.reaction.deleted_v1",
+        ] {
+            let payload = json!({
+                "header": {"event_type": event_type},
+                "event": {"operator_type": "user", "message_id": "om_msg", "chat_id": "oc_group",
+                    "user_id": {"open_id": "ou_user"}, "reaction_type": {"emoji_type": "THUMBSUP"}}
+            });
+            assert!(FeishuGateway::extract_event(
+                &serde_json::to_vec(&payload).unwrap(),
+                Some("ou_bot")
+            )
+            .is_none());
+        }
+    }
+
+    #[test]
+    fn extracts_nested_legacy_card_text_without_action_values() {
+        let content = json!({"header": {"title": {"tag": "plain_text", "content": "Title"}},
+            "elements": [{"tag": "div", "text": {"tag": "lark_md", "content": "**Body**"}},
+                {"tag": "column_set", "columns": [{"elements": [{"tag": "markdown", "content": "Nested"}]}]},
+                {"tag": "button", "value": {"text": "secret action"}}]});
+        assert_eq!(
+            extract_text_from_card(&content.to_string()),
+            "Title\n**Body**\nNested"
+        );
+        assert_eq!(extract_text_from_card("invalid JSON"), "");
+    }
+
+    #[test]
+    fn card_roundtrip_preserves_native_and_markdown_images_without_callback_data() {
+        let card = json!({"schema": "2.0", "body": {"elements": [
+            {"tag": "markdown", "content": "before ![inline](img_v3_a)"},
+            {"tag": "column_set", "columns": [{"elements": [{"tag": "img", "img_key": "img_v3_b"}]}]},
+            {"tag": "img", "image_key": "img_v3_a"},
+            {"tag": "file", "file_key": "file_v3_a", "file_name": "report.pdf"},
+            {"tag": "button", "behaviors": [{"value": {"tag": "img", "img_key": "private_image", "content": "private"}}]}
+        ]}}).to_string();
+        let (images, files) = super::extract_card_resources(&card);
+        assert_eq!(images, vec!["img_v3_a", "img_v3_b"]);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].file_name, "report.pdf");
+        assert_eq!(extract_text_from_card(&card), "before ![inline](img_v3_a)");
+    }
+
+    #[test]
+    fn post_keeps_paragraphs_links_markdown_and_embedded_images() {
+        let post = json!({"title": "Report", "content": [
+            [{"tag": "text", "text": "First "}, {"tag": "a", "text": "source", "href": "https://example.com"}],
+            [{"tag": "md", "text": "**Second** ![image](img_v3_md)"}],
+            [{"tag": "code_block", "text": "![literal](img_v3_code)"}]
+        ]});
+        let (text, images, _, _) = extract_from_post(&post.to_string(), false);
+        assert_eq!(text, "Report\nFirst [source](https://example.com)\n**Second** ![image](img_v3_md)\n![literal](img_v3_code)");
+        assert_eq!(images, vec!["img_v3_md"]);
+    }
+
+    #[test]
+    fn incoming_post_prefers_content_v2_over_legacy_fallback() {
+        let post = json!({"content": [[{"tag": "md", "text": "new body ![x](img_v3_new)"}]]});
+        let event = json!({"header": {"event_type": "im.message.receive_v1"}, "event": {
+            "sender": {"sender_id": {"open_id": "ou_user"}, "sender_type": "user"},
+            "message": {"message_id": "om_test", "chat_id": "oc_test", "chat_type": "p2p", "message_type": "post",
+                "content": "{\"content\":[[{\"tag\":\"text\",\"text\":\"legacy\"}]]}", "content_v2": post.to_string()}
+        }});
+        let Some(super::FeishuEvent::MessageReceived(message)) =
+            super::FeishuGateway::extract_event(&serde_json::to_vec(&event).unwrap(), None)
+        else {
+            panic!("expected message");
+        };
+        assert_eq!(message.text, "new body ![x](img_v3_new)");
+        assert_eq!(message.images, vec!["img_v3_new"]);
+    }
+
+    #[test]
     fn extracts_images_from_direct_post_shape() {
         let payload = r#"{
             "title": "",
@@ -1439,7 +1760,7 @@ mod tests {
             ]
         }"#;
 
-        let (text, images, files, documents) = extract_from_post(payload);
+        let (text, images, files, documents) = extract_from_post(payload, false);
         assert_eq!(text, "");
         assert_eq!(images, vec!["img_v3_123"]);
         assert!(files.is_empty());
@@ -1460,7 +1781,7 @@ mod tests {
             }
         }"#;
 
-        let (text, images, files, documents) = extract_from_post(payload);
+        let (text, images, files, documents) = extract_from_post(payload, false);
         assert_eq!(text, "看图");
         assert_eq!(images, vec!["img_v3_456"]);
         assert!(files.is_empty());

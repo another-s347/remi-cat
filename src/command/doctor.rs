@@ -8,7 +8,7 @@ use crate::config::{
 use crate::core::Runtime;
 use crate::instance_profile::InstanceProfile;
 use crate::profile_command::apply_runtime_config_entries;
-use bot_core::{api_key_from_env, AgentRegistry, CatBot, ModelProfileRegistry};
+use bot_core::{model_auth_key_from_env, AgentRegistry, CatBot, ModelProfileRegistry};
 
 pub(crate) fn run_doctor(profile: &InstanceProfile, data_dir: &Path) -> anyhow::Result<()> {
     let setup_state = detect_setup_state_at(&profile.runtime_config, data_dir);
@@ -68,15 +68,15 @@ pub(crate) fn run_doctor(profile: &InstanceProfile, data_dir: &Path) -> anyhow::
     let api_key_present = match &setup_state {
         SetupState::Initialized { config, .. } => model_registry
             .get(&config.model_profile)
-            .map(|profile| api_key_from_env(profile).is_ok())
+            .map(|profile| model_auth_key_from_env(profile).is_ok())
             .unwrap_or(false),
         _ => model_registry
             .default_profile()
-            .map(|profile| api_key_from_env(profile).is_ok())
+            .map(|profile| model_auth_key_from_env(profile).is_ok())
             .unwrap_or(false),
     };
     println!(
-        "api_key: {}",
+        "model_auth: {}",
         if api_key_present {
             "present"
         } else {
@@ -110,23 +110,6 @@ pub(crate) fn run_doctor(profile: &InstanceProfile, data_dir: &Path) -> anyhow::
             println!(
                 "vision_model_profile: {}",
                 agent.models.vision.as_deref().unwrap_or("reserved/unset")
-            );
-            println!(
-                "tool_todo: {}",
-                if has_all_tools(
-                    &agent.tools,
-                    &[
-                        "todo__add",
-                        "todo__list",
-                        "todo__complete",
-                        "todo__update",
-                        "todo__remove",
-                    ],
-                ) {
-                    "enabled"
-                } else {
-                    "missing"
-                }
             );
         }
     }
@@ -224,11 +207,13 @@ async fn run_acp_setup(
                 "local".to_string()
             }
         });
-    let mut entries = vec![
-        "im.mode=disabled".to_string(),
-        format!("acp.mode={mode}"),
-        format!("acp.client={client}"),
-    ];
+    let mut entries = vec![format!("acp.mode={mode}"), format!("acp.client={client}")];
+    if !matches!(
+        detect_setup_state_at(&profile.runtime_config, data_dir),
+        SetupState::Initialized { .. } | SetupState::LegacyEnvCompatible { .. }
+    ) {
+        entries.push("im.mode=disabled".to_string());
+    }
     let tool_name = tool_name.or_else(|| {
         if client == "codex" {
             Some("codex".to_string())
@@ -276,10 +261,11 @@ async fn run_acp_setup(
         .filter(|value| !value.is_empty())
         .collect();
     if client == "codex" && mode == "local" {
-        entries.push(format!("acp.local_bin={}", current_remi_cat_bin()?));
+        let (local_bin, local_args) = codex_local_command(bin, &args);
+        entries.push(format!("acp.local_bin={local_bin}"));
         entries.push(format!(
             "acp.local_args={}",
-            serde_json::to_string(&codex_adapter_args(bin, &args))?
+            serde_json::to_string(&local_args)?
         ));
         apply_runtime_config_entries(profile, data_dir, &entries, true).await?;
         println!();
@@ -300,24 +286,11 @@ async fn run_acp_setup(
     run_acp_doctor(profile, data_dir, "acp")
 }
 
-fn current_remi_cat_bin() -> anyhow::Result<String> {
-    Ok(std::env::current_exe()?
-        .to_string_lossy()
-        .trim()
-        .to_string())
-}
-
-fn codex_adapter_args(codex_bin: Option<String>, codex_args: &[String]) -> Vec<String> {
-    let mut args = vec!["acp-adapter".to_string(), "codex".to_string()];
-    if let Some(bin) = codex_bin {
-        args.push("--bin".to_string());
-        args.push(bin);
-    }
-    for arg in codex_args {
-        args.push("--arg".to_string());
-        args.push(arg.clone());
-    }
-    args
+fn codex_local_command(acp_bin: Option<String>, startup_args: &[String]) -> (String, Vec<String>) {
+    (
+        acp_bin.unwrap_or_else(|| "codex-acp".to_string()),
+        startup_args.to_vec(),
+    )
 }
 
 fn run_acp_doctor(profile: &InstanceProfile, data_dir: &Path, label: &str) -> anyhow::Result<()> {
@@ -586,12 +559,6 @@ fn local_binary_status(bin: &str) -> LocalBinaryStatus {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => LocalBinaryStatus::Missing,
         Err(err) => LocalBinaryStatus::Failed(err.to_string()),
     }
-}
-
-fn has_all_tools(tools: &[String], required: &[&str]) -> bool {
-    required
-        .iter()
-        .all(|required| tools.iter().any(|tool| tool == required))
 }
 
 pub(crate) fn sandbox_doctor_report(data_dir: &Path, setup_state: &SetupState) -> String {
@@ -943,26 +910,9 @@ fn shell_quote(value: &str) -> String {
 }
 
 pub(crate) fn command_doctor_report(runtime: &Runtime) -> String {
-    let tools = runtime
-        .bot
-        .tool_list()
-        .into_iter()
-        .map(|(name, _)| name)
-        .collect::<Vec<_>>();
-    let todo_enabled = has_all_tools(
-        &tools,
-        &[
-            "todo__add",
-            "todo__list",
-            "todo__complete",
-            "todo__update",
-            "todo__remove",
-        ],
-    );
     format!(
-        "**remi-cat doctor**\n\n```text\nroot_agent_id: {}\ntool_todo: {}\n```",
+        "**remi-cat doctor**\n\n```text\nroot_agent_id: {}\n```",
         runtime.root_agent_id,
-        if todo_enabled { "enabled" } else { "missing" },
     )
 }
 
@@ -1000,4 +950,24 @@ pub(crate) fn print_registered_tools(bot: &CatBot, json: bool) -> anyhow::Result
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod codex_setup_tests {
+    use super::codex_local_command;
+
+    #[test]
+    fn default_uses_official_app_server_adapter() {
+        let (bin, args) = codex_local_command(None, &[]);
+        assert_eq!(bin, "codex-acp");
+        assert!(args.is_empty());
+    }
+
+    #[test]
+    fn explicit_codex_options_are_acp_process_options() {
+        let (bin, args) =
+            codex_local_command(Some("/tmp/codex-acp".into()), &["--some-acp-option".into()]);
+        assert_eq!(bin, "/tmp/codex-acp");
+        assert_eq!(args, ["--some-acp-option"]);
+    }
 }

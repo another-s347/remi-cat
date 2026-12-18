@@ -1,16 +1,14 @@
-//! Workspace-rooted filesystem tools, bash executor, and web search.
+//! Workspace-rooted filesystem tools and shell executors.
 //!
 //! All `Rooted*` tools sandbox every path under a root directory so absolute
 //! paths like `/etc/passwd` map to `<root>/etc/passwd`.
 //!
 //! `WorkspaceBashTool` runs real `bash -c` with `current_dir` set to the root.
-//!
-//! `ExaSearchTool` calls the Exa Search API when `EXA_API_KEY` is set.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::Context;
 use async_stream::stream;
@@ -23,12 +21,19 @@ use remi_agentloop::prelude::{
 use serde::{Deserialize, Serialize};
 
 use crate::sandbox::{Sandbox, SandboxBashOutput, SandboxBashStatus};
+pub use crate::search::WebSearchTool;
+
+/// Compatibility name for the built-in web search tool.
+pub type ExaSearchTool = WebSearchTool;
 
 mod bash;
 pub use bash::{BashMode, WorkspaceBashTool};
 
 mod redactor;
 pub use redactor::{SecretRedactor, SharedRedactor};
+
+mod read_budget;
+pub(crate) use read_budget::set_output_budget as set_fs_read_output_budget;
 
 mod ssh;
 pub use ssh::WorkspaceSshTool;
@@ -317,8 +322,10 @@ impl Tool for RootedFsReadTool {
         "Read a file or directory in the workspace. Text files support `offset` + `length` for byte chunks, \
          or 1-based inclusive `start_line` + `end_line` line ranges. \
          Common images (JPEG, PNG, GIF, WebP) are auto-detected and returned inline as images; \
-         for those files range arguments are ignored. Always check `[total_bytes]` in byte text results \
-         and call again with offset += length if needed."
+         for those files range arguments are ignored. Without a range, text files above 32 KiB start with a 4 KiB preview; \
+         specify length or a line range for more. Text pages fit the active output budget. \
+         Use rg first to locate specific text in large files. Check the returned offset/length and \
+         continue only when needed using the returned next offset."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         let path_description =
@@ -330,7 +337,7 @@ impl Tool for RootedFsReadTool {
                 "offset": { "type": "integer", "description": "Byte offset to start for text files (default 0)" },
                 "length": {
                     "type": "integer",
-                    "description": format!("Max bytes to return for text files (default {DEFAULT_FS_READ_LENGTH})")
+                    "description": format!("Max requested bytes (default {DEFAULT_FS_READ_LENGTH}); omit ranges to preview large files. Explicit ranges are capped to the active output budget. Use the actual returned length to continue.")
                 },
                 "start_line": { "type": "integer", "description": "1-based inclusive line number to start reading text files. Takes precedence over offset/length." },
                 "end_line": { "type": "integer", "description": "1-based inclusive line number to stop reading text files. If omitted with start_line, reads to EOF. If provided without start_line, starts at line 1." }
@@ -346,7 +353,7 @@ impl Tool for RootedFsReadTool {
     ) -> impl std::future::Future<
         Output = Result<ToolResult<impl Stream<Item = ToolOutput> + 'static>, AgentError>,
     > {
-        let sandbox = Arc::clone(&self.sandbox);
+        let sandbox = crate::sandbox::for_execution(&self.sandbox, ctx.metadata().as_ref());
         let redactor = Arc::clone(&self.redactor);
         let tool_ctx = ctx.clone();
         async move {
@@ -355,10 +362,13 @@ impl Tool for RootedFsReadTool {
                 .ok_or_else(|| AgentError::tool("fs_read", "missing 'path'"))?
                 .to_string();
             let offset = arguments["offset"].as_u64().unwrap_or(0) as usize;
+            let output_budget = read_budget::output_budget(&tool_ctx);
             let length = arguments["length"]
                 .as_u64()
-                .unwrap_or(DEFAULT_FS_READ_LENGTH as u64) as usize;
+                .unwrap_or(read_budget::default_length(output_budget) as u64)
+                as usize;
             let line_range = fs_read_line_range(&arguments)?;
+            let preview_allowed = arguments["length"].is_null() && arguments["offset"].is_null();
             Ok(ToolResult::Output(stream! {
                 let started = Instant::now();
                 tracing::info!(
@@ -472,12 +482,34 @@ impl Tool for RootedFsReadTool {
                             r.push_str(&format!(
                                 "\n[start_line={start_line} end_line={returned_end_line} total_lines={total_lines}]"
                             ));
-                            yield ToolOutput::text(r);
+                            if r.len() > output_budget {
+                                let start = bytes.split_inclusive(|b| *b == b'\n')
+                                    .take(start_line.saturating_sub(1)).map(<[u8]>::len).sum::<usize>();
+                                let end = bytes.split_inclusive(|b| *b == b'\n')
+                                    .take(returned_end_line).map(<[u8]>::len).sum::<usize>();
+                                let heading = format!("[Requested lines {start_line}..{returned_end_line} exceed output budget; returning a byte page]\n");
+                                let (page, _) = read_budget::byte_page(
+                                    &bytes, start, end.saturating_sub(start), output_budget,
+                                    &heading, &redactor,
+                                );
+                                yield ToolOutput::text(page);
+                            } else {
+                                yield ToolOutput::text(r);
+                            }
                             return;
                         }
 
                         let start = offset.min(total);
-                        let end   = (start + length).min(total);
+                        let preview = preview_allowed && total > DEFAULT_FS_READ_LENGTH;
+                        let returned_length = if preview {
+                            length.min(read_budget::INITIAL_PREVIEW_BYTES)
+                        } else { length };
+                        let heading = if preview {
+                            "[Large file preview; use rg for specific text, or specify length or a line range to read more]\n"
+                        } else { "" };
+                        let (mut page, end) = read_budget::byte_page(
+                            &bytes, start, returned_length, output_budget, heading, &redactor,
+                        );
                         let duplicate_warning = metadata.as_ref().and_then(|metadata| {
                             fs_read_duplicate_warning(
                                 &tool_ctx,
@@ -492,7 +524,6 @@ impl Tool for RootedFsReadTool {
                                 },
                             )
                         });
-                        let text  = String::from_utf8_lossy(&bytes[start..end]).into_owned();
                         let remaining = total.saturating_sub(end);
                         tracing::info!(
                             path = %path_str,
@@ -505,16 +536,12 @@ impl Tool for RootedFsReadTool {
                             elapsed_ms = started.elapsed().as_millis() as u64,
                             "fs_read.completed"
                         );
-                        let text = redactor.read().unwrap().redact(&text);
-                        let mut r = text;
                         if let Some(warning) = duplicate_warning {
-                            r = format!("{warning}\n\n{r}");
+                            if warning.len() + 2 + page.len() <= output_budget {
+                                page = format!("{warning}\n\n{page}");
+                            }
                         }
-                        r.push_str(&format!("\n[offset={start} length={} total_bytes={total} remaining={remaining}]", end - start));
-                        if remaining > 0 {
-                            r.push_str(&format!("\n[{remaining} bytes remaining — call fs_read again with offset={end}]"));
-                        }
-                        yield ToolOutput::text(r);
+                        yield ToolOutput::text(page);
                     }
                 }
             }))
@@ -534,7 +561,7 @@ impl Tool for RootedFsWriteTool {
     }
     fn description(&self) -> &str {
         "Write text to a file in the workspace. Path is relative to workspace root. \
-         Parent directories must already exist. Prefer apply_patch for editing existing \
+         Missing parent directories are created automatically. Prefer apply_patch for editing existing \
          files; use fs_write only when creating a new file or intentionally replacing an \
          entire file after reading it."
     }
@@ -553,11 +580,11 @@ impl Tool for RootedFsWriteTool {
         &self,
         arguments: serde_json::Value,
         _resume: Option<ResumePayload>,
-        _ctx: ToolContext,
+        ctx: ToolContext,
     ) -> impl std::future::Future<
         Output = Result<ToolResult<impl Stream<Item = ToolOutput> + 'static>, AgentError>,
     > {
-        let sandbox = Arc::clone(&self.sandbox);
+        let sandbox = crate::sandbox::for_execution(&self.sandbox, ctx.metadata().as_ref());
         async move {
             let path_str = arguments["path"]
                 .as_str()
@@ -576,7 +603,14 @@ impl Tool for RootedFsWriteTool {
                     sandbox_kind = %sandbox.kind(),
                     "fs_write.start"
                 );
-                match sandbox.write(&path_str, content.as_bytes()).await {
+                let written = async {
+                    if let Some(parent) = Path::new(&path_str).parent().filter(|p| !p.as_os_str().is_empty()) {
+                        sandbox.mkdir(&parent.to_string_lossy(), true).await
+                            .context("creating parent directories for file")?;
+                    }
+                    sandbox.write(&path_str, content.as_bytes()).await
+                }.await;
+                match written {
                     Ok(()) => {
                         tracing::info!(
                             path = %path_str,
@@ -662,11 +696,11 @@ impl Tool for RootedFsApplyPatchTool {
         &self,
         arguments: serde_json::Value,
         _resume: Option<ResumePayload>,
-        _ctx: ToolContext,
+        ctx: ToolContext,
     ) -> impl std::future::Future<
         Output = Result<ToolResult<impl Stream<Item = ToolOutput> + 'static>, AgentError>,
     > {
-        let sandbox = Arc::clone(&self.sandbox);
+        let sandbox = crate::sandbox::for_execution(&self.sandbox, ctx.metadata().as_ref());
         async move {
             let patch = arguments["patch"]
                 .as_str()
@@ -723,6 +757,7 @@ enum ParsedPatchOp {
 struct PatchHunk {
     old: String,
     new: String,
+    at_eof: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -809,6 +844,23 @@ async fn apply_patch_to_sandbox(
                 for hunk in hunks {
                     if hunk.old.is_empty() {
                         anyhow::bail!("update hunk for {path} has no old content");
+                    }
+                    if hunk.at_eof {
+                        let prefix = content
+                            .strip_suffix(&hunk.old)
+                            .filter(|prefix| prefix.is_empty() || prefix.ends_with('\n'))
+                            .with_context(|| format!("update hunk did not match EOF in {path}"))?;
+                        content.replace_range(prefix.len().., &hunk.new);
+                        continue;
+                    }
+                    // Generated diffs sometimes omit both EOF markers. Only tolerate
+                    // this for an exact whole-file replacement, preserving the missing LF.
+                    if !content.ends_with('\n')
+                        && !content.is_empty()
+                        && hunk.old.strip_suffix('\n') == Some(content.as_str())
+                    {
+                        content = hunk.new.strip_suffix('\n').unwrap_or(&hunk.new).to_owned();
+                        continue;
                     }
                     let count = content.matches(&hunk.old).count();
                     if count == 0 {
@@ -957,6 +1009,8 @@ fn parse_unified_patch(patch: &str) -> Result<Vec<ParsedPatchOp>, String> {
             index += 1;
             let mut old = String::new();
             let mut new = String::new();
+            let mut old_eof = false;
+            let mut new_eof = false;
             let mut saw_line = false;
             while index < lines.len() {
                 let next = trim_line(lines[index]);
@@ -966,7 +1020,19 @@ fn parse_unified_patch(patch: &str) -> Result<Vec<ParsedPatchOp>, String> {
                 {
                     break;
                 }
-                let line = lines[index];
+                let mut line = lines[index];
+                let eof = lines
+                    .get(index + 1)
+                    .is_some_and(|marker| trim_line(marker) == r"\ No newline at end of file");
+                if eof {
+                    line = trim_line(line);
+                    index += 1;
+                }
+                if (old_eof && !line.starts_with('+')) || (new_eof && !line.starts_with('-')) {
+                    return Err(format!("file {path} has content after EOF marker"));
+                }
+                old_eof |= eof && !line.starts_with('+');
+                new_eof |= eof && !line.starts_with('-');
                 if let Some(rest) = line.strip_prefix(' ') {
                     old.push_str(rest);
                     new.push_str(rest);
@@ -974,8 +1040,6 @@ fn parse_unified_patch(patch: &str) -> Result<Vec<ParsedPatchOp>, String> {
                     old.push_str(rest);
                 } else if let Some(rest) = line.strip_prefix('+') {
                     new.push_str(rest);
-                } else if next == r"\ No newline at end of file" {
-                    // Informational marker emitted by unified diff.
                 } else if next.is_empty()
                     && lines.get(index + 1).is_some_and(|following| {
                         following.starts_with([' ', '-', '+'])
@@ -999,7 +1063,11 @@ fn parse_unified_patch(patch: &str) -> Result<Vec<ParsedPatchOp>, String> {
             if !saw_line {
                 return Err(format!("file {path} has an empty hunk"));
             }
-            hunks.push(PatchHunk { old, new });
+            hunks.push(PatchHunk {
+                old,
+                new,
+                at_eof: old_eof || new_eof,
+            });
         }
 
         if hunks.is_empty() {
@@ -1084,11 +1152,11 @@ impl Tool for RootedFsCreateTool {
         &self,
         arguments: serde_json::Value,
         _resume: Option<ResumePayload>,
-        _ctx: ToolContext,
+        ctx: ToolContext,
     ) -> impl std::future::Future<
         Output = Result<ToolResult<impl Stream<Item = ToolOutput> + 'static>, AgentError>,
     > {
-        let sandbox = Arc::clone(&self.sandbox);
+        let sandbox = crate::sandbox::for_execution(&self.sandbox, ctx.metadata().as_ref());
         async move {
             let path_str = arguments["path"]
                 .as_str()
@@ -1159,11 +1227,11 @@ impl Tool for RootedFsRemoveTool {
         &self,
         arguments: serde_json::Value,
         _resume: Option<ResumePayload>,
-        _ctx: ToolContext,
+        ctx: ToolContext,
     ) -> impl std::future::Future<
         Output = Result<ToolResult<impl Stream<Item = ToolOutput> + 'static>, AgentError>,
     > {
-        let sandbox = Arc::clone(&self.sandbox);
+        let sandbox = crate::sandbox::for_execution(&self.sandbox, ctx.metadata().as_ref());
         async move {
             let path_str = arguments["path"]
                 .as_str()
@@ -1236,11 +1304,11 @@ impl Tool for RootedFsLsTool {
         &self,
         arguments: serde_json::Value,
         _resume: Option<ResumePayload>,
-        _ctx: ToolContext,
+        ctx: ToolContext,
     ) -> impl std::future::Future<
         Output = Result<ToolResult<impl Stream<Item = ToolOutput> + 'static>, AgentError>,
     > {
-        let sandbox = Arc::clone(&self.sandbox);
+        let sandbox = crate::sandbox::for_execution(&self.sandbox, ctx.metadata().as_ref());
         let redactor = Arc::clone(&self.redactor);
         async move {
             let path_str = arguments["path"].as_str().unwrap_or(".").to_string();
@@ -1323,7 +1391,7 @@ impl Tool for RipgrepTool {
     ) -> impl std::future::Future<
         Output = Result<ToolResult<impl Stream<Item = ToolOutput> + 'static>, AgentError>,
     > {
-        let sandbox = Arc::clone(&self.sandbox);
+        let sandbox = crate::sandbox::for_execution(&self.sandbox, ctx.metadata().as_ref());
         let redactor = Arc::clone(&self.redactor);
         let cancel = Some(ctx.runtime().cancellation());
         async move {
@@ -1459,153 +1527,9 @@ fn format_rg_output(
     redactor.read().unwrap().redact(&text)
 }
 
-// ── ExaSearchTool ─────────────────────────────────────────────────────────────
-
-const EXA_API_URL: &str = "https://api.exa.ai/search";
-
-pub struct ExaSearchTool {
-    num_results: usize,
-}
-
-impl ExaSearchTool {
-    pub fn new() -> Self {
-        Self { num_results: 5 }
-    }
-}
-
-impl Tool for ExaSearchTool {
-    fn name(&self) -> &str {
-        "web_search"
-    }
-    fn description(&self) -> &str {
-        "Search the web via Exa. Returns titles, URLs, and content highlights. \
-         Use for current events, documentation, or any topic needing fresh data. \
-         Requires EXA_API_KEY secret to be set."
-    }
-    fn parameters_schema(&self) -> serde_json::Value {
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "query":       { "type": "string",  "description": "Search query" },
-                "num_results": { "type": "integer", "description": "Max results (default 5)" }
-            },
-            "required": ["query"]
-        })
-    }
-    fn execute(
-        &self,
-        arguments: serde_json::Value,
-        _resume: Option<ResumePayload>,
-        _ctx: ToolContext,
-    ) -> impl std::future::Future<
-        Output = Result<ToolResult<impl Stream<Item = ToolOutput> + 'static>, AgentError>,
-    > {
-        let default_n = self.num_results;
-        async move {
-            let api_key = match std::env::var("EXA_API_KEY") {
-                Ok(k) if !k.is_empty() => k,
-                _ => return Err(AgentError::tool(
-                    "web_search",
-                    "EXA_API_KEY is not set — use `/secrets set EXA_API_KEY <key>` to enable web search",
-                )),
-            };
-            let query = arguments["query"]
-                .as_str()
-                .ok_or_else(|| AgentError::tool("web_search", "missing 'query'"))?
-                .to_string();
-            let num = arguments["num_results"]
-                .as_u64()
-                .map(|n| n as usize)
-                .unwrap_or(default_n);
-
-            Ok(ToolResult::Output(stream! {
-                let started = Instant::now();
-                tracing::info!(
-                    query = %log_preview(&query, 160),
-                    query_len = query.len(),
-                    num_results = num,
-                    "web_search.start"
-                );
-                let client = reqwest::Client::builder()
-                    .timeout(Duration::from_secs(30))
-                    .build()
-                    .unwrap_or_else(|_| reqwest::Client::new());
-                let body = serde_json::json!({
-                    "query": query,
-                    "numResults": num,
-                    "contents": { "text": { "maxCharacters": 1000 } }
-                });
-                match client
-                    .post(EXA_API_URL)
-                    .header("x-api-key", &api_key)
-                    .json(&body)
-                    .send()
-                    .await
-                {
-                    Err(e) => {
-                        tracing::warn!(
-                            query = %log_preview(&query, 160),
-                            query_len = query.len(),
-                            num_results = num,
-                            elapsed_ms = started.elapsed().as_millis() as u64,
-                            error = %e,
-                            "web_search.failed"
-                        );
-                        yield ToolOutput::text(format!("search request failed: {e}"));
-                    }
-                    Ok(resp) => {
-                        match resp.json::<serde_json::Value>().await {
-                            Err(e) => {
-                                tracing::warn!(
-                                    query = %log_preview(&query, 160),
-                                    query_len = query.len(),
-                                    num_results = num,
-                                    elapsed_ms = started.elapsed().as_millis() as u64,
-                                    error = %e,
-                                    "web_search.failed"
-                                );
-                                yield ToolOutput::text(format!("parse error: {e}"));
-                            }
-                            Ok(data) => {
-                                let mut out = String::new();
-                                if let Some(results) = data["results"].as_array() {
-                                    tracing::info!(
-                                        query = %log_preview(&query, 160),
-                                        query_len = query.len(),
-                                        num_results = num,
-                                        results = results.len(),
-                                        elapsed_ms = started.elapsed().as_millis() as u64,
-                                        "web_search.completed"
-                                    );
-                                    for (i, r) in results.iter().enumerate() {
-                                        let title = r["title"].as_str().unwrap_or("(no title)");
-                                        let url   = r["url"].as_str().unwrap_or("");
-                                        let text  = r["text"].as_str().unwrap_or("");
-                                        out.push_str(&format!("{}. **{}**\n   {}\n   {}\n\n", i+1, title, url, text.trim()));
-                                    }
-                                } else {
-                                    tracing::info!(
-                                        query = %log_preview(&query, 160),
-                                        query_len = query.len(),
-                                        num_results = num,
-                                        results = 0,
-                                        elapsed_ms = started.elapsed().as_millis() as u64,
-                                        "web_search.completed"
-                                    );
-                                }
-                                if out.is_empty() { out = "No results found.".into(); }
-                                yield ToolOutput::text(out.trim().to_string());
-                            }
-                        }
-                    }
-                }
-            }))
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use super::{apply_patch_to_sandbox, set_fs_read_output_budget, RootedFsWriteTool, Sandbox};
     use super::{
         format_command_output, format_utc_offset, parse_apply_patch, parse_manage_yourself_command,
         parse_ssh_target, parse_timezone_spec, rg_args_from_arguments, ssh_command_args,
@@ -1706,6 +1630,33 @@ mod tests {
     }
 
     #[test]
+    fn manage_yourself_inherits_manifest_unless_profile_is_explicit() {
+        use std::path::Path;
+
+        let current = Path::new("/tmp/current/profile.yaml");
+        let implicit = vec!["profile".to_string(), "current".to_string()];
+        assert_eq!(
+            super::utility::manage_yourself_argv(&implicit, Some(current)),
+            vec![
+                "--profile",
+                "/tmp/current/profile.yaml",
+                "profile",
+                "current"
+            ]
+        );
+        let explicit = vec![
+            "--profile".to_string(),
+            "@other".to_string(),
+            "profile".to_string(),
+            "show".to_string(),
+        ];
+        assert_eq!(
+            super::utility::manage_yourself_argv(&explicit, Some(current)),
+            explicit
+        );
+    }
+
+    #[test]
     fn manage_yourself_rejects_empty_or_unclosed_quotes() {
         assert!(parse_manage_yourself_command("   ").is_err());
         assert!(parse_manage_yourself_command("profile 'unterminated").is_err());
@@ -1750,6 +1701,176 @@ mod tests {
         result: ToolResult<impl futures::Stream<Item = ToolOutput>>,
     ) -> String {
         collect_tool_content(result).await.text_content()
+    }
+
+    #[tokio::test]
+    async fn fs_write_creates_nested_parents_locally_and_in_workspace_sandbox() {
+        let root = tempfile::tempdir().unwrap();
+        let sandboxes: Vec<Arc<dyn Sandbox>> = vec![
+            Arc::new(NoSandbox::new(root.path().join("local"))),
+            Arc::new(DockerSandbox::new(DockerSandboxConfig {
+                host_dir: root.path().join("sandbox"),
+                container_dir: "/workspace".into(),
+                image: "unused".into(),
+                container_name: "unused".into(),
+                user: None,
+            })),
+        ];
+        for sandbox in sandboxes {
+            let tool = RootedFsWriteTool {
+                sandbox: sandbox.clone(),
+            };
+            for content in ["created", "updated"] {
+                let result = collect_tool_text(
+                    tool.execute(
+                        json!({"path":"tests/nested/test_case.py", "content":content}),
+                        None,
+                        test_tool_context(),
+                    )
+                    .await
+                    .unwrap(),
+                )
+                .await;
+                assert!(!result.starts_with("error:"), "{result}");
+                assert_eq!(
+                    sandbox.read("tests/nested/test_case.py").await.unwrap(),
+                    content.as_bytes()
+                );
+            }
+            if sandbox.kind() == "docker" {
+                let result = collect_tool_text(
+                    tool.execute(
+                        json!({"path":"../escape/note.txt", "content":"no"}),
+                        None,
+                        test_tool_context(),
+                    )
+                    .await
+                    .unwrap(),
+                )
+                .await;
+                assert!(result.starts_with("error:"));
+                assert!(!root.path().join("escape").exists());
+                #[cfg(unix)]
+                {
+                    let outside = root.path().join("outside");
+                    tokio::fs::create_dir_all(&outside).await.unwrap();
+                    std::os::unix::fs::symlink(&outside, root.path().join("sandbox/link")).unwrap();
+                    let result = collect_tool_text(
+                        tool.execute(
+                            json!({"path":"link/new/file.txt", "content":"no"}),
+                            None,
+                            test_tool_context(),
+                        )
+                        .await
+                        .unwrap(),
+                    )
+                    .await;
+                    assert!(result.starts_with("error:"));
+                    assert!(!outside.join("new").exists());
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fs_read_caps_explicit_and_line_reads_to_active_budget() {
+        let root = tempfile::tempdir().unwrap();
+        let body = "first\n".to_string() + &"中".repeat(20_000) + "\nlast\n";
+        tokio::fs::write(root.path().join("large.txt"), &body)
+            .await
+            .unwrap();
+        let tool = RootedFsReadTool {
+            sandbox: Arc::new(NoSandbox::new(root.path().to_path_buf())),
+            redactor: Arc::new(RwLock::new(SecretRedactor::empty())),
+        };
+        for args in [
+            json!({"path":"large.txt"}),
+            json!({"path":"large.txt", "length":usize::MAX}),
+            json!({"path":"large.txt", "start_line":2, "end_line":2}),
+        ] {
+            let ctx = test_tool_context();
+            set_fs_read_output_budget(&ctx, 24000);
+            let page = collect_tool_text(tool.execute(args, None, ctx).await.unwrap()).await;
+            assert!(page.len() <= 24000, "{}", page.len());
+            assert!(page.contains("remaining="));
+            assert!(page.contains("offset="));
+            assert!(!page.contains("�"));
+        }
+    }
+
+    #[tokio::test]
+    async fn fs_read_large_preview_preserves_explicit_ranges_and_full_continuation() {
+        let root = tempfile::tempdir().unwrap();
+        let body = "first\n".to_string() + &"0123456789\n".repeat(6000) + "FINAL_MARKER_END\n";
+        tokio::fs::write(root.path().join("large.txt"), &body)
+            .await
+            .unwrap();
+        let tool = RootedFsReadTool {
+            sandbox: Arc::new(NoSandbox::new(root.path().to_path_buf())),
+            redactor: Arc::new(RwLock::new(SecretRedactor::empty())),
+        };
+        let ctx = test_tool_context();
+        set_fs_read_output_budget(&ctx, 24000);
+        let first = collect_tool_text(
+            tool.execute(json!({"path":"large.txt"}), None, ctx.clone())
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(first.starts_with("[Large file preview;"));
+        assert!(first.contains("length=4096"));
+        assert!(!first.contains("FINAL_MARKER_END"));
+        let preview_body = first
+            .split_once('\n')
+            .unwrap()
+            .1
+            .split_once("\n[offset=")
+            .unwrap()
+            .0;
+        assert_eq!(preview_body, &body[..4096]);
+        let mut recovered = preview_body.to_string();
+        let mut offset = 4096;
+        while offset < body.len() {
+            let page = collect_tool_text(
+                tool.execute(
+                    json!({"path":"large.txt", "offset":offset,"length":32768}),
+                    None,
+                    ctx.clone(),
+                )
+                .await
+                .unwrap(),
+            )
+            .await;
+            assert!(page.len() <= 24000);
+            assert!(!page.starts_with("[Large file preview;"));
+            let chunk = page.split_once("\n[offset=").unwrap().0;
+            assert!(!chunk.is_empty());
+            recovered.push_str(chunk);
+            offset += chunk.len();
+        }
+        assert_eq!(recovered, body);
+        let explicit = collect_tool_text(
+            tool.execute(
+                json!({"path":"large.txt","length":32768}),
+                None,
+                test_tool_context(),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert!(explicit.starts_with(&body[..32768]));
+        let tail = collect_tool_text(
+            tool.execute(
+                json!({"path":"large.txt","start_line":body.lines().count()}),
+                None,
+                ctx,
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert!(tail.starts_with("FINAL_MARKER_END\n"));
     }
 
     #[test]
@@ -2587,6 +2708,46 @@ deleted file mode 100644
         let _ = tokio::fs::remove_dir_all(root).await;
     }
 
+    #[tokio::test]
+    async fn apply_patch_respects_missing_final_newline() {
+        let root = test_root();
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        let file = root.join("app.html");
+        let sandbox = NoSandbox::new(root.clone());
+        let header = "--- a/app.html\n+++ b/app.html\n@@ -1 +1 @@\n";
+        let marker = "\\ No newline at end of file\n";
+        let plain = format!("{header}-old\n+new\n");
+        let marked = format!("{header}-old\n{marker}+new\n{marker}");
+        for (before, patch, after) in [
+            ("old", &plain, "new"),
+            ("first\nold", &marked, "first\nnew"),
+            ("old", &format!("{header}-old\n{marker}+new\n"), "new\n"),
+            ("old\n", &format!("{header}-old\n+new\n{marker}"), "new"),
+        ] {
+            tokio::fs::write(&file, before).await.unwrap();
+            apply_patch_to_sandbox(&sandbox, patch, None).await.unwrap();
+            assert_eq!(tokio::fs::read_to_string(&file).await.unwrap(), after);
+        }
+        tokio::fs::write(&file, "old\nunchanged").await.unwrap();
+        let stale = format!("{header}-old\n+new\n{marker}");
+        assert!(apply_patch_to_sandbox(&sandbox, &stale, None)
+            .await
+            .is_err());
+        assert_eq!(
+            tokio::fs::read_to_string(&file).await.unwrap(),
+            "old\nunchanged"
+        );
+        for patch in [&plain, &marked] {
+            tokio::fs::write(&file, "prefix-old").await.unwrap();
+            assert!(apply_patch_to_sandbox(&sandbox, patch, None).await.is_err());
+            assert_eq!(
+                tokio::fs::read_to_string(&file).await.unwrap(),
+                "prefix-old"
+            );
+        }
+        let _ = tokio::fs::remove_dir_all(root).await;
+    }
+
     #[test]
     fn apply_patch_accepts_unprefixed_blank_context_lines() {
         let patch = r#"--- a/note.txt
@@ -2607,6 +2768,7 @@ deleted file mode 100644
                 hunks: vec![PatchHunk {
                     old: "alpha\n\nomega\n".to_string(),
                     new: "ALPHA\n\nomega\n".to_string(),
+                    at_eof: false,
                 }],
             }]
         );

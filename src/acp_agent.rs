@@ -48,8 +48,7 @@ const ACP_CWD_METADATA_KEY: &str = "acp_cwd";
 const ACP_ADDITIONAL_DIRECTORIES_METADATA_KEY: &str = "acp_additional_directories";
 const PERMISSION_DENY: &str = "deny";
 const PERMISSION_ALLOW_ONCE: &str = "allow_once";
-const PERMISSION_ALLOW_SAME_COMMAND_SESSION: &str = "allow_same_command_session";
-const PERMISSION_ALLOW_RISK_LEVEL_SESSION: &str = "allow_risk_level_session";
+const PERMISSION_ALLOW_SIMILAR_SESSION: &str = "allow_similar_session";
 
 pub(crate) struct AcpRuntimeFactory {
     data_dir: PathBuf,
@@ -556,6 +555,7 @@ async fn run_prompt_turn(
         session_id: session_id.clone(),
         message_id: message_id.clone(),
         announced_tools: HashSet::new(),
+        tool_output: HashMap::new(),
         announced_sub_sessions: HashSet::new(),
         sub_session_summaries: HashMap::new(),
         elicitation_supported,
@@ -624,6 +624,7 @@ struct AcpEventForwarder {
     session_id: agent_client_protocol::schema::v1::SessionId,
     message_id: MessageId,
     announced_tools: HashSet<String>,
+    tool_output: HashMap<String, String>,
     announced_sub_sessions: HashSet<String>,
     sub_session_summaries: HashMap<String, String>,
     elicitation_supported: bool,
@@ -646,6 +647,7 @@ impl AcpEventForwarder {
                 self.send_message_chunk(text)?;
             }
             CoreChatEvent::Done => {}
+            CoreChatEvent::ResponseCompleted { .. } => {}
             CoreChatEvent::Bot(event) => match event {
                 CatEvent::Text(delta) => self.send_message_chunk(delta)?,
                 CatEvent::Thinking(delta) => self.send_thought_chunk(delta)?,
@@ -654,6 +656,14 @@ impl AcpEventForwarder {
                     send_tool_call(&self.cx, self.session_id.clone(), id, name, None)?;
                 }
                 CatEvent::ToolCallArgumentsDelta { .. } => {}
+                CatEvent::ToolCallOutputSnapshot { .. } => {}
+                CatEvent::ToolDelta { id, name, delta } => {
+                    let fields = accumulated_tool_output(&mut self.tool_output, &id, name, &delta);
+                    self.cx.send_notification(SessionNotification::new(
+                        self.session_id.clone(),
+                        SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(id, fields)),
+                    ))?;
+                }
                 CatEvent::ToolCall { id, name, args } => {
                     if self.announced_tools.insert(id.clone()) {
                         send_tool_call(&self.cx, self.session_id.clone(), id, name, Some(args))?;
@@ -668,7 +678,9 @@ impl AcpEventForwarder {
                     result,
                     success,
                     elapsed_ms: _,
+                    ..
                 } => {
+                    self.tool_output.remove(&id);
                     send_tool_result(&self.cx, self.session_id.clone(), id, name, result, success)?;
                 }
                 CatEvent::ToolTaskCompleted(task) => {
@@ -784,11 +796,13 @@ impl AcpEventForwarder {
             "Tool approval requested: {} ({:?})",
             request.tool_name, request.risk
         ))?;
-        let decision = request_permission(&self.cx, self.session_id.clone(), &request).await;
-        let decided = self
-            .runtime
-            .bot
-            .approval_manager()
+        let approvals = self.runtime.bot.approval_manager();
+        let Some(decision) = request_permission(&self.cx, self.session_id.clone(), &request).await
+        else {
+            approvals.cancel_request(&request.id).await;
+            return Ok(());
+        };
+        let decided = approvals
             .decide(&request.id, decision)
             .await
             .is_some();
@@ -1179,43 +1193,43 @@ async fn request_permission(
     cx: &ConnectionTo<Client>,
     session_id: agent_client_protocol::schema::v1::SessionId,
     request: &ToolApprovalRequest,
-) -> ToolApprovalDecision {
+) -> Option<ToolApprovalDecision> {
+    let mut fields = ToolCallUpdateFields::new()
+        .title(request.tool_name.clone())
+        .status(ToolCallStatus::Pending)
+        .content(vec![ToolCallContent::from(ContentBlock::Text(
+            TextContent::new(approval_details(request)),
+        ))]);
+    if matches!(request.tool_name.as_str(), "bash" | "workspace_bash")
+        && request.risk != bot_core::ToolRiskLevel::Risky
+        && !request.review.as_ref().is_some_and(|review| review.requires_human_approval)
+    {
+        if let Some(args) = request.verified_args() {
+            fields = fields.kind(ToolKind::Execute).raw_input(args);
+        }
+    }
+    let options = request.supported_decisions().map(|decision| {
+        let (id, title, kind) = match decision {
+            ToolApprovalDecision::AllowOnce =>
+                (PERMISSION_ALLOW_ONCE, "Allow once", PermissionOptionKind::AllowOnce),
+            ToolApprovalDecision::AllowSimilarSession =>
+                (PERMISSION_ALLOW_SIMILAR_SESSION, "Allow similar commands in this session", PermissionOptionKind::AllowAlways),
+            ToolApprovalDecision::Deny =>
+                (PERMISSION_DENY, "Deny", PermissionOptionKind::RejectOnce),
+        };
+        PermissionOption::new(id, title, kind)
+    }).collect();
     let permission = RequestPermissionRequest::new(
         session_id,
-        ToolCallUpdate::new(
-            request.tool_call_id.clone(),
-            ToolCallUpdateFields::new()
-                .title(request.tool_name.clone())
-                .status(ToolCallStatus::Pending)
-                .content(vec![ToolCallContent::from(ContentBlock::Text(
-                    TextContent::new(approval_details(request)),
-                ))]),
-        ),
-        vec![
-            PermissionOption::new(
-                PERMISSION_ALLOW_ONCE,
-                "Allow once",
-                PermissionOptionKind::AllowOnce,
-            ),
-            PermissionOption::new(
-                PERMISSION_ALLOW_SAME_COMMAND_SESSION,
-                "Allow same command this session",
-                PermissionOptionKind::AllowAlways,
-            ),
-            PermissionOption::new(
-                PERMISSION_ALLOW_RISK_LEVEL_SESSION,
-                "Allow similar risk this session",
-                PermissionOptionKind::AllowAlways,
-            ),
-            PermissionOption::new(PERMISSION_DENY, "Deny", PermissionOptionKind::RejectOnce),
-        ],
+        ToolCallUpdate::new(request.tool_call_id.clone(), fields),
+        options,
     );
     let response = cx.send_request(permission).block_task().await;
     match response.map(|response| response.outcome) {
         Ok(RequestPermissionOutcome::Selected(SelectedPermissionOutcome { option_id, .. })) => {
-            approval_decision_from_option(option_id.to_string().as_str())
+            Some(approval_decision_from_option(option_id.to_string().as_str()))
         }
-        Ok(RequestPermissionOutcome::Cancelled) | Ok(_) | Err(_) => ToolApprovalDecision::Deny,
+        Ok(_) | Err(_) => None,
     }
 }
 
@@ -1320,8 +1334,7 @@ fn build_user_question_answer_text(
 fn approval_decision_from_option(option_id: &str) -> ToolApprovalDecision {
     match option_id {
         PERMISSION_ALLOW_ONCE => ToolApprovalDecision::AllowOnce,
-        PERMISSION_ALLOW_SAME_COMMAND_SESSION => ToolApprovalDecision::AllowSameCommandSession,
-        PERMISSION_ALLOW_RISK_LEVEL_SESSION => ToolApprovalDecision::AllowRiskLevelSession,
+        PERMISSION_ALLOW_SIMILAR_SESSION => ToolApprovalDecision::AllowSimilarSession,
         _ => ToolApprovalDecision::Deny,
     }
 }
@@ -1334,6 +1347,12 @@ fn approval_details(request: &ToolApprovalRequest) -> String {
     if let Some(reason) = &request.model_review_reason {
         details.push_str("\nReason: ");
         details.push_str(reason);
+    }
+    if let Some(review) = &request.review {
+        if !review.reason.trim().is_empty() {
+            details.push_str("\nReview: ");
+            details.push_str(review.reason.trim());
+        }
     }
     details
 }
@@ -1355,6 +1374,23 @@ fn send_content_chunk(
                 .message_id(Some(message_id)),
         ),
     ))
+}
+
+fn accumulated_tool_output(
+    output: &mut HashMap<String, String>,
+    id: &str,
+    name: String,
+    delta: &str,
+) -> ToolCallUpdateFields {
+    // ACP content updates replace the collection; CatEvent carries deltas.
+    let content = output.entry(id.to_string()).or_default();
+    content.push_str(delta);
+    ToolCallUpdateFields::new()
+        .title(name)
+        .status(ToolCallStatus::InProgress)
+        .content(vec![ToolCallContent::from(ContentBlock::Text(
+            TextContent::new(content.clone()),
+        ))])
 }
 
 fn send_tool_call(
@@ -1472,6 +1508,31 @@ mod tests {
     use std::rc::Rc;
     use std::sync::Arc;
     use tokio::sync::Mutex;
+
+    #[test]
+    fn tool_output_updates_replace_with_the_complete_per_call_snapshot() {
+        use agent_client_protocol::schema::v1::{ContentBlock, ToolCall, ToolCallContent};
+        let mut output = std::collections::HashMap::new();
+        let mut call = ToolCall::new("first", "read");
+        for (id, text) in [
+            ("first", "line1\n"),
+            ("second", "other"),
+            ("first", "line2\n"),
+        ] {
+            let fields = super::accumulated_tool_output(&mut output, id, "read".into(), text);
+            if id == "first" {
+                call.update(fields);
+            }
+        }
+        let ToolCallContent::Content(content) = &call.content[0] else {
+            panic!("text content expected")
+        };
+        let ContentBlock::Text(text) = &content.content else {
+            panic!("text expected")
+        };
+        assert_eq!(text.text, "line1\nline2\n");
+        assert_eq!(output["second"], "other");
+    }
 
     #[test]
     fn permission_option_maps_to_tool_decision() {

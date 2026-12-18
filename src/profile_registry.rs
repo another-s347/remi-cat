@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -23,6 +24,8 @@ struct RegistryDocument {
     schema_version: u32,
     #[serde(default)]
     profiles: Vec<RegisteredProfile>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pending_unregistrations: BTreeSet<String>,
 }
 
 impl Default for RegistryDocument {
@@ -30,6 +33,7 @@ impl Default for RegistryDocument {
         Self {
             schema_version: REGISTRY_SCHEMA_VERSION,
             profiles: Vec::new(),
+            pending_unregistrations: BTreeSet::new(),
         }
     }
 }
@@ -69,6 +73,10 @@ impl ProfileRegistry {
             return self.resolve_alias(alias);
         }
         if let Some(id) = reference.strip_prefix("id:") {
+            let default = InstanceProfile::default_in_data_root(&self.data_root);
+            if default.manifest.id == id {
+                return Ok(default);
+            }
             let matches = self
                 .document
                 .profiles
@@ -156,6 +164,7 @@ impl ProfileRegistry {
             manifest_path,
             registered_at: chrono::Utc::now().to_rfc3339(),
         };
+        self.document.pending_unregistrations.remove(&entry.alias);
         self.document.profiles.push(entry.clone());
         self.document.profiles.sort_by(|a, b| a.alias.cmp(&b.alias));
         self.save_unlocked()?;
@@ -163,22 +172,49 @@ impl ProfileRegistry {
     }
 
     pub fn unregister(&mut self, reference: &str) -> Result<RegisteredProfile> {
-        let alias = reference.strip_prefix('@').unwrap_or(reference);
         std::fs::create_dir_all(&self.data_root)
             .with_context(|| format!("creating {}", self.data_root.display()))?;
         let _lock = RegistryLock::acquire(&self.data_root)?;
         self.document = load_document(&self.data_root)?;
-        let index = self
-            .document
-            .profiles
-            .iter()
-            .position(|entry| entry.alias == alias)
-            .ok_or_else(|| {
-                anyhow::anyhow!("PROFILE_NOT_FOUND: alias `@{alias}` is not registered")
-            })?;
+        let index = self.registration_index(reference)?;
         let removed = self.document.profiles.remove(index);
+        self.document.pending_unregistrations.remove(&removed.alias);
         self.save_unlocked()?;
         Ok(removed)
+    }
+
+    /// Queue a removal for the next Desktop host startup while keeping the registration visible.
+    pub fn schedule_unregister(&mut self, reference: &str) -> Result<RegisteredProfile> {
+        std::fs::create_dir_all(&self.data_root)
+            .with_context(|| format!("creating {}", self.data_root.display()))?;
+        let _lock = RegistryLock::acquire(&self.data_root)?;
+        self.document = load_document(&self.data_root)?;
+        let entry = self.document.profiles[self.registration_index(reference)?].clone();
+        if self.document.pending_unregistrations.insert(entry.alias.clone()) {
+            self.save_unlocked()?;
+        }
+        Ok(entry)
+    }
+
+    pub fn apply_pending_unregistrations(&mut self) -> Result<()> {
+        if self.document.pending_unregistrations.is_empty() {
+            return Ok(());
+        }
+        let _lock = RegistryLock::acquire(&self.data_root)?;
+        self.document = load_document(&self.data_root)?;
+        let pending = std::mem::take(&mut self.document.pending_unregistrations);
+        if !pending.is_empty() {
+            self.document.profiles.retain(|entry| !pending.contains(&entry.alias));
+            self.save_unlocked()?;
+        }
+        Ok(())
+    }
+
+    fn registration_index(&self, reference: &str) -> Result<usize> {
+        let alias = reference.strip_prefix('@').unwrap_or(reference);
+        self.document.profiles.iter().position(|entry| entry.alias == alias).ok_or_else(|| {
+            anyhow::anyhow!("PROFILE_NOT_FOUND: alias `@{alias}` is not registered")
+        })
     }
 
     pub fn repair(&mut self) -> Result<usize> {

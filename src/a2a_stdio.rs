@@ -29,6 +29,17 @@ pub(crate) enum StdioA2aRequest {
         task_id: String,
         context_id: String,
     },
+    ApprovalDecision {
+        id: String,
+        task_id: String,
+        approval_id: String,
+        decision: bot_core::ToolApprovalDecision,
+    },
+    QuestionResponse {
+        id: String,
+        task_id: String,
+        response: bot_core::UserQuestionResponse,
+    },
     Shutdown {
         id: String,
     },
@@ -108,7 +119,10 @@ pub async fn serve_application(application: ApplicationHandle) -> anyhow::Result
     let writer_output = Arc::clone(&output);
     let writer = tokio::spawn(async move {
         while let Some(response) = response_rx.recv().await {
-            write_frame(&mut *writer_output.lock().await, &response).await?;
+            if let Err(error) = write_frame(&mut *writer_output.lock().await, &response).await {
+                eprintln!("A2A_SERVER_WRITER_ERROR {error:#}");
+                return Err(error);
+            }
         }
         Ok::<_, anyhow::Error>(())
     });
@@ -211,6 +225,27 @@ pub async fn serve_application(application: ApplicationHandle) -> anyhow::Result
                     let _ = responses.send(StdioA2aResponse::Done { id });
                 });
             }
+            StdioA2aRequest::ApprovalDecision { id, task_id, approval_id, decision } => {
+                let executor = executor.clone();
+                let responses = responses.clone();
+                tokio::spawn(async move {
+                    match executor.decide_approval(&task_id, &approval_id, decision).await {
+                        Ok(()) => { let _ = responses.send(StdioA2aResponse::Done { id }); }
+                        Err(message) => { let _ = responses.send(StdioA2aResponse::Error { id, message }); }
+                    }
+                });
+            }
+            StdioA2aRequest::QuestionResponse { id, task_id, response } => {
+                let executor = executor.clone();
+                let responses = responses.clone();
+                tokio::spawn(async move {
+                    let question_id = response.question_id.clone();
+                    match executor.answer_question(&task_id, &question_id, response).await {
+                        Ok(()) => { let _ = responses.send(StdioA2aResponse::Done { id }); }
+                        Err(message) => { let _ = responses.send(StdioA2aResponse::Error { id, message }); }
+                    }
+                });
+            }
             StdioA2aRequest::Shutdown { id } => {
                 let _ = responses.send(StdioA2aResponse::Done { id });
                 break;
@@ -236,5 +271,44 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(matches!(decoded, StdioA2aRequest::AgentCard { id } if id == "1"));
+    }
+
+    #[tokio::test]
+    async fn question_response_frame_round_trip() {
+        let request = StdioA2aRequest::QuestionResponse {
+            id: "reply".into(),
+            task_id: "task".into(),
+            response: bot_core::UserQuestionResponse {
+                question_id: "question".into(),
+                status: bot_core::UserQuestionStatus::Answered,
+                selected_option_ids: vec!["yes".into()],
+                free_text: None,
+                answer_text: None,
+                answered_at: None,
+                source: Some("desktop".into()),
+            },
+        };
+        let (mut writer, mut reader) = tokio::io::duplex(1024);
+        write_frame(&mut writer, &request).await.unwrap();
+        let decoded = read_frame::<StdioA2aRequest>(&mut reader).await.unwrap().unwrap();
+        assert!(matches!(decoded, StdioA2aRequest::QuestionResponse {
+            task_id, response, ..
+        } if task_id == "task" && response.question_id == "question" && response.selected_option_ids == ["yes"]));
+    }
+
+    #[tokio::test]
+    async fn approval_decision_frame_round_trip() {
+        let request = StdioA2aRequest::ApprovalDecision {
+            id: "request-1".into(),
+            task_id: "task-1".into(),
+            approval_id: "approval-1".into(),
+            decision: bot_core::ToolApprovalDecision::AllowOnce,
+        };
+        let (mut writer, mut reader) = tokio::io::duplex(1024);
+        write_frame(&mut writer, &request).await.unwrap();
+        let decoded = read_frame::<StdioA2aRequest>(&mut reader).await.unwrap().unwrap();
+        assert!(matches!(decoded, StdioA2aRequest::ApprovalDecision {
+            task_id, approval_id, decision: bot_core::ToolApprovalDecision::AllowOnce, ..
+        } if task_id == "task-1" && approval_id == "approval-1"));
     }
 }
