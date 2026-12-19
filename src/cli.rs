@@ -46,7 +46,7 @@ pub(crate) enum MessageCommand {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum A2aCommand {
-    Stdio,
+    Stdio { workspace: Option<std::path::PathBuf> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,7 +176,7 @@ struct RunArgs {
     )]
     wait_background_tasks: bool,
 
-    #[arg(long, value_parser = ["low", "medium"], help = "Auto-approve tool requests up to this risk level for this one-shot local session")]
+    #[arg(long, value_parser = ["smart", "strict"], help = "Set the session approval mode for risky operations")]
     permissions: Option<String>,
 }
 
@@ -592,7 +592,7 @@ struct LocalChatArgs {
         help = "When MESSAGE is provided, wait for background tool tasks to finish before exiting"
     )]
     wait_background_tasks: bool,
-    #[arg(long, value_parser = ["low", "medium"], help = "Auto-approve tool requests up to this risk level for this local session")]
+    #[arg(long, value_parser = ["smart", "strict"], help = "Set the session approval mode for risky operations")]
     permissions: Option<String>,
     #[arg(trailing_var_arg = true, value_name = "MESSAGE")]
     message: Vec<String>,
@@ -607,7 +607,7 @@ struct PromptArgs {
         help = "Wait for background tool tasks to finish before exiting"
     )]
     wait_background_tasks: bool,
-    #[arg(long, value_parser = ["low", "medium"], help = "Auto-approve tool requests up to this risk level for this prompt session; use medium only for explicitly authorized automation")]
+    #[arg(long, value_parser = ["smart", "strict"], help = "Set the session approval mode for risky operations")]
     permissions: Option<String>,
     #[arg(required = true, trailing_var_arg = true, value_name = "PROMPT")]
     prompt: Vec<String>,
@@ -766,7 +766,10 @@ enum ProfileCliCommand {
 #[derive(Debug, Subcommand)]
 enum A2aCliCommand {
     #[command(about = "Serve framed A2A messages over stdin/stdout")]
-    Stdio,
+    Stdio {
+        #[arg(long, value_name = "PATH", help = "Use an absolute workspace directory for this A2A process")]
+        workspace: Option<std::path::PathBuf>,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -1330,8 +1333,8 @@ impl CliConfig {
                 }
                 "--permissions" => {
                     let value = next_arg(args, i)?;
-                    if !matches!(value.as_str(), "low" | "medium") {
-                        anyhow::bail!("--permissions must be low or medium");
+                    if !matches!(value.as_str(), "smart" | "strict") {
+                        anyhow::bail!("--permissions must be smart or strict");
                     }
                     permissions = Some(value);
                     i += 1;
@@ -1496,7 +1499,7 @@ fn cli_command_to_app(command: Option<CliCommand>, run: RunArgs) -> anyhow::Resu
             Ok(AppCommand::Profile(profile_cli_to_command(command)?))
         }
         Some(CliCommand::A2a { command }) => Ok(AppCommand::A2a(match command {
-            A2aCliCommand::Stdio => A2aCommand::Stdio,
+            A2aCliCommand::Stdio { workspace } => A2aCommand::Stdio { workspace },
         })),
         Some(CliCommand::Workflow { command }) => Ok(AppCommand::Profile(
             ProfileCommand::Workflow(workflow_cli_to_command(command)?),

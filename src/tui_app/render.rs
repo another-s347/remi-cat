@@ -349,7 +349,7 @@ impl TuiApp {
             ))));
         }
         lines.push(Line::from(""));
-        for (index, option) in approval_options().iter().enumerate() {
+        for (index, option) in approval_options(request).enumerate() {
             lines.push(option_line(
                 index == self.approval_selected,
                 index + 1,

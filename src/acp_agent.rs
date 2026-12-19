@@ -47,10 +47,8 @@ const ACP_CHANNEL: &str = "acp";
 const ACP_CWD_METADATA_KEY: &str = "acp_cwd";
 const ACP_ADDITIONAL_DIRECTORIES_METADATA_KEY: &str = "acp_additional_directories";
 const PERMISSION_DENY: &str = "deny";
-const PERMISSION_ALWAYS_ALLOW_SAME_COMMAND: &str = "always_allow_same_command";
 const PERMISSION_ALLOW_ONCE: &str = "allow_once";
-const PERMISSION_ALLOW_SAME_COMMAND_SESSION: &str = "allow_same_command_session";
-const PERMISSION_ALLOW_RISK_LEVEL_SESSION: &str = "allow_risk_level_session";
+const PERMISSION_ALLOW_SIMILAR_SESSION: &str = "allow_similar_session";
 
 pub(crate) struct AcpRuntimeFactory {
     data_dir: PathBuf,
@@ -658,6 +656,7 @@ impl AcpEventForwarder {
                     send_tool_call(&self.cx, self.session_id.clone(), id, name, None)?;
                 }
                 CatEvent::ToolCallArgumentsDelta { .. } => {}
+                CatEvent::ToolCallOutputSnapshot { .. } => {}
                 CatEvent::ToolDelta { id, name, delta } => {
                     let fields = accumulated_tool_output(&mut self.tool_output, &id, name, &delta);
                     self.cx.send_notification(SessionNotification::new(
@@ -679,6 +678,7 @@ impl AcpEventForwarder {
                     result,
                     success,
                     elapsed_ms: _,
+                    ..
                 } => {
                     self.tool_output.remove(&id);
                     send_tool_result(&self.cx, self.session_id.clone(), id, name, result, success)?;
@@ -796,11 +796,13 @@ impl AcpEventForwarder {
             "Tool approval requested: {} ({:?})",
             request.tool_name, request.risk
         ))?;
-        let decision = request_permission(&self.cx, self.session_id.clone(), &request).await;
-        let decided = self
-            .runtime
-            .bot
-            .approval_manager()
+        let approvals = self.runtime.bot.approval_manager();
+        let Some(decision) = request_permission(&self.cx, self.session_id.clone(), &request).await
+        else {
+            approvals.cancel_request(&request.id).await;
+            return Ok(());
+        };
+        let decided = approvals
             .decide(&request.id, decision)
             .await
             .is_some();
@@ -1191,7 +1193,7 @@ async fn request_permission(
     cx: &ConnectionTo<Client>,
     session_id: agent_client_protocol::schema::v1::SessionId,
     request: &ToolApprovalRequest,
-) -> ToolApprovalDecision {
+) -> Option<ToolApprovalDecision> {
     let mut fields = ToolCallUpdateFields::new()
         .title(request.tool_name.clone())
         .status(ToolCallStatus::Pending)
@@ -1199,7 +1201,7 @@ async fn request_permission(
             TextContent::new(approval_details(request)),
         ))]);
     if matches!(request.tool_name.as_str(), "bash" | "workspace_bash")
-        && request.risk != bot_core::ToolRiskLevel::High
+        && request.risk != bot_core::ToolRiskLevel::Risky
         && !request.review.as_ref().is_some_and(|review| review.requires_human_approval)
     {
         if let Some(args) = request.verified_args() {
@@ -1210,12 +1212,8 @@ async fn request_permission(
         let (id, title, kind) = match decision {
             ToolApprovalDecision::AllowOnce =>
                 (PERMISSION_ALLOW_ONCE, "Allow once", PermissionOptionKind::AllowOnce),
-            ToolApprovalDecision::AllowSameCommandSession =>
-                (PERMISSION_ALLOW_SAME_COMMAND_SESSION, "Allow same command this session", PermissionOptionKind::AllowAlways),
-            ToolApprovalDecision::AllowRiskLevelSession =>
-                (PERMISSION_ALLOW_RISK_LEVEL_SESSION, "Allow similar risk this session", PermissionOptionKind::AllowAlways),
-            ToolApprovalDecision::AlwaysAllowSameCommand =>
-                (PERMISSION_ALWAYS_ALLOW_SAME_COMMAND, "Always allow this exact command (saved for this session)", PermissionOptionKind::AllowAlways),
+            ToolApprovalDecision::AllowSimilarSession =>
+                (PERMISSION_ALLOW_SIMILAR_SESSION, "Allow similar commands in this session", PermissionOptionKind::AllowAlways),
             ToolApprovalDecision::Deny =>
                 (PERMISSION_DENY, "Deny", PermissionOptionKind::RejectOnce),
         };
@@ -1229,9 +1227,9 @@ async fn request_permission(
     let response = cx.send_request(permission).block_task().await;
     match response.map(|response| response.outcome) {
         Ok(RequestPermissionOutcome::Selected(SelectedPermissionOutcome { option_id, .. })) => {
-            approval_decision_from_option(option_id.to_string().as_str())
+            Some(approval_decision_from_option(option_id.to_string().as_str()))
         }
-        Ok(RequestPermissionOutcome::Cancelled) | Ok(_) | Err(_) => ToolApprovalDecision::Deny,
+        Ok(_) | Err(_) => None,
     }
 }
 
@@ -1336,9 +1334,7 @@ fn build_user_question_answer_text(
 fn approval_decision_from_option(option_id: &str) -> ToolApprovalDecision {
     match option_id {
         PERMISSION_ALLOW_ONCE => ToolApprovalDecision::AllowOnce,
-        PERMISSION_ALLOW_SAME_COMMAND_SESSION => ToolApprovalDecision::AllowSameCommandSession,
-        PERMISSION_ALLOW_RISK_LEVEL_SESSION => ToolApprovalDecision::AllowRiskLevelSession,
-        PERMISSION_ALWAYS_ALLOW_SAME_COMMAND => ToolApprovalDecision::AlwaysAllowSameCommand,
+        PERMISSION_ALLOW_SIMILAR_SESSION => ToolApprovalDecision::AllowSimilarSession,
         _ => ToolApprovalDecision::Deny,
     }
 }

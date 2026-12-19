@@ -47,19 +47,13 @@ pub(crate) fn builtin_tool_catalog() -> &'static [(&'static str, &'static str)] 
             "ssh",
             "Execute a command on a remote host via host OpenSSH.",
         ),
-        ("todo", "Manage this thread's todo batches."),
-        ("todo__add", "Add todo items (legacy)."),
-        ("todo__complete", "Complete a todo item."),
-        ("todo__list", "List todo items."),
-        ("todo__remove", "Remove a todo item."),
-        ("todo__update", "Update a todo item."),
         ("web_search", "Search the web."),
     ]
 }
 
-pub(crate) fn tool_warnings(name: &str) -> Vec<String> {
+pub(crate) fn tool_warnings(name: &str, search: &crate::search::WebSearch) -> Vec<String> {
     match name {
-        "search" | "web_search" => crate::search::web_search_setup_error()
+        "search" | "web_search" => search.setup_error()
             .into_iter()
             .map(|err| format!("web search is unavailable: {err}"))
             .collect(),

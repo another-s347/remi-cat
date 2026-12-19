@@ -101,6 +101,8 @@ fn tool(dir: &std::path::Path, transport: Arc<LifecycleTransport>) -> RemiSubAge
         hook_manager: HookManager::with_sources(dir.into(), dir.into(), false, vec![]).unwrap(),
         workspace_root: dir.into(),
         model_name: "test".into(),
+        inherit_parent_model: true,
+        parent_model_profile_id: "test".into(),
         a2a_delegate_transport: Some(transport),
     }
 }

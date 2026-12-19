@@ -102,7 +102,7 @@ async fn live_review_fork_child_and_delivery_regressions() -> anyhow::Result<()>
         // Exercise the actual API rejection through the same checked final
         // commit used by fork replay. This request intentionally cannot send.
         let invalid_anchor = format!("om_review_missing_{}",uuid::Uuid::new_v4().simple());
-        let invalid_message = FeishuMessage {message_id:invalid_anchor.clone(),sender_user_id:"live-test".into(),chat_id:chat_id.clone(),chat_type:"group".into(),text:String::new(),images:vec![],files:vec![],documents:vec![],parent_id:None,thread_id:None,at_bot:true,mentions:vec![]};
+        let invalid_message = FeishuMessage {message_id:invalid_anchor.clone(),sender_user_id:"live-test".into(),chat_id:chat_id.clone(),chat_type:"group".into(),text:String::new(),images:vec![],files:vec![],documents:vec![],parent_id:None,thread_id:None,is_merge_forward:false,at_bot:true,mentions:vec![]};
         let protocol = build_feishu_output_protocol(&runtime,"feishu",&source_session,&invalid_message,None,Some(&gateway)).await;
         let mut replies = FeishuReplyStream::new(gateway.clone(),chat_id.clone(),invalid_anchor.clone());
         let error = {

@@ -10,6 +10,65 @@ pub struct PtyProcess {
     pub exit_rx: oneshot::Receiver<Result<u32, String>>,
 }
 
+#[cfg(windows)]
+pub fn spawn_piped(
+    mut command: std::process::Command,
+    cancel: CancellationToken,
+) -> Result<PtyProcess> {
+    use std::process::Stdio;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    crate::background_process::suppress_console(&mut command);
+    let mut child = command.spawn().context("spawning piped PTY bridge")?;
+    let stdout = child.stdout.take().context("opening bridge stdout")?;
+    let stderr = child.stderr.take().context("opening bridge stderr")?;
+    let child = Arc::new(Mutex::new(child));
+
+    let (output_tx, output_rx) = mpsc::unbounded_channel();
+    for mut reader in [Box::new(stdout) as Box<dyn Read + Send>, Box::new(stderr)] {
+        let output_tx = output_tx.clone();
+        std::thread::spawn(move || {
+            let mut buffer = vec![0; 16 * 1024];
+            loop {
+                match reader.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => {
+                        if output_tx.send(buffer[..read].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+    drop(output_tx);
+
+    let (exit_tx, exit_rx) = oneshot::channel();
+    std::thread::spawn(move || {
+        let result = loop {
+            let mut child = child.lock().unwrap();
+            if cancel.is_cancelled() {
+                let _ = child.kill();
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status.code().unwrap_or(1) as u32),
+                Ok(None) => {}
+                Err(error) => break Err(error.to_string()),
+            }
+            drop(child);
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let _ = exit_tx.send(result);
+    });
+
+    Ok(PtyProcess { output_rx, exit_rx })
+}
+
 pub fn spawn(
     command: CommandBuilder,
     rows: u16,

@@ -74,6 +74,12 @@ pub struct CompactionDraft {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ThreadHistoryMessage {
     pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_message_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_platform: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sender_username: Option<String>,
     pub role: String,
     pub text: String,
     pub timestamp: Option<String>,
@@ -82,7 +88,12 @@ pub struct ThreadHistoryMessage {
     pub tool_calls: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pretty: Option<PrettyToolCall>,
+    pub forkable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fork_block_reason: Option<String>,
 }
+
+const FORK_BACKGROUND_TASKS_KEY: &str = "fork_background_tasks";
 
 // ── MemoryStore ───────────────────────────────────────────────────────────────
 
@@ -148,6 +159,66 @@ fn thread_lock(key: String) -> Arc<tokio::sync::Mutex<()>> {
         .entry(key)
         .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
         .clone()
+}
+
+fn is_background_completion(message: &Message) -> bool {
+    matches!(message.role, Role::User)
+        && (message.metadata.as_ref().is_some_and(|metadata| {
+            metadata
+                .get("background_tool_task")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+        }) || message
+            .content
+            .text_content()
+            .starts_with("[Background tool task completed while this run was active]")
+            || message
+                .content
+                .text_content()
+                .starts_with("[Background tool tasks completed while this run was active]"))
+}
+
+fn message_forkability(messages: &[Message], index: usize) -> (bool, Option<String>) {
+    let Some(message) = messages.get(index) else {
+        return (false, Some("message_not_found".to_string()));
+    };
+    if !matches!(message.role, Role::Assistant)
+        || message.content.text_content().trim().is_empty()
+        || message
+            .tool_calls
+            .as_ref()
+            .is_some_and(|calls| !calls.is_empty())
+    {
+        return (false, Some("not_final_assistant_output".to_string()));
+    }
+    if let Some(count) = message
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get(FORK_BACKGROUND_TASKS_KEY))
+        .and_then(serde_json::Value::as_u64)
+    {
+        return if count == 0 {
+            (true, None)
+        } else {
+            (false, Some("background_tasks_pending".to_string()))
+        };
+    }
+
+    // Legacy histories predate the exact marker. A persisted background
+    // completion before the next user turn/final response proves that this
+    // output was not a stable branch boundary; otherwise preserve backwards
+    // compatibility and allow the structurally-final output.
+    for following in messages.iter().skip(index + 1) {
+        if is_background_completion(following) {
+            return (false, Some("legacy_background_task_completion".to_string()));
+        }
+        if matches!(following.role, Role::Assistant)
+            || (matches!(following.role, Role::User) && !is_background_completion(following))
+        {
+            break;
+        }
+    }
+    (true, None)
 }
 
 // ── Path helpers ──────────────────────────────────────────────────────────────
@@ -603,11 +674,15 @@ impl MemoryStore {
     pub async fn thread_history(&self, thread_id: &str) -> Vec<ThreadHistoryMessage> {
         let mut tool_calls =
             std::collections::HashMap::<String, (String, serde_json::Value)>::new();
-        Self::read_short_term(&self.short_term_path(thread_id))
-            .await
+        let messages = Self::read_short_term(&self.short_term_path(thread_id)).await;
+        let forkability = (0..messages.len())
+            .map(|index| message_forkability(&messages, index))
+            .collect::<Vec<_>>();
+        messages
             .into_iter()
-            .filter(|message| !matches!(message.role, Role::System))
-            .map(|message| {
+            .enumerate()
+            .filter(|(_, message)| !matches!(message.role, Role::System))
+            .map(|(index, message)| {
                 if let Some(calls) = &message.tool_calls {
                     for call in calls {
                         let args = serde_json::from_str(&call.function.arguments)
@@ -634,8 +709,15 @@ impl MemoryStore {
                     }),
                     _ => None,
                 };
+                let metadata_string = |key| message.metadata.as_ref()
+                    .and_then(|metadata| metadata.get(key))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
                 ThreadHistoryMessage {
                     id: message.id.0,
+                    source_message_id: metadata_string("message_id"),
+                    source_platform: metadata_string("platform"),
+                    sender_username: metadata_string("sender_username"),
                     role: match message.role {
                         Role::System => "system",
                         Role::User
@@ -679,6 +761,8 @@ impl MemoryStore {
                         .tool_calls
                         .and_then(|calls| serde_json::to_value(calls).ok()),
                     pretty,
+                    forkable: forkability[index].0,
+                    fork_block_reason: forkability[index].1.clone(),
                 }
             })
             .collect()
@@ -712,6 +796,71 @@ impl MemoryStore {
             Err(err) => return Err(AgentError::Io(err.to_string())),
         }
         copy_dir_all(source, target).await
+    }
+
+    /// Copy one stable conversation prefix into a fresh thread. Derived
+    /// summaries and thread state are intentionally discarded because they
+    /// may contain information created after the selected message.
+    pub async fn fork_thread_at(
+        &self,
+        source_thread_id: &str,
+        target_thread_id: &str,
+        message_id: &str,
+    ) -> Result<(), AgentError> {
+        if source_thread_id == target_thread_id {
+            return Err(AgentError::other("cannot fork a thread onto itself"));
+        }
+        let source_lock = thread_lock(self.token_cache_key(source_thread_id));
+        let target_lock = thread_lock(self.token_cache_key(target_thread_id));
+        let (_source_guard, _target_guard) = if source_thread_id <= target_thread_id {
+            (source_lock.lock().await, target_lock.lock().await)
+        } else {
+            let target_guard = target_lock.lock().await;
+            let source_guard = source_lock.lock().await;
+            (source_guard, target_guard)
+        };
+        let messages = Self::read_short_term(&self.short_term_path(source_thread_id)).await;
+        let index = messages
+            .iter()
+            .position(|message| message.id.0 == message_id)
+            .ok_or_else(|| AgentError::other("fork message was not found"))?;
+        let (forkable, reason) = message_forkability(&messages, index);
+        if !forkable {
+            return Err(AgentError::other(format!(
+                "message is not a forkable final output: {}",
+                reason.unwrap_or_else(|| "unknown reason".to_string())
+            )));
+        }
+
+        let source = self.thread_dir(source_thread_id);
+        let target = self.thread_dir(target_thread_id);
+        match tokio::fs::remove_dir_all(&target).await {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(AgentError::Io(err.to_string())),
+        }
+        if tokio::fs::metadata(&source).await.is_ok() {
+            copy_dir_all(source, target.clone()).await?;
+        }
+        Self::write_short_term(&self.short_term_path(target_thread_id), &messages[..=index])
+            .await?;
+        for path in [
+            self.mid_term_dir(target_thread_id),
+            self.long_term_dir(target_thread_id),
+        ] {
+            match tokio::fs::remove_dir_all(path).await {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(AgentError::Io(err.to_string())),
+            }
+        }
+        match tokio::fs::remove_file(self.user_state_path(target_thread_id)).await {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(AgentError::Io(err.to_string())),
+        }
+        remove_thread_caches(&self.token_cache_key(target_thread_id));
+        Ok(())
     }
 
     /// Append new messages from a turn to short-term storage.
@@ -2389,6 +2538,93 @@ mod tests {
         let history = store.thread_history("thread-background").await;
         assert_eq!(history.len(), 2);
         assert!(history.iter().all(|message| message.role == "internal"));
+    }
+
+    #[tokio::test]
+    async fn history_marks_exact_and_legacy_fork_boundaries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = test_store(tmp.path().to_path_buf());
+        let mut exact = Message::assistant("stable answer");
+        exact.metadata = Some(json!({FORK_BACKGROUND_TASKS_KEY: 0}));
+        let mut blocked = Message::assistant("background answer");
+        blocked.metadata = Some(json!({FORK_BACKGROUND_TASKS_KEY: 2}));
+        let legacy = Message::assistant("legacy answer");
+        let completion =
+            Message::user("[Background tool task completed while this run was active]\ndone");
+        store
+            .save_turn(
+                "forkability",
+                vec![
+                    exact,
+                    blocked,
+                    legacy,
+                    completion,
+                    Message::assistant("continued"),
+                ],
+            )
+            .await
+            .unwrap();
+
+        let history = store.thread_history("forkability").await;
+        assert!(history[0].forkable);
+        assert_eq!(
+            history[1].fork_block_reason.as_deref(),
+            Some("background_tasks_pending")
+        );
+        assert_eq!(
+            history[2].fork_block_reason.as_deref(),
+            Some("legacy_background_task_completion")
+        );
+        assert!(history[4].forkable);
+    }
+
+    #[tokio::test]
+    async fn fork_thread_at_keeps_prefix_and_discards_future_state_and_summaries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = test_store(tmp.path().to_path_buf());
+        let mut boundary = Message::assistant("branch here");
+        boundary.metadata = Some(json!({FORK_BACKGROUND_TASKS_KEY: 0}));
+        let boundary_id = boundary.id.0.clone();
+        store
+            .save_turn(
+                "source",
+                vec![
+                    Message::user("first"),
+                    boundary,
+                    Message::user("future"),
+                    Message::assistant("future answer"),
+                ],
+            )
+            .await
+            .unwrap();
+        store
+            .save_user_state("source", &json!({"todos": ["future"]}))
+            .await
+            .unwrap();
+        tokio::fs::create_dir_all(store.mid_term_dir("source"))
+            .await
+            .unwrap();
+        tokio::fs::write(
+            store.mid_term_dir("source").join("future.md"),
+            "future summary",
+        )
+        .await
+        .unwrap();
+
+        store
+            .fork_thread_at("source", "target", &boundary_id)
+            .await
+            .unwrap();
+
+        let target = MemoryStore::read_short_term(&store.short_term_path("target")).await;
+        assert_eq!(target.len(), 2);
+        assert_eq!(target.last().unwrap().content.text_content(), "branch here");
+        assert!(tokio::fs::metadata(store.user_state_path("target"))
+            .await
+            .is_err());
+        assert!(tokio::fs::metadata(store.mid_term_dir("target"))
+            .await
+            .is_err());
     }
 
     #[test]

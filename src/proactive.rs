@@ -7,6 +7,8 @@ use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
+use futures::StreamExt;
+use serde_json::{json, Value};
 use im_feishu::FeishuGateway;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -17,7 +19,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::core::Runtime;
 
 const MAX_TEXT_BYTES: usize = 20_000;
-const MAX_WIRE_BYTES: usize = 128_000;
+const MAX_WIRE_BYTES: usize = 2 * 1024 * 1024;
 const DEDUPE_WINDOW: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,6 +107,8 @@ struct ControlDescriptor {
 #[derive(Debug, Serialize, Deserialize)]
 enum ControlOperation {
     Send(DeliveryRequest),
+    Sessions { session_id: Option<String> },
+    SessionTurn { session_id: String, text: String, request_id: String },
     Status {
         session_id: String,
         idempotency_key: String,
@@ -119,6 +123,8 @@ struct WireRequest {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct WireResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    data: Option<Value>,
     receipt: Option<DeliveryReceipt>,
     error: Option<String>,
 }
@@ -291,6 +297,7 @@ async fn serve_connection(
             rx.await?
         }
         _ => WireResponse {
+            data: None,
             receipt: None,
             error: Some("invalid local control request".into()),
         },
@@ -380,25 +387,41 @@ pub(crate) async fn run_control(
     service: Rc<DeliveryService>,
 ) {
     while let Some(command) = rx.recv().await {
-        let result = match command.operation {
-            ControlOperation::Send(request) => service.send(request).await,
-            ControlOperation::Status {
-                session_id,
-                idempotency_key,
-            } => service.status(&session_id, &idempotency_key),
-        };
-        let response = match result {
-            Ok(receipt) => WireResponse {
-                receipt: Some(receipt),
-                error: None,
-            },
-            Err(error) => WireResponse {
-                receipt: None,
-                error: Some(format!("{error:#}")),
-            },
-        };
-        let _ = command.response.send(response);
+        let service = Rc::clone(&service);
+        tokio::task::spawn_local(async move {
+            let result: Result<Value> = async {
+                match command.operation {
+                    ControlOperation::Send(request) => Ok(serde_json::to_value(service.send(request).await?)?),
+                    ControlOperation::Status { session_id, idempotency_key } =>
+                        Ok(serde_json::to_value(service.status(&session_id, &idempotency_key)?)?),
+                    ControlOperation::Sessions { session_id } => service.sessions(session_id).await,
+                    ControlOperation::SessionTurn { session_id, text, request_id } =>
+                        service.session_turn(session_id, text, request_id).await,
+                }
+            }.await;
+            let response = match result {
+                Ok(data) => WireResponse {
+                    receipt: serde_json::from_value(data.clone()).ok(), data: Some(data), error: None,
+                },
+                Err(error) => WireResponse { receipt: None, data: None, error: Some(format!("{error:#}")) },
+            };
+            let _ = command.response.send(response);
+        });
     }
+}
+
+/// SSH bridge uses the running owner, never a second model/session runtime.
+pub(crate) async fn session_control(data_dir: &Path, session_id: Option<String>, turn: Option<(String, String)>) -> Result<Value> {
+    let operation = match turn {
+        Some((text, request_id)) => ControlOperation::SessionTurn {
+            session_id: session_id.context("missing session ID")?, text, request_id,
+        },
+        None => ControlOperation::Sessions { session_id },
+    };
+    let response = call_control(data_dir, operation).await?
+        .context("start the remote IM Profile instance before opening its sessions")?;
+    if let Some(error) = response.error { bail!("{error}"); }
+    response.data.context("remote runtime needs an upgrade for session access")
 }
 
 pub(crate) struct DeliveryService {
@@ -418,6 +441,120 @@ impl DeliveryService {
             gateways,
             data_dir,
         }
+    }
+
+    async fn sessions(&self, session_id: Option<String>) -> Result<Value> {
+        let sessions = self.runtime.sessions.lock().await;
+        if let Some(id) = session_id {
+            let session = sessions.get(&id).context("session not found in selected profile")?;
+            drop(sessions);
+            Ok(json!({"session": session, "messages": self.runtime.bot.thread_history(&id).await}))
+        } else {
+            Ok(serde_json::to_value(sessions.list())?)
+        }
+    }
+
+    async fn session_turn(&self, session_id: String, text: String, request_id: String) -> Result<Value> {
+        use crate::core::{ChatChannel, ChatRequest, CoreChatEvent};
+        use bot_core::CatEvent;
+        anyhow::ensure!(!text.trim().is_empty() && text.len() <= MAX_TEXT_BYTES, "invalid message length");
+        anyhow::ensure!(uuid::Uuid::parse_str(&request_id).is_ok(), "invalid request ID");
+        let session = self.runtime.sessions.lock().await.get(&session_id)
+            .context("session not found in selected profile")?;
+        let im = session.channel_binding.platform == "feishu" || session.channel_binding.platform.starts_with("feishu:");
+        anyhow::ensure!(im, "select an IM-bound session");
+        anyhow::ensure!(self.gateways.contains_key(&session.channel_binding.platform), "bound IM connector is not running");
+        // Claim before running the model. An uncertain retry must never rerun it.
+        let path = self.data_dir.join("desktop-turns").join(format!("{request_id}.json"));
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        let claim = json!({"session_id":session_id,"text":text,"state":"running"});
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
+        match options.open(&path) {
+            Ok(mut file) => { file.write_all(&serde_json::to_vec(&claim)?)?; file.sync_all()?; }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let previous: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+                anyhow::ensure!(previous["session_id"] == session_id && previous["text"] == text, "request ID belongs to another turn");
+                if previous.get("answers").is_some() && previous["state"] != "complete" {
+                    return self.deliver_turn(&path, previous).await;
+                }
+                return Ok(previous);
+            }
+            Err(error) => return Err(error.into()),
+        }
+        let result: Result<Value> = async {
+            let cancel = remi_agentloop::prelude::CancellationToken::new();
+            let request = ChatRequest::text(&session_id, ChatChannel::Feishu, &text)
+                .with_platform(Some(session.channel_binding.platform.clone())).with_cancel(cancel.clone());
+            let mut stream = Box::pin(Rc::clone(&self.runtime).chat(request));
+            let deadline = tokio::time::sleep(Duration::from_secs(300));
+            tokio::pin!(deadline);
+            let mut finals: Vec<(String, String, bool)> = Vec::new();
+            let mut direct_reply = false;
+            loop {
+                tokio::select! {
+                    _ = &mut deadline => { cancel.cancel(); bail!("remote turn timed out; refresh history before retrying"); }
+                    event = stream.next() => match event {
+                        Some(CoreChatEvent::ResponseCompleted { message_id, text }) => { finals.push((message_id, text, direct_reply)); direct_reply = false; }
+                        Some(CoreChatEvent::Reply(_)) => direct_reply = true,
+                        Some(CoreChatEvent::Bot(CatEvent::ToolApprovalRequested(request))) => {
+                            cancel.cancel();
+                            self.runtime.bot.approval_manager().cancel_request(&request.id).await;
+                            bail!("tool approval required for `{}`; continue this turn in IM", request.tool_name);
+                        }
+                        Some(CoreChatEvent::Bot(CatEvent::UserQuestionRequested(_))) => {
+                            cancel.cancel(); bail!("user input required; continue this turn in IM");
+                        }
+                        Some(CoreChatEvent::Bot(CatEvent::Error(error))) => bail!("{error}"),
+                        Some(CoreChatEvent::Done) | None => break,
+                        _ => {},
+                    }
+                }
+            }
+            drop(stream);
+            anyhow::ensure!(!finals.is_empty(), "turn ended without a final response");
+            let mut ready = claim.clone();
+            ready["answers"] = serde_json::to_value(finals)?;
+            ready["state"] = json!("delivery_pending");
+            write_private_json(&path, &ready)?;
+            self.deliver_turn(&path, ready).await
+
+        }.await;
+        let mut saved = claim;
+        match result {
+            Ok(value) => return Ok(value),
+            Err(error) => { saved["state"] = json!("error"); saved["error"] = json!(format!("{error:#}")); }
+        }
+        write_private_json(&path, &saved)?;
+        Ok(saved)
+    }
+
+    async fn deliver_turn(&self, path: &Path, mut saved: Value) -> Result<Value> {
+        let answers: Vec<(String, String, bool)> = serde_json::from_value(saved["answers"].clone())?;
+        let session_id = saved["session_id"].as_str().context("missing saved session")?.to_string();
+        let request_id = path.file_stem().and_then(|name| name.to_str()).context("invalid turn path")?;
+        let mut receipts = Vec::new();
+        for (message_id, answer, append) in answers {
+            let request = DeliveryRequest {
+                session_id: session_id.clone(), text: answer,
+                idempotency_key: Some(format!("desktop:{request_id}:{message_id}")),
+            };
+            match self.send_inner(request, append).await {
+                Ok(receipt) => receipts.push(receipt),
+                Err(error) => {
+                    saved["state"] = json!("delivery_pending");
+                    saved["error"] = json!(format!("{error:#}"));
+                    write_private_json(path, &saved)?;
+                    return Ok(saved);
+                }
+            }
+        }
+        saved["state"] = json!(if receipts.iter().all(DeliveryReceipt::complete) {"complete"} else {"delivery_pending"});
+        saved["deliveries"] = serde_json::to_value(receipts)?;
+        saved.as_object_mut().unwrap().remove("error");
+        write_private_json(path, &saved)?;
+        Ok(saved)
     }
 
     fn record_path(&self, session_id: &str, key: &str) -> PathBuf {
@@ -446,19 +583,11 @@ impl DeliveryService {
     }
 
     pub(crate) async fn send(&self, request: DeliveryRequest) -> Result<DeliveryReceipt> {
+        self.send_inner(request, true).await
+    }
+    async fn send_inner(&self, request: DeliveryRequest, append: bool) -> Result<DeliveryReceipt> {
         if request.text.trim().is_empty() || request.text.len() > MAX_TEXT_BYTES {
             bail!("message text must be nonempty and at most {MAX_TEXT_BYTES} bytes");
-        }
-        let rendered_card = im_feishu::client::card_content(&request.text);
-        let estimated_body = serde_json::to_vec(&serde_json::json!({
-            "receive_id": "oc_00000000000000000000000000000000",
-            "msg_type": "interactive",
-            "reply_in_thread": true,
-            "content": rendered_card,
-            "uuid": "00000000-0000-0000-0000-000000000000",
-        }))?;
-        if estimated_body.len() > 29_000 {
-            bail!("rendered Feishu card request exceeds 30 KB");
         }
         let key = request
             .idempotency_key
@@ -548,23 +677,11 @@ impl DeliveryService {
             record.receipt.error = None;
             self.save(&record)?;
             let result = tokio::time::timeout(Duration::from_secs(30), async {
-                if let Some(anchor) = target {
-                    gateway
-                        .reply_card_in_thread_with_uuid(
-                            &anchor,
-                            &record.text,
-                            &record.provider_uuid,
-                        )
-                        .await
-                } else {
-                    gateway
-                        .send_card_with_uuid(
-                            &record.channel_id,
-                            &record.text,
-                            &record.provider_uuid,
-                        )
-                        .await
-                }
+                let destination = match target.as_deref() {
+                    Some(anchor) => im_feishu::MessageTarget::Thread(anchor),
+                    None => im_feishu::MessageTarget::Chat(&record.channel_id),
+                };
+                gateway.deliver_markdown(destination, &record.text, &record.provider_uuid).await
             })
             .await;
             match result {
@@ -592,7 +709,7 @@ impl DeliveryService {
                 }
             }
         }
-        self.runtime
+        if append { self.runtime
             .bot
             .append_proactive_assistant_message(
                 &request.session_id,
@@ -605,7 +722,7 @@ impl DeliveryService {
                     .as_deref()
                     .unwrap_or_default(),
             )
-            .await?;
+            .await?; }
         record.receipt.state = "complete".into();
         record.receipt.error = None;
         self.save(&record)?;
@@ -688,6 +805,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_control_addresses_existing_session_without_model_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut rx, _guard) = start_control(dir.path()).await.unwrap();
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let caller = tokio::spawn({
+            let path = dir.path().to_owned();
+            let id = request_id.clone();
+            async move { session_control(&path, Some("im-session".into()), Some(("hello".into(), id))).await }
+        });
+        let command = rx.recv().await.unwrap();
+        match command.operation {
+            ControlOperation::SessionTurn { session_id, text, request_id: id } => {
+                assert_eq!(session_id, "im-session"); assert_eq!(text, "hello"); assert_eq!(id, request_id);
+            }
+            _ => panic!("wrong operation"),
+        }
+        command.response.send(WireResponse { receipt: None, error: None, data: Some(json!({"state":"complete"})) }).unwrap();
+        assert_eq!(caller.await.unwrap().unwrap()["state"], "complete");
+    }
+
+    #[tokio::test]
+    async fn session_access_requires_running_owner_and_preserves_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(session_control(dir.path(), None, None).await.unwrap_err().to_string().contains("start the remote"));
+        let (mut rx, _guard) = start_control(dir.path()).await.unwrap();
+        let caller = tokio::spawn({ let path = dir.path().to_owned(); async move { session_control(&path, Some("other-profile-session".into()), None).await } });
+        let command = rx.recv().await.unwrap();
+        assert!(matches!(command.operation, ControlOperation::Sessions { session_id: Some(_) }));
+        command.response.send(WireResponse { receipt: None, data: None, error: Some("session not found in selected profile".into()) }).unwrap();
+        assert!(caller.await.unwrap().unwrap_err().to_string().contains("selected profile"));
+    }
+
+    #[tokio::test]
     async fn authenticated_control_round_trips_status() {
         let dir = tempfile::tempdir().unwrap();
         let (mut rx, _guard) = start_control(dir.path()).await.unwrap();
@@ -700,6 +850,7 @@ mod tests {
         command
             .response
             .send(WireResponse {
+                data: Some(json!({"state":"complete"})),
                 receipt: Some(DeliveryReceipt {
                     session_id: "s".into(),
                     delivery_id: "d".into(),

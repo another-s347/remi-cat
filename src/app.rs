@@ -9,7 +9,7 @@ use crate::channel::cli::{process_cli_message, process_prompt_message};
 #[cfg(test)]
 pub(crate) use crate::channel::feishu::{
     feishu_session_channel_id, feishu_topic_channel_id, format_context_compaction_line,
-    format_feishu_tool_line, should_ignore_unaddressed_topic_start,
+    format_feishu_tool_line, should_ignore_group_message,
 };
 use crate::channel::Channel;
 use crate::cli::MessageCommand;
@@ -162,7 +162,13 @@ pub(crate) async fn run() -> anyhow::Result<()> {
     let command = parsed.command;
     let tui_mode = matches!(&command, AppCommand::Run(cli) if cli.tui);
     let acp_agent_mode = matches!(&command, AppCommand::Acp(AcpCommand::Agent));
-    let a2a_stdio_mode = matches!(&command, AppCommand::A2a(crate::cli::A2aCommand::Stdio));
+    let a2a_stdio_mode = matches!(&command, AppCommand::A2a(crate::cli::A2aCommand::Stdio { .. }));
+    let a2a_workspace = match &command {
+        AppCommand::A2a(crate::cli::A2aCommand::Stdio { workspace: Some(path) }) => {
+            Some(validate_a2a_workspace(path)?)
+        }
+        _ => None,
+    };
     let explicit_runtime_config = std::env::var_os("REMI_RUNTIME_CONFIG").map(PathBuf::from);
     let explicit_data_dir = if tui_mode {
         None
@@ -400,7 +406,7 @@ pub(crate) async fn run() -> anyhow::Result<()> {
             return Ok(());
         }
         AppCommand::Profile(_) => unreachable!(),
-        AppCommand::A2a(crate::cli::A2aCommand::Stdio) => {
+        AppCommand::A2a(crate::cli::A2aCommand::Stdio { .. }) => {
             unsafe { std::env::set_var("REMI_DATA_DIR", &data_dir) };
             apply_runtime_env_defaults(&mut data_dir, false);
             if !matches!(
@@ -617,21 +623,21 @@ pub(crate) async fn run() -> anyhow::Result<()> {
     install_embedded_agent_profiles(&selected_profile.agents_dir)?;
     std::fs::create_dir_all(&selected_profile.workflows_dir)?;
 
-    if matches!(&command, AppCommand::A2a(crate::cli::A2aCommand::Stdio)) {
+    if a2a_stdio_mode {
         let profile_hub_clients =
             load_profile_hub_clients(&selected_profile.runtime_config, &data_dir)?;
         let root_agent_id =
             std::env::var("REMI_AGENT_ID").unwrap_or_else(|_| "default".to_string());
-        let workspace = selected_profile
-            .workspace
-            .clone()
-            .unwrap_or(std::env::current_dir().context("resolving A2A workspace")?);
+        let workspace = match a2a_workspace.or_else(|| selected_profile.workspace.clone()) {
+            Some(path) => path,
+            None => std::env::current_dir().context("resolving A2A workspace")?,
+        };
         let (credentials, application_secret_store) = {
             let store = secret_store.lock().await;
             (store.entries()?, store.clone())
         };
         let mut builder = crate::application::ApplicationBuilder::new(data_dir.clone())
-            .profile(&selected_profile.manifest)
+            .resolved_profile(&selected_profile)
             .workspace(workspace)
             .credentials(credentials)
             .secret_store(application_secret_store)
@@ -976,10 +982,19 @@ fn resolve_profile_selector(selector: &str, data_root: &Path) -> anyhow::Result<
     InstanceProfile::from_label_in_data_root(selector, data_root)
 }
 
-fn resolve_profile_registry_root() -> PathBuf {
+pub(crate) fn resolve_profile_registry_root() -> PathBuf {
     std::env::var_os("REMI_PROFILE_REGISTRY_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(profile_registry_home_dir)
+}
+
+fn validate_a2a_workspace(path: &Path) -> anyhow::Result<PathBuf> {
+    anyhow::ensure!(path.is_absolute(), "A2A workspace must be an absolute path");
+    let path = path.canonicalize()
+        .with_context(|| format!("resolving A2A workspace {}", path.display()))?;
+    std::fs::read_dir(&path)
+        .with_context(|| format!("opening A2A workspace {}", path.display()))?;
+    Ok(path)
 }
 
 fn looks_like_profile_path(value: &str) -> bool {
@@ -1185,7 +1200,7 @@ mod cli_tests {
         parse_command, parse_global_args, parse_goal_max_rounds, parse_release_version,
         parse_workflow_start_options, prefix_short_config_entry, redact_known_secrets,
         resolve_instance_profile, resolve_profile_registry_root,
-        should_ignore_unaddressed_topic_start, try_parse_cli_args, update_available, AcpCommand,
+        should_ignore_group_message, try_parse_cli_args, update_available, AcpCommand,
         AppCommand, CliConfig, CodexCommand, FeedbackCommand, FeishuCommand, FeishuDoctorStatus,
         HooksCommand, ProfileCommand, TelemetryCommand, UpdateCommand,
     };
@@ -1792,7 +1807,12 @@ mod cli_tests {
         ));
         assert!(matches!(
             parse_command(&args(&["a2a", "stdio"])).unwrap(),
-            AppCommand::A2a(crate::cli::A2aCommand::Stdio)
+            AppCommand::A2a(crate::cli::A2aCommand::Stdio { workspace: None })
+        ));
+        assert!(matches!(
+            parse_command(&args(&["a2a", "stdio", "--workspace", "/tmp/remote project"])).unwrap(),
+            AppCommand::A2a(crate::cli::A2aCommand::Stdio { workspace: Some(path) })
+                if path == std::path::Path::new("/tmp/remote project")
         ));
         assert!(matches!(
             parse_command(&args(&["profile", "agent", "list", "dev"])).unwrap(),
@@ -2406,7 +2426,7 @@ mod cli_tests {
             "prompt",
             "--wait-background-tasks",
             "--permissions",
-            "medium",
+            "smart",
             "--session",
             "s1",
             "hello",
@@ -2416,7 +2436,7 @@ mod cli_tests {
             panic!("expected run command");
         };
         assert!(config.wait_background_tasks);
-        assert_eq!(config.permissions.as_deref(), Some("medium"));
+        assert_eq!(config.permissions.as_deref(), Some("smart"));
         assert_eq!(config.channel_id, "s1");
         assert_eq!(config.once.as_deref(), Some("hello"));
     }
@@ -2434,6 +2454,7 @@ mod cli_tests {
             documents: Vec::new(),
             parent_id: None,
             thread_id: Some("omt_topic".to_string()),
+            is_merge_forward: false,
             at_bot: true,
             mentions: Vec::new(),
         };
@@ -2461,6 +2482,7 @@ mod cli_tests {
             documents: Vec::new(),
             parent_id: Some("om_parent".to_string()),
             thread_id: None,
+            is_merge_forward: false,
             at_bot: true,
             mentions: Vec::new(),
         };
@@ -2480,11 +2502,12 @@ mod cli_tests {
             documents: Vec::new(),
             parent_id: None,
             thread_id: Some("omt_topic".to_string()),
+            is_merge_forward: false,
             at_bot: false,
             mentions: Vec::new(),
         };
-        assert!(should_ignore_unaddressed_topic_start(&msg, false));
-        assert!(!should_ignore_unaddressed_topic_start(&msg, true));
+        assert!(should_ignore_group_message(&msg, false));
+        assert!(!should_ignore_group_message(&msg, true));
     }
 
     #[test]
@@ -2500,14 +2523,15 @@ mod cli_tests {
             documents: Vec::new(),
             parent_id: None,
             thread_id: Some("omt_topic".to_string()),
+            is_merge_forward: false,
             at_bot: true,
             mentions: Vec::new(),
         };
-        assert!(!should_ignore_unaddressed_topic_start(&msg, false));
+        assert!(!should_ignore_group_message(&msg, false));
     }
 
     #[test]
-    fn unaddressed_non_topic_group_keeps_existing_behavior() {
+    fn unaddressed_non_topic_group_is_ignored_even_with_a_session() {
         let msg = FeishuMessage {
             message_id: "om_msg".to_string(),
             sender_user_id: "ou_user".to_string(),
@@ -2519,10 +2543,12 @@ mod cli_tests {
             documents: Vec::new(),
             parent_id: None,
             thread_id: None,
+            is_merge_forward: false,
             at_bot: false,
             mentions: Vec::new(),
         };
-        assert!(!should_ignore_unaddressed_topic_start(&msg, false));
+        assert!(should_ignore_group_message(&msg, false));
+        assert!(should_ignore_group_message(&msg, true));
     }
 
     #[test]
@@ -2649,9 +2675,12 @@ exit 1
         let path =
             std::env::temp_dir().join(format!("remi-cat-{name}-{}.sh", uuid::Uuid::new_v4()));
         fs::write(&path, body).unwrap();
-        let mut perms = fs::metadata(&path).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&path, perms).unwrap();
+        #[cfg(unix)]
+        {
+            let mut perms = fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&path, perms).unwrap();
+        }
         path
     }
 }

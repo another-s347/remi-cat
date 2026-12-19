@@ -177,6 +177,7 @@ impl A2aDelegateClient {
         agent_id: &str,
         sub_session_id: &str,
         parent_thread_id: &str,
+        model_profile_id: Option<&str>,
         task: String,
         cancel: CancellationToken,
         mut emit: F,
@@ -202,6 +203,7 @@ impl A2aDelegateClient {
                         "agentId": agent_id,
                         "subSessionId": sub_session_id,
                         "parentThreadId": parent_thread_id,
+                        "modelProfileId": model_profile_id,
                     }),
                 )])),
                 extensions: Some(vec![
@@ -640,6 +642,7 @@ mod tests {
                 "explorer",
                 "subagent:explorer:memory",
                 "parent-thread",
+                Some("mimo-v2.5"),
                 "inspect".to_string(),
                 CancellationToken::new(),
                 move |event| {
@@ -661,9 +664,11 @@ mod tests {
             Some("inspect")
         );
         let request = request.lock().unwrap();
-        let invocation =
-            &request.as_ref().unwrap().message.metadata.as_ref().unwrap()[INVOCATION_EXTENSION];
-        assert!(invocation.get("modelProfileId").is_none());
+        let metadata = request.as_ref().unwrap().message.metadata.as_ref().unwrap();
+        assert_eq!(
+            metadata[INVOCATION_EXTENSION]["modelProfileId"],
+            "mimo-v2.5"
+        );
     }
 
     #[tokio::test]
@@ -732,6 +737,7 @@ mod tests {
                 "explorer",
                 "subagent:explorer:e2e",
                 "parent-thread",
+                None,
                 "inspect".to_string(),
                 CancellationToken::new(),
                 move |event| {

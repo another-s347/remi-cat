@@ -18,6 +18,7 @@ bin-dir = "{ name }/{ bin }{ binary-ext }"
 [workspace]
 members = [
     ".",
+    "vendor/remi-agentloop-model",
     "crates/im-feishu",
     "crates/output-protocol",
     "crates/user-store",
@@ -115,3 +116,6 @@ keyring = { version = "3.6.3", default-features = false, features = ["windows-na
 [dev-dependencies]
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
+
+[patch."https://github.com/another-s347/remi-agentloop.git"]
+remi-agentloop-model = { path = "vendor/remi-agentloop-model" }

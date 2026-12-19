@@ -152,6 +152,7 @@ impl DockerSandboxConfig {
 
 pub trait Sandbox: Send + Sync {
     fn kind(&self) -> &'static str;
+    fn for_workspace(&self, _root: &Path) -> Option<Arc<dyn Sandbox>> { None }
     fn workspace_root_label(&self) -> String;
     fn read<'a>(&'a self, path: &'a str) -> SandboxFuture<'a, Vec<u8>>;
     fn metadata<'a>(&'a self, path: &'a str) -> SandboxFuture<'a, SandboxMetadata>;
@@ -184,6 +185,21 @@ pub trait Sandbox: Send + Sync {
     ) -> SandboxFuture<'a, SandboxPtyProcess>;
 }
 
+pub(crate) fn execution_metadata(metadata: Option<&serde_json::Value>) -> Option<&serde_json::Value> {
+    metadata?.get("host_context")?.get("desktopExecution")
+}
+
+pub(crate) fn for_execution(
+    default: &Arc<dyn Sandbox>,
+    metadata: Option<&serde_json::Value>,
+) -> Arc<dyn Sandbox> {
+    execution_metadata(metadata)
+        .and_then(|scope| scope["workspace"].as_str())
+        .map(Path::new)
+        .and_then(|root| default.for_workspace(root))
+        .unwrap_or_else(|| Arc::clone(default))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxMetadata {
     pub len: u64,
@@ -214,6 +230,7 @@ pub enum ReplaceResult {
 #[derive(Debug, Clone)]
 pub struct NoSandbox {
     root: PathBuf,
+    workspaces: Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, Arc<NoSandbox>>>>,
     sessions: Arc<Mutex<std::collections::HashMap<String, Arc<Mutex<BashSession>>>>>,
     tasks: BashTaskRegistry,
 }
@@ -222,6 +239,7 @@ impl NoSandbox {
     pub fn new(root: PathBuf) -> Self {
         Self {
             root,
+            workspaces: Default::default(),
             sessions: Arc::new(Mutex::new(std::collections::HashMap::new())),
             tasks: BashTaskRegistry::new(),
         }
@@ -269,6 +287,16 @@ impl NoSandbox {
 impl Sandbox for NoSandbox {
     fn kind(&self) -> &'static str {
         "no_sandbox"
+    }
+
+    fn for_workspace(&self, root: &Path) -> Option<Arc<dyn Sandbox>> {
+        if self.root == root {
+            return Some(Arc::new(self.clone()));
+        }
+        let mut workspaces = self.workspaces.lock().unwrap();
+        Some(workspaces.entry(root.to_path_buf())
+            .or_insert_with(|| Arc::new(NoSandbox::new(root.to_path_buf())))
+            .clone())
     }
 
     fn workspace_root_label(&self) -> String {
@@ -414,10 +442,25 @@ impl Sandbox for NoSandbox {
                 .await
                 .context("creating sandbox root")?;
             let shell = user_shell();
+            #[cfg(windows)]
+            {
+                let mut cmd = std::process::Command::new(&shell);
+                cmd.args(shell_command_args(&shell, command));
+                cmd.current_dir(&self.root);
+                cmd.env("TERM", "xterm-256color");
+                cmd.env("LINES", rows.to_string());
+                cmd.env("COLUMNS", cols.to_string());
+                return pty::spawn_piped(cmd, cancel);
+            }
+            #[cfg(not(windows))]
             let mut cmd = portable_pty::CommandBuilder::new(&shell);
+            #[cfg(not(windows))]
             cmd.args(shell_command_args(&shell, command));
+            #[cfg(not(windows))]
             cmd.cwd(&self.root);
+            #[cfg(not(windows))]
             cmd.env("TERM", "xterm-256color");
+            #[cfg(not(windows))]
             pty::spawn(cmd, rows, cols, cancel)
         })
     }
@@ -441,7 +484,7 @@ impl DockerSandbox {
 
     async fn ensure_running(&self) -> Result<()> {
         let host_dir = absolute_existing_dir(&self.config.host_dir).await?;
-        let status = Command::new("docker")
+        let status = crate::background_process::tokio_command("docker")
             .args([
                 "inspect",
                 "-f",
@@ -455,7 +498,7 @@ impl DockerSandbox {
                 if String::from_utf8_lossy(&output.stdout).trim() == "true" {
                     return Ok(());
                 }
-                let start = Command::new("docker")
+                let start = crate::background_process::tokio_command("docker")
                     .args(["start", &self.config.container_name])
                     .output()
                     .await
@@ -472,7 +515,7 @@ impl DockerSandbox {
         }
 
         let mount = format!("{}:{}", host_dir.display(), self.config.container_dir);
-        let mut run_cmd = Command::new("docker");
+        let mut run_cmd = crate::background_process::tokio_command("docker");
         run_cmd.args(["run", "-d", "--name", &self.config.container_name]);
         if let Some(user) = self.config.user.as_deref() {
             run_cmd.args(["-u", user]);

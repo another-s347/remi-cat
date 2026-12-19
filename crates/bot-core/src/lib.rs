@@ -6,7 +6,6 @@
 //! CatBot
 //!   └── CatAgent<AgentLoop<OpenAIClient>>
 //!         ├── local_tools: search / skill__get
-//!         ├── local_tools: todo__add / todo__list / todo__complete / todo__update / todo__remove
 //!         └── local_tools: memory__get_detail
 //!   └── MemoryStore  (shared via Arc)
 //!         ├── .remi-cat/Agent.md + Soul.md  (injected as System messages every turn)
@@ -19,9 +18,10 @@ mod a2a_delegate;
 pub mod acp;
 pub mod agent;
 pub mod approval;
+pub mod background_process;
+pub mod desktop_html_skill;
 pub mod chatgpt;
 pub mod decision_model;
-pub mod desktop_html_skill;
 pub mod events;
 pub mod goal;
 pub mod hooks;
@@ -31,6 +31,7 @@ pub mod memory;
 pub mod model;
 pub mod model_profile;
 pub mod model_usage;
+pub mod local_trace;
 pub mod profile;
 pub mod remi_skill;
 pub mod runtime;
@@ -42,6 +43,7 @@ pub mod supervisor;
 pub mod supervisor_workflow;
 pub mod todo;
 pub mod token_usage;
+pub mod usage;
 pub mod tool;
 pub mod tool_pretty;
 pub mod tool_tasks;

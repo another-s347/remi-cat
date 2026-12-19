@@ -1484,42 +1484,17 @@ pub(super) struct ApprovalOption {
     pub(super) decision: ToolApprovalDecision,
 }
 
-pub(super) fn approval_options() -> [ApprovalOption; 5] {
-    [
-        ApprovalOption {
-            label: "Yes, proceed",
-            key: "y",
-            decision: ToolApprovalDecision::AllowOnce,
-        },
-        ApprovalOption {
-            label: "Always allow same command in this session",
-            key: "s/p",
-            decision: ToolApprovalDecision::AllowSameCommandSession,
-        },
-        ApprovalOption {
-            label: "Always allow this risk level in this session (low/medium)",
-            key: "m",
-            decision: ToolApprovalDecision::AllowRiskLevelSession,
-        },
-        ApprovalOption {
-            label: "No, and tell Remi what to do differently",
-            key: "esc",
-            decision: ToolApprovalDecision::Deny,
-        },
-        ApprovalOption {
-            label: "Always allow this exact command (saved for this session)",
-            key: "a",
-            decision: ToolApprovalDecision::AlwaysAllowSameCommand,
-        },
-    ]
-}
-
-pub(super) fn approval_options_len(request: &bot_core::ToolApprovalRequest) -> usize {
-    approval_options().into_iter().filter(|option| request.supports_decision(option.decision)).count()
-}
-
-pub(super) fn approval_option(request: &bot_core::ToolApprovalRequest, index: usize) -> Option<ApprovalOption> {
-    approval_options().into_iter().filter(|option| request.supports_decision(option.decision)).nth(index)
+pub(super) fn approval_options(
+    request: &bot_core::ToolApprovalRequest,
+) -> impl Iterator<Item = ApprovalOption> + '_ {
+    request.supported_decisions().map(|decision| {
+        let (label, key) = match decision {
+            ToolApprovalDecision::Deny => ("Deny", "n/esc"),
+            ToolApprovalDecision::AllowOnce => ("Allow once", "y"),
+            ToolApprovalDecision::AllowSimilarSession => ("Allow similar commands in this session", "s"),
+        };
+        ApprovalOption { label, key, decision }
+    })
 }
 
 pub(super) fn approval_cell(
@@ -1580,13 +1555,11 @@ pub(super) fn approval_cell(
         ));
     }
     lines.push(String::new());
-    for (index, (shortcut, option)) in approval_options().into_iter().enumerate()
-        .filter(|(_, option)| request.supports_decision(option.decision)).enumerate()
-    {
+    for (index, option) in approval_options(request).enumerate() {
         let marker = if index == selected { "›" } else { " " };
         lines.push(format!(
             "{marker} {}. {} ({})",
-            shortcut + 1,
+            index + 1,
             option.label,
             option.key
         ));

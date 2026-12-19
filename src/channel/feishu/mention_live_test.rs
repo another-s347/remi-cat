@@ -107,7 +107,7 @@ async fn run_live_mention() -> anyhow::Result<()> {
         root.join("literal.json"),
         serde_json::to_vec(&serde_json::json!({"message_id":literal_id}))?,
     )?;
-    let fallback = super::mentions::card_mentions_for_text(&format!(
+    let fallback = im_feishu::client::card_mentions_for_text(&format!(
         "<at id={sender_id}></at> {marker}_TEXT_FALLBACK"
     ));
     let fallback_id = gateway

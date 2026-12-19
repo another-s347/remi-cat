@@ -81,7 +81,7 @@ async fn canonical_root(root: &Path) -> Result<PathBuf> {
 }
 
 pub(super) fn current_host_user_spec() -> Option<String> {
-    let uid = std::process::Command::new("id")
+    let uid = crate::background_process::std_command("id")
         .arg("-u")
         .output()
         .ok()
@@ -89,7 +89,7 @@ pub(super) fn current_host_user_spec() -> Option<String> {
         .and_then(|output| String::from_utf8(output.stdout).ok())
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())?;
-    let gid = std::process::Command::new("id")
+    let gid = crate::background_process::std_command("id")
         .arg("-g")
         .output()
         .ok()

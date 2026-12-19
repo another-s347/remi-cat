@@ -111,14 +111,6 @@ pub(crate) fn run_doctor(profile: &InstanceProfile, data_dir: &Path) -> anyhow::
                 "vision_model_profile: {}",
                 agent.models.vision.as_deref().unwrap_or("reserved/unset")
             );
-            println!(
-                "tool_todo: {}",
-                if has_todo_tools(&agent.tools) {
-                    "enabled"
-                } else {
-                    "missing"
-                }
-            );
         }
     }
     Ok(())
@@ -569,42 +561,6 @@ fn local_binary_status(bin: &str) -> LocalBinaryStatus {
     }
 }
 
-fn has_all_tools(tools: &[String], required: &[&str]) -> bool {
-    required
-        .iter()
-        .all(|required| tools.iter().any(|tool| tool == required))
-}
-
-fn has_todo_tools(tools: &[String]) -> bool {
-    tools.iter().any(|tool| tool == "todo")
-        || has_all_tools(
-            tools,
-            &[
-                "todo__add",
-                "todo__list",
-                "todo__complete",
-                "todo__update",
-                "todo__remove",
-            ],
-        )
-}
-
-#[test]
-fn todo_detection_supports_compact_and_complete_legacy_interfaces() {
-    assert!(has_todo_tools(&["todo".into()]));
-    let legacy = [
-        "todo__add",
-        "todo__list",
-        "todo__complete",
-        "todo__update",
-        "todo__remove",
-    ]
-    .map(str::to_owned);
-    assert!(has_todo_tools(&legacy));
-    assert!(!has_todo_tools(&legacy[..4]));
-    assert!(!has_todo_tools(&[]));
-}
-
 pub(crate) fn sandbox_doctor_report(data_dir: &Path, setup_state: &SetupState) -> String {
     let config = match setup_state {
         SetupState::Initialized { config, .. } => config.clone(),
@@ -954,17 +910,9 @@ fn shell_quote(value: &str) -> String {
 }
 
 pub(crate) fn command_doctor_report(runtime: &Runtime) -> String {
-    let tools = runtime
-        .bot
-        .tool_list()
-        .into_iter()
-        .map(|(name, _)| name)
-        .collect::<Vec<_>>();
-    let todo_enabled = has_todo_tools(&tools);
     format!(
-        "**remi-cat doctor**\n\n```text\nroot_agent_id: {}\ntool_todo: {}\n```",
+        "**remi-cat doctor**\n\n```text\nroot_agent_id: {}\n```",
         runtime.root_agent_id,
-        if todo_enabled { "enabled" } else { "missing" },
     )
 }
 

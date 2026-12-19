@@ -76,6 +76,19 @@ impl PrettyToolCall {
 
 pub fn tool_success(result: &str) -> bool {
     let trimmed = result.trim();
+    // PTY bash appends its authoritative exit status after the final screen.
+    if let Some(last) = trimmed.lines().next_back() {
+        if let Some(status) = last.strip_suffix(']') {
+            if status.starts_with("[PTY timed out; exit code ") {
+                return false;
+            }
+            if let Some(code) = status.strip_prefix("[PTY exited with code ") {
+                if let Ok(code) = code.parse::<i32>() {
+                    return code == 0;
+                }
+            }
+        }
+    }
     if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
         if value.get("success").and_then(Value::as_bool) == Some(false) {
             return false;
@@ -225,6 +238,9 @@ fn describe_started(name: &str, args: &Value) -> (String, String) {
             "调用 Codex 子会话".to_string(),
             "等待 Codex 回复".to_string(),
         ),
+        "agent__discover" => ("查找 Agent 或会话".into(), "正在查找".into()),
+        "agent__inspect" => ("查看 Agent 或会话".into(), "正在读取".into()),
+        "agent__chat" => ("与 Agent 对话".into(), "等待回复".into()),
         value if value.starts_with("agent__") => {
             let agent = value.strip_prefix("agent__").unwrap_or(value);
             (format!("调用 agent {agent}"), "等待子会话回复".to_string())
@@ -300,6 +316,7 @@ fn describe_completed(name: &str, args: &Value, result: &str, success: bool) -> 
         "ssh" => ssh_summary(args, result),
         "manage_yourself" => remi_command_summary(args, result),
         "codex" => acp_chat_summary(result).unwrap_or_else(|| "Codex 子会话已完成".to_string()),
+        "agent__discover" | "agent__inspect" => "查询完成".into(),
         value if value.starts_with("agent__") => "子会话已完成".to_string(),
         _ => structured_result_summary(result).unwrap_or(started),
     };
@@ -949,6 +966,9 @@ mod tests {
         assert!(!tool_success(r#"{"success":false,"message":"failed"}"#));
         assert!(!tool_success(r#"{"error":"permission denied"}"#));
         assert!(tool_success("ok"));
+        assert!(tool_success("built\n\n[PTY exited with code 0]"));
+        assert!(!tool_success("failed\n\n[PTY exited with code 2]"));
+        assert!(!tool_success("[PTY timed out; exit code 0]"));
     }
 
     #[test]

@@ -88,6 +88,19 @@ Restart the runtime to apply the change. For a named profile, pass
 [Search API](https://api-docs.deepseek.com/guides/search/), so it works
 with any chat model. Search calls are billed separately by DeepSeek.
 
+### Tool approvals
+
+Use `/permissions status` to see the current session policy. In the default
+`/permissions smart` mode you can deny a request, allow it once, or approve
+similar commands for this session when the runtime has verified the request.
+`/permissions strict` asks about each risky operation. Both modes allow safe
+operations automatically.
+
+The runtime checks the tool, target, workspace and other execution context
+before comparing a new operation with an explicit approval. Only approvals
+from the current session are used. Restarting clears these examples. Legacy
+grants based on risk level or saved commands no longer authorize operations.
+
 ## Run
 
 Start the terminal UI (async background-tool handling is enabled by default):

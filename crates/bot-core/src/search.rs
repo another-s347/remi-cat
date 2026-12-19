@@ -12,9 +12,8 @@ use crate::skill::SkillStore;
 
 mod web;
 
-pub(crate) use web::web_search_setup_error;
-use web::{search_web, WebSearchResult};
-pub use web::{WebSearchBackend, BACKEND_ENV as WEB_SEARCH_BACKEND_ENV};
+use web::WebSearchResult;
+pub use web::{WebSearch, WebSearchBackend, BACKEND_ENV as WEB_SEARCH_BACKEND_ENV};
 
 const DEFAULT_LIMIT: usize = 8;
 const MAX_LIMIT: usize = 20;
@@ -72,6 +71,7 @@ impl SearchScope {
 }
 
 pub struct SearchTool<S> {
+    pub web_search: WebSearch,
     pub skill_store: Arc<S>,
     pub memory_store: Arc<MemoryStore>,
     pub agent_id: String,
@@ -188,10 +188,19 @@ impl<S: SkillStore + 'static> Tool for SearchTool<S> {
                     "resource_root_path": skill.resource_root_path,
                 }));
             }
+            for notice in self.skill_store.search_notices(&query, ctx.clone()).await?.into_iter().take(limit) {
+                results.push(json!({
+                    "scope": "skills",
+                    "kind": "availability",
+                    "name": notice.name,
+                    "source": notice.source,
+                    "status": notice.status,
+                }));
+            }
         }
 
         if scope.includes_web() {
-            match search_web(&query, limit).await {
+            match self.web_search.search(&query, limit).await {
                 Ok(web_results) => results.extend(web_results.into_iter().map(|item| {
                     json!({
                         "scope": "web",
@@ -221,11 +230,13 @@ impl<S: SkillStore + 'static> Tool for SearchTool<S> {
 
 /// Legacy web search entry point with a text response.
 #[derive(Default)]
-pub struct WebSearchTool;
+pub struct WebSearchTool {
+    pub(crate) search: WebSearch,
+}
 
 impl WebSearchTool {
     pub fn new() -> Self {
-        Self
+        Self::default()
     }
 }
 
@@ -256,10 +267,8 @@ impl Tool for WebSearchTool {
         _resume: Option<ResumePayload>,
         _ctx: ToolContext,
     ) -> Result<ToolResult<impl Stream<Item = ToolOutput> + 'static>, AgentError> {
-        let backend =
-            web::configured_backend().map_err(|err| AgentError::tool("web_search", err))?;
-        let api_key = backend
-            .api_key()
+        let (backend, api_key) = self.search
+            .connection()
             .map_err(|err| AgentError::tool("web_search", err))?;
         let query = arguments["query"]
             .as_str()
@@ -412,7 +421,7 @@ mod tests {
         let inner = BuiltinSkillStore::new(FileSkillStore::with_roots([]), [])
             .with_providers(vec![Arc::new(ScopedProvider)]);
         let store = Arc::new(BuiltinSkillStore::new(inner, []));
-        let search = SearchTool { skill_store: store.clone(),
+        let search = SearchTool { web_search: super::WebSearch::default(), skill_store: store.clone(),
             memory_store: memory_store(root.path().into()), agent_id: "default".into() };
         let get = SkillGetTool { store };
         for revision in ["old", "new"] {
@@ -445,6 +454,7 @@ mod tests {
             .await
             .unwrap();
         let tool = SearchTool {
+            web_search: super::WebSearch::default(),
             skill_store: skill_store(),
             memory_store: memory,
             agent_id: "default".to_string(),
@@ -478,6 +488,7 @@ mod tests {
             .await
             .unwrap();
         let tool = SearchTool {
+            web_search: super::WebSearch::default(),
             skill_store: skill_store(),
             memory_store: memory,
             agent_id: "default".to_string(),
@@ -522,6 +533,7 @@ mod tests {
             .await
             .unwrap();
         let tool = SearchTool {
+            web_search: super::WebSearch::default(),
             skill_store: skill_store(),
             memory_store: memory,
             agent_id: "default".to_string(),
@@ -557,6 +569,7 @@ mod tests {
     async fn invalid_scope_returns_clear_error() {
         let tmp = tempfile::tempdir().unwrap();
         let tool = SearchTool {
+            web_search: super::WebSearch::default(),
             skill_store: skill_store(),
             memory_store: memory_store(tmp.path().to_path_buf()),
             agent_id: "default".to_string(),

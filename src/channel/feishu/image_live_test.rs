@@ -24,14 +24,14 @@ async fn live_image_download_model_readback_and_native_reply() -> anyhow::Result
             content: bytes.clone(), file_type: String::new(),
         }).await?;
         let parent = gateway.fetch_parent_content(&sent.message_id).await?.expect("sent image exists");
-        assert_eq!(parent.images, vec![sent.file_key.clone()], "must be an image message, not a file");
+        assert_eq!(parent.images, vec![(sent.message_id.clone(), sent.file_key.clone())], "must be an image message, not a file");
         assert!(parent.files.is_empty());
         let mut msg = FeishuMessage {
             message_id: sent.message_id.clone(), sender_user_id: "image-live-probe".into(),
             chat_id: chat_id.clone(), chat_type: "group".into(),
             text: "Read the image. Report the exact alphanumeric code and the three block colors from left to right in English. Then display the supplied image using ![verified](remi-resource:target/feishu-image-e2e-20261018/probe.png). Do not use tools.".into(),
-            images: parent.images, files: vec![], documents: vec![], parent_id: None,
-            thread_id: None, at_bot: true, mentions: vec![],
+            images: parent.images.into_iter().map(|(_, key)| key).collect(), files: vec![], documents: vec![], parent_id: None,
+            thread_id: None, is_merge_forward: false, at_bot: true, mentions: vec![],
         };
         let prepared = prepare_feishu_input(Some(&gateway), &msg).await;
         assert!(prepared.had_images);
@@ -50,8 +50,8 @@ async fn live_image_download_model_readback_and_native_reply() -> anyhow::Result
         assert_eq!(rich.images.len(), 1);
         let mut rich_msg = msg.clone();
         rich_msg.message_id = rich_message_id.clone();
-        rich_msg.images = rich.images;
-        rich_msg.text = rich.text.unwrap_or_default();
+        rich_msg.images = rich.images.into_iter().map(|(_, key)| key).collect();
+        rich_msg.text = rich.text;
         let rich_input = prepare_feishu_input(Some(&gateway), &rich_msg).await;
         assert_eq!(rich_input.image_urls, prepared.image_urls);
 
@@ -96,7 +96,7 @@ async fn live_image_download_model_readback_and_native_reply() -> anyhow::Result
         // to read the images obtained from the quoted card, not the input image.
         let parent = gateway.fetch_parent_content(&inline_card_id).await?.expect("quoted card exists");
         assert_eq!(parent.images.len(), 2);
-        let quoted_text = parent.text.as_deref().unwrap_or("");
+        let quoted_text = &parent.text;
         assert!(quoted_text.contains("INLINE_BEFORE") && quoted_text.contains("INLINE_AFTER"));
         assert!(!quoted_text.contains("请升级"));
         msg.images.clear();
@@ -249,7 +249,7 @@ async fn live_structured_table_chart_model_roundtrip() -> anyhow::Result<()> {
         assert_eq!(actual_table["page_size"], 1);
         assert_eq!(actual_table["rows"][0]["value"], first);
         let quote = gateway.fetch_parent_content(&fixture_id).await?.expect("quoted structured card");
-        let text = quote.text.unwrap_or_default();
+        let text = quote.text;
         assert!(text.contains(&format!("Alpha | {first}")));
         assert!(text.contains(&format!("Beta | {second}")));
         assert!(!text.contains("请升级"));
@@ -262,7 +262,7 @@ async fn live_structured_table_chart_model_roundtrip() -> anyhow::Result<()> {
             sessions: Arc::new(Mutex::new(crate::session::SessionRuntime::load(&data_dir)?)),
             im_bridge: bridge, root_agent_id: "default".into(), data_dir,
         });
-        let mut message = FeishuMessage { message_id: String::new(), sender_user_id: "structured-live-probe".into(), chat_id: String::new(), chat_type: "group".into(), text: String::new(), images: vec![], files: vec![], documents: vec![], parent_id: None, thread_id: None, at_bot: true, mentions: vec![] };
+        let mut message = FeishuMessage { message_id: String::new(), sender_user_id: "structured-live-probe".into(), chat_id: String::new(), chat_type: "group".into(), text: String::new(), images: vec![], files: vec![], documents: vec![], parent_id: None, thread_id: None, is_merge_forward: false, at_bot: true, mentions: vec![] };
         message.message_id = anchor.clone(); message.chat_id = chat_id.clone();
         message.parent_id = Some(fixture_id.clone());
         message.text = "请读取引用卡片中 Alpha 和 Beta 的实际数值。不要使用工具。先用 remi-table JSON 代码围栏输出一张表格，列 id 为 name（text）和 value（number），保留两项原始数值；再用 remi-chart JSON 代码围栏输出柱状图(kind=bar)，points 的 label 和 value 使用相同原始数据。前后可以有简短文字。不要输出飞书组件JSON，不要将围栏放进其他代码块。".into();

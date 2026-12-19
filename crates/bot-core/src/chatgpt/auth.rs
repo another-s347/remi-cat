@@ -699,9 +699,13 @@ pub(super) fn secure_dir(path: &Path) -> Result<()> {
     {
         fs::create_dir_all(path)?;
         let literal = path.to_string_lossy().replace("'", "''");
-        let script = format!("$ErrorActionPreference='Stop'; $p='{literal}'; $sid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User; $acl=[System.Security.AccessControl.DirectorySecurity]::new(); $acl.SetOwner($sid); $acl.SetAccessRuleProtection($true,$false); $rule=[System.Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow'); $acl.AddAccessRule($rule); Set-Acl -LiteralPath $p -AclObject $acl");
+        // Set-Acl on a newly constructed DirectorySecurity may attempt to
+        // write audit information, which requires SeSecurityPrivilege. Only
+        // the protected DACL belongs to this operation; leave owner and SACL
+        // untouched so ordinary Windows users can authorize ChatGPT.
+        let script = format!(r#"$ErrorActionPreference='Stop'; $p='{literal}'; $sid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $acl=[System.Security.AccessControl.DirectorySecurity]::new(); $acl.SetSecurityDescriptorSddlForm("D:P(A;OICI;FA;;;$sid)",[System.Security.AccessControl.AccessControlSections]::Access); [System.IO.Directory]::SetAccessControl($p,$acl)"#);
         let encoded: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        let output = std::process::Command::new("powershell.exe")
+        let output = crate::background_process::std_command("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-EncodedCommand"])
             .arg(base64::engine::general_purpose::STANDARD.encode(encoded))
             .output()?;

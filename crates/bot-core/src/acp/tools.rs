@@ -2,15 +2,15 @@ use std::sync::Arc;
 
 use async_stream::stream;
 use bot_runtime_core::ToolContext;
-use futures::{stream::BoxStream, Stream, StreamExt};
-use remi_agentloop::prelude::{AgentError, ProtocolEvent, Tool, ToolOutput, ToolResult};
+use futures::{stream::LocalBoxStream, Stream, StreamExt};
+use remi_agentloop::prelude::{AgentError, CancellationToken, ProtocolEvent, Tool, ToolOutput, ToolResult};
 use remi_agentloop::types::{ResumePayload, RunId, SubSessionEvent, ThreadId};
 use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::approval::{
-    ApprovalEvent, ApprovalResolution, ApprovalWait, ToolApprovalDecision, ToolApprovalManager,
-    ToolApprovalRequest,
+    ApprovalEvent, ApprovalResolution, ApprovalWait, ModelApprovalReviewer, ToolApprovalDecision,
+    ToolApprovalManager, ToolApprovalRequest,
 };
 
 use super::backend::{
@@ -33,6 +33,7 @@ fn sub_session_done_event(final_output: Option<String>) -> ProtocolEvent {
 pub struct AcpChatTool {
     backend: Arc<AcpBackend>,
     approval_manager: Arc<ToolApprovalManager>,
+    reviewer: Option<Arc<ModelApprovalReviewer>>,
     name: String,
     description: String,
 }
@@ -47,9 +48,15 @@ impl AcpChatTool {
         Self {
             backend,
             approval_manager,
+            reviewer: None,
             name: name.into(),
             description: description.into(),
         }
+    }
+
+    pub(super) fn with_reviewer(mut self, reviewer: Option<Arc<ModelApprovalReviewer>>) -> Self {
+        self.reviewer = reviewer;
+        self
     }
 
     pub fn codex(backend: Arc<AcpBackend>, approval_manager: Arc<ToolApprovalManager>) -> Self {
@@ -121,6 +128,7 @@ impl Tool for AcpChatTool {
     > {
         let backend = Arc::clone(&self.backend);
         let approval_manager = Arc::clone(&self.approval_manager);
+        let reviewer = self.reviewer.clone();
         let tool_name = self.name.clone();
         let ctx = ctx.clone();
         async move {
@@ -215,6 +223,7 @@ impl Tool for AcpChatTool {
                                 let mut approval = begin_acp_approval_request(
                                     request,
                                     &approval_manager,
+                                    reviewer.as_deref(),
                                     decision_tx.clone(),
                                     &ctx,
                                     &sub_thread_id,
@@ -227,14 +236,19 @@ impl Tool for AcpChatTool {
                                 // Yield the pending marker before awaiting the
                                 // decision so channel UIs can render it and
                                 // submit the response that releases this wait.
-                                for output in finish_acp_approval_request(
+                                let Some(outputs) = finish_acp_approval_request(
                                     approval,
                                     &approval_manager,
                                     decision_tx.clone(),
+                                    &ctx.runtime().cancellation(),
                                     &sub_thread_id,
                                     &sub_run_id,
                                     title.clone(),
-                                ).await {
+                                ).await else {
+                                    backend.abort_tool_task(&spawned.task_id).await;
+                                    return;
+                                };
+                                for output in outputs {
                                     yield output;
                                 }
                             }
@@ -297,13 +311,13 @@ impl Tool for AcpChatTool {
                     }
                     yield ToolOutput::text(preview);
                 }
-                .boxed(),
+                .boxed_local(),
             ))
         }
     }
 }
 
-fn status_stream(status: AcpToolTaskStatus, preview: String) -> BoxStream<'static, ToolOutput> {
+fn status_stream(status: AcpToolTaskStatus, preview: String) -> LocalBoxStream<'static, ToolOutput> {
     stream! {
         let sub_thread_id = ThreadId(status.sub_session_id.clone());
         let sub_run_id = RunId(Uuid::new_v4().to_string());
@@ -313,7 +327,7 @@ fn status_stream(status: AcpToolTaskStatus, preview: String) -> BoxStream<'stati
         }
         yield ToolOutput::text(preview);
     }
-    .boxed()
+    .boxed_local()
 }
 
 async fn wait_for_finished_status(backend: &Arc<AcpBackend>, task_id: &str) -> AcpToolTaskStatus {
@@ -443,30 +457,21 @@ struct PendingAcpApproval {
     wait: Option<ApprovalWait>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn begin_acp_approval_request(
     request: ToolApprovalRequest,
     approval_manager: &Arc<ToolApprovalManager>,
+    reviewer: Option<&ModelApprovalReviewer>,
     decision_tx: Option<tokio::sync::mpsc::UnboundedSender<AcpApprovalDecision>>,
     ctx: &ToolContext,
     sub_thread_id: &ThreadId,
     sub_run_id: &RunId,
     title: Option<String>,
 ) -> PendingAcpApproval {
-    let request = normalize_acp_approval_request(request, ctx);
+    let mut request = normalize_acp_approval_request(request, ctx);
     let mut outputs = Vec::new();
 
     if decision_tx.is_none() {
-        outputs.push(crate::tool_approval_requested_marker(
-            sub_thread_id,
-            sub_run_id,
-            &request,
-        ));
-        outputs.push(crate::tool_approval_resolved_marker(
-            sub_thread_id,
-            sub_run_id,
-            &request,
-            ToolApprovalDecision::Deny,
-        ));
         outputs.push(acp_sub_session_error(
             sub_thread_id,
             sub_run_id,
@@ -480,7 +485,13 @@ async fn begin_acp_approval_request(
         };
     }
 
-    let (wait, events) = approval_manager.start_request(request.clone()).await;
+    if request.tool_name == "acp_bash" {
+        let args = request.verified_args().unwrap_or_default();
+        approval_manager
+            .review_shell(&mut request, &args, ctx.metadata().as_ref(), reviewer)
+            .await;
+    }
+    let (wait, events) = approval_manager.start_reviewed_request(request.clone(), reviewer, ctx.metadata().as_ref()).await;
     let mut current_request = request;
     for event in events {
         match event {
@@ -523,36 +534,27 @@ async fn finish_acp_approval_request(
     approval: PendingAcpApproval,
     approval_manager: &Arc<ToolApprovalManager>,
     decision_tx: Option<tokio::sync::mpsc::UnboundedSender<AcpApprovalDecision>>,
+    cancel: &CancellationToken,
     sub_thread_id: &ThreadId,
     sub_run_id: &RunId,
     title: Option<String>,
-) -> Vec<ToolOutput> {
+) -> Option<Vec<ToolOutput>> {
     let PendingAcpApproval {
         mut current_request,
         wait,
         ..
     } = approval;
-    let Some(wait) = wait else {
-        return Vec::new();
-    };
+    let wait = wait?;
     let mut outputs = Vec::new();
 
     let decision = match wait {
         ApprovalWait::Immediate(ApprovalResolution::Approved) => {
-            ToolApprovalDecision::AllowRiskLevelSession
+            ToolApprovalDecision::AllowOnce
         }
         ApprovalWait::Immediate(ApprovalResolution::Denied) => ToolApprovalDecision::Deny,
-        ApprovalWait::Pending(rx) => {
-            let should_wait = matches!(
-                current_request.platform.as_deref(),
-                Some("web" | "tui" | "feishu" | "a2a")
-            );
-            if should_wait {
-                rx.await.unwrap_or(ToolApprovalDecision::Deny)
-            } else {
-                ToolApprovalDecision::Deny
-            }
-        }
+        ApprovalWait::Pending(rx) => approval_manager
+            .wait_for_decision(&current_request.id, rx, Some(cancel))
+            .await?,
     };
 
     let (_, event) = approval_manager
@@ -584,14 +586,14 @@ async fn finish_acp_approval_request(
             ));
         }
     }
-    outputs
+    Some(outputs)
 }
 
 fn normalize_acp_approval_request(
     mut request: ToolApprovalRequest,
     ctx: &ToolContext,
 ) -> ToolApprovalRequest {
-    request.session_id = ctx.thread_id().0;
+    request.session_id = crate::agent::outer_thread_id_from_metadata(&ctx.thread_id().0, ctx.metadata().as_ref());
     if request.run_id.trim().is_empty() {
         request.run_id = ctx.run_id().0;
     }
@@ -666,7 +668,7 @@ mod tests {
         ApprovalWait, ToolApprovalDecision, ToolApprovalManager, ToolApprovalRequest, ToolRiskLevel,
     };
     use bot_runtime_core::{ChatCtxState, ToolContext};
-    use remi_agentloop::prelude::{ProtocolEvent, ThreadId, Tool, ToolOutput};
+    use remi_agentloop::prelude::{CancellationToken, ProtocolEvent, ThreadId, Tool, ToolOutput};
     use remi_agentloop::types::RunId;
     use std::sync::Arc;
 
@@ -805,11 +807,11 @@ mod tests {
             run_id: String::new(),
             tool_call_id: "call-1".into(),
             tool_name: "codex_acp".into(),
-            risk: ToolRiskLevel::High,
+            risk: ToolRiskLevel::Risky,
             args_summary: "write a file".into(),
             command_key: None,
             model_review_reason: None,
-            platform: Some("feishu".into()),
+            platform: Some("desktop".into()),
             app_id: None,
             review: None,
         };
@@ -817,8 +819,9 @@ mod tests {
         let mut approval = begin_acp_approval_request(
             request,
             &manager,
+            None,
             Some(decision_tx.clone()),
-            &tool_context(Some(serde_json::json!({"platform": "feishu"}))),
+            &tool_context(Some(serde_json::json!({"platform": "desktop"}))),
             &sub_thread_id,
             &sub_run_id,
             Some("Codex ACP".into()),
@@ -837,11 +840,13 @@ mod tests {
             approval,
             &manager,
             Some(decision_tx),
+            &CancellationToken::new(),
             &sub_thread_id,
             &sub_run_id,
             Some("Codex ACP".into()),
         )
-        .await;
+        .await
+        .unwrap();
         assert!(!resolved.is_empty());
         let delivered = decision_rx.recv().await.unwrap();
         assert_eq!(delivered.approval_id, "approval-1");

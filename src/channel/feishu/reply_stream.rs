@@ -56,7 +56,7 @@ struct ActiveNarrative {
 }
 
 /// Maps one assistant run to one native Feishu COT message. The final answer
-/// deliberately remains an ordinary reply card so it is visible independently
+/// is a separate native reply so it is visible independently
 /// from the collapsed process view.
 pub(super) struct FeishuReplyStream {
     gateway: FeishuGateway,
@@ -238,19 +238,23 @@ impl FeishuReplyStream {
         true
     }
 
-    /// End the current process view and start a new one anchored to the
-    /// message that supplied the injected steer. The final reply follows the
-    /// same anchor rather than the message that started the original run.
-    pub(super) async fn switch_to_steer(&mut self, parent_message_id: &str) {
+    /// Keep one process view across corrections. Only a new foreground turn
+    /// should close the previous view and start another.
+    pub(super) async fn switch_to_steer(&mut self, parent_message_id: &str, next_turn: bool) {
         if parent_message_id.is_empty() || self.parent_message_id == parent_message_id {
             return;
         }
-        self.flush_pending_as_process().await;
         self.close_active_narrative().await;
-        self.finish_run("done").await;
-
-        self.reset_for_steer(parent_message_id);
-        self.ensure_cot().await;
+        if next_turn || self.final_output_committed || self.cot_completed {
+            self.finish_run("done").await;
+            self.reset_for_steer(parent_message_id);
+            self.ensure_cot().await;
+        } else {
+            // Text accumulated before the correction is an obsolete draft.
+            self.pending_final_text.clear();
+            self.final_response_id = None;
+            self.parent_message_id = parent_message_id.to_owned();
+        }
     }
 
     fn reset_for_steer(&mut self, parent_message_id: &str) {
@@ -557,25 +561,17 @@ impl FeishuReplyStream {
     }
 
     async fn send_final(&self, content: &str) -> anyhow::Result<()> {
-        let card_gateway = self.gateway.clone();
-        let text_gateway = self.gateway.clone();
-        let card_parent = self.parent_message_id.clone();
-        let text_parent = card_parent.clone();
-        deliver_final_with(
-            content,
-            self.final_response_id.as_deref().unwrap_or(&self.run_id),
-            move |text, id| {
-                let gateway = card_gateway.clone();
-                let parent = card_parent.clone();
-                async move { gateway.reply_final_card(&parent, &text, &id).await }
-            },
-            move |text, id| {
-                let gateway = text_gateway.clone();
-                let parent = text_parent.clone();
-                async move { gateway.reply_final_text(&parent, &text, &id).await }
-            },
-        )
-        .await
+        if content.trim().is_empty() {
+            return Ok(());
+        }
+        self.gateway
+            .deliver_markdown(
+                im_feishu::MessageTarget::Reply(&self.parent_message_id),
+                content,
+                self.final_response_id.as_deref().unwrap_or(&self.run_id),
+            )
+            .await?;
+        Ok(())
     }
 
     pub(super) async fn update_tool(&mut self, call_id: &str, line: &str, done: bool) -> bool {
@@ -702,9 +698,10 @@ impl FeishuReplyStream {
         let card = build_tool_approval_card(
             &request.id,
             &request.tool_name,
-            tool_risk_value(request.risk),
+            request.risk.label(),
             &request.args_summary,
             approval_review_text(request).as_deref(),
+            request.supports_decision(ToolApprovalDecision::AllowSimilarSession),
         );
         match self.send_interactive_card(card).await {
             Ok(message_id) => {
@@ -721,9 +718,10 @@ impl FeishuReplyStream {
         let card = build_tool_approval_card(
             &request.id,
             &request.tool_name,
-            tool_risk_value(request.risk),
+            request.risk.label(),
             &request.args_summary,
             approval_review_text(request).as_deref(),
+            request.supports_decision(ToolApprovalDecision::AllowSimilarSession),
         );
         if let Err(err) = self.gateway.update_card_raw(message_id, card).await {
             warn!("update approval card failed: {err:#}");
@@ -740,7 +738,7 @@ impl FeishuReplyStream {
         };
         let card = build_tool_approval_resolved_card(
             tool_approval_decision_value(decision),
-            tool_risk_value(request.risk),
+            request.risk.label(),
         );
         if let Err(err) = self.gateway.update_card_raw(&message_id, card).await {
             warn!("resolve approval card failed: {err:#}");
@@ -837,9 +835,7 @@ fn tool_approval_decision_value(decision: ToolApprovalDecision) -> &'static str 
     match decision {
         ToolApprovalDecision::Deny => "deny",
         ToolApprovalDecision::AllowOnce => "allow_once",
-        ToolApprovalDecision::AllowSameCommandSession => "allow_same_command_session",
-        ToolApprovalDecision::AllowRiskLevelSession => "allow_risk_level_session",
-        ToolApprovalDecision::AlwaysAllowSameCommand => "always_allow_same_command",
+        ToolApprovalDecision::AllowSimilarSession => "allow_similar_session",
     }
 }
 
@@ -850,13 +846,7 @@ fn user_question_status_value(status: UserQuestionStatus) -> &'static str {
     }
 }
 
-fn tool_risk_value(risk: bot_core::approval::ToolRiskLevel) -> &'static str {
-    match risk {
-        bot_core::approval::ToolRiskLevel::Low => "low",
-        bot_core::approval::ToolRiskLevel::Medium => "medium",
-        bot_core::approval::ToolRiskLevel::High => "high",
-    }
-}
+
 
 fn approval_review_text(request: &ToolApprovalRequest) -> Option<String> {
     let review = request.review.as_ref()?;
@@ -893,71 +883,6 @@ fn bounded_cot_payload(mut content: Value) -> Option<Value> {
         }
     }
     (content.to_string().len() <= COT_EVENT_CONTENT_MAX_BYTES).then_some(content)
-}
-
-// Keep uncertain transport failures on the same idempotency key. Only an
-// explicit card-content rejection is safe to replace with a different message.
-async fn deliver_final_with<C, CF, T, TF>(
-    content: &str,
-    run_id: &str,
-    mut card: C,
-    mut text: T,
-) -> anyhow::Result<()>
-where
-    C: FnMut(String, String) -> CF,
-    CF: std::future::Future<Output = anyhow::Result<String>>,
-    T: FnMut(String, String) -> TF,
-    TF: std::future::Future<Output = anyhow::Result<String>>,
-{
-    if content.trim().is_empty() {
-        return Ok(());
-    }
-    match card(content.into(), run_id.into()).await {
-        Ok(id) => {
-            anyhow::ensure!(!id.is_empty(), "final card response missing message_id");
-            Ok(())
-        }
-        Err(error) => {
-            let reason = format!("{error:#}").to_ascii_lowercase();
-            let invalid_card = [
-                "error 230001",
-                "error 230099",
-                "invalid card",
-                "card content invalid",
-            ]
-            .iter()
-            .any(|value| reason.contains(value));
-            if !invalid_card || is_retryable_cot_error(&error) {
-                return Err(error);
-            }
-            warn!("Feishu rejected final card; delivering a plain-text fallback: {error:#}");
-            let card_value: Value = serde_json::from_str(&im_feishu::client::card_content(
-                &crate::render_structured_fallbacks(content),
-            ))?;
-            let mut plain = String::from("[回复卡片无法展示，以下为文字和数据内容]\n\n");
-            for element in card_value["body"]["elements"].as_array().unwrap() {
-                if element["tag"] == "img" {
-                    plain.push_str(&format!(
-                        "\n[图片：{}]\n",
-                        element["alt"]["content"].as_str().unwrap_or("图片")
-                    ));
-                } else if let Some(value) = element["content"].as_str() {
-                    plain.push_str(value);
-                }
-            }
-            let plain = super::mentions::card_mentions_for_text(&plain);
-            let mut remaining = plain.as_str();
-            let mut index = 0;
-            while !remaining.is_empty() {
-                let end = super::mentions::text_chunk_end(remaining, 8000);
-                let id = text(remaining[..end].to_string(), format!("{run_id}-t{index}")).await?;
-                anyhow::ensure!(!id.is_empty(), "fallback text response missing message_id");
-                remaining = &remaining[end..];
-                index += 1;
-            }
-            Ok(())
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1021,65 +946,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejected_cards_fall_back_to_bounded_utf8_text_with_distinct_stable_ids() {
-        let sent = std::cell::RefCell::new(Vec::new());
-        let content = format!("{}\n![plot](img_v3_test)\n\n```remi-chart\n{{\"kind\":\"bar\",\"points\":[{{\"label\":\"observed\",\"value\":17}}]}}\n```", "数据".repeat(3000));
-        super::deliver_final_with(
-            &content,
-            "run-fixed",
-            |_, id| {
-                assert_eq!(id, "run-fixed");
-                std::future::ready(Err(anyhow::anyhow!(
-                    "reply_card error 230001: invalid card"
-                )))
-            },
-            |body, id| {
-                assert!(body.len() <= 8000);
-                sent.borrow_mut().push((body, id));
-                std::future::ready(Ok("om_text".into()))
-            },
-        )
-        .await
-        .unwrap();
-        let sent = sent.into_inner();
-        assert!(sent.len() > 1);
-        assert_eq!(sent[0].1, "run-fixed-t0");
-        assert_eq!(sent[1].1, "run-fixed-t1");
-        let combined = sent
-            .iter()
-            .map(|(body, _)| body.as_str())
-            .collect::<String>();
-        assert!(combined.contains(&"数据".repeat(3000)));
-        assert!(combined.contains("[图片：plot]"));
-        assert!(combined.contains("observed |  | 17"));
-        assert!(!combined.contains("remi-chart"));
-    }
-
-    #[tokio::test]
-    async fn uncertain_failures_do_not_send_a_second_message_and_fallback_failure_surfaces() {
-        let result = super::deliver_final_with(
-            "final",
-            "run-test",
-            |_, _| std::future::ready(Err(anyhow::anyhow!("service unavailable"))),
-            |_, _| async { panic!("must not create a duplicate message") },
-        )
-        .await;
-        assert!(result.is_err());
-        let result = super::deliver_final_with(
-            "final",
-            "run-test",
-            |_, _| std::future::ready(Err(anyhow::anyhow!("error 230001: invalid card"))),
-            |_, _| std::future::ready(Err(anyhow::anyhow!("permission denied"))),
-        )
-        .await;
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("permission denied"));
+    async fn foreground_steers_keep_progress_and_discard_superseded_text() {
+        let gateway = FeishuGateway::new("app", "secret");
+        let mut replies = FeishuReplyStream::new(gateway, "oc_chat".into(), "om_start".into());
+        let run = replies.run_id.clone();
+        replies.activities.insert("in-flight".into());
+        replies.pending_final_text = "superseded".into();
+        replies.switch_to_steer("om_correction", false).await;
+        replies.switch_to_steer("om_latest", false).await;
+        assert_eq!(replies.run_id, run);
+        assert_eq!(replies.parent_message_id, "om_latest");
+        assert!(replies.pending_final_text.is_empty());
+        assert!(replies.activities.contains("in-flight"));
+        assert!(!replies.cot_completed);
     }
 
     #[test]
-    fn steer_resets_cot_and_final_reply_anchor() {
+    fn new_turn_resets_cot_and_final_reply_anchor() {
         let gateway = FeishuGateway::new("app", "secret");
         let mut replies = FeishuReplyStream::new(gateway, "oc_chat".into(), "om_first".into());
         let first_run_id = replies.run_id.clone();

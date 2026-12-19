@@ -1,5 +1,4 @@
 use std::path::Path;
-use std::process::Command;
 use std::time::UNIX_EPOCH;
 
 use anyhow::{anyhow, Context, Result};
@@ -107,7 +106,7 @@ fn run_rg_files(host_root: &Path, workspace_root_label: &str) -> Result<String> 
     let output = if sandbox_kind_is_docker() {
         let container_name = std::env::var("REMI_SANDBOX_CONTAINER_NAME")
             .unwrap_or_else(|_| "remi-cat-sandbox".to_string());
-        Command::new("docker")
+        bot_core::background_process::std_command("docker")
             .args(["exec", "-w", workspace_root_label, &container_name, "rg"])
             .args(&args)
             .output()
@@ -115,7 +114,7 @@ fn run_rg_files(host_root: &Path, workspace_root_label: &str) -> Result<String> 
                 format!("running docker rg --files in sandbox container `{container_name}`")
             })?
     } else {
-        Command::new("rg")
+        bot_core::background_process::std_command("rg")
             .args(&args)
             .current_dir(host_root)
             .output()

@@ -1431,6 +1431,26 @@ fn edit_manifest(
     value: Option<&str>,
     dry_run: bool,
 ) -> anyhow::Result<()> {
+    edit_manifest_inner(registry, reference, field, value, dry_run, true)
+}
+
+pub(crate) fn edit_manifest_quiet(
+    registry: &mut ProfileRegistry,
+    reference: &str,
+    field: &str,
+    value: Option<&str>,
+) -> anyhow::Result<()> {
+    edit_manifest_inner(registry, reference, field, value, false, false)
+}
+
+fn edit_manifest_inner(
+    registry: &mut ProfileRegistry,
+    reference: &str,
+    field: &str,
+    value: Option<&str>,
+    dry_run: bool,
+    print_result: bool,
+) -> anyhow::Result<()> {
     let profile = registry.resolve(reference)?;
     let path = profile.manifest_path.clone().ok_or_else(|| {
         anyhow::anyhow!("builtin profiles cannot be edited; initialize a profile.yaml first")
@@ -1453,12 +1473,14 @@ fn edit_manifest(
     if let Some(alias) = registered_alias.as_deref() {
         registry.register(&path, Some(alias), true)?;
     }
-    println!(
-        "Updated {}\n  Field: {}\n  Value: {}",
-        path.display(),
-        field,
-        value.unwrap_or("<unset>")
-    );
+    if print_result {
+        println!(
+            "Updated {}\n  Field: {}\n  Value: {}",
+            path.display(),
+            field,
+            value.unwrap_or("<unset>")
+        );
+    }
     Ok(())
 }
 
@@ -2102,6 +2124,7 @@ fn apply_runtime_config_entry(config: &mut RuntimeConfig, entry: &str) -> anyhow
         "async_agent" | "tool_output.async_agent" => {
             config.tool_output.async_agent = parse_bool(value)?
         }
+        "compact_tools" => config.compact_tools = parse_bool(value)?,
         "search.backend" => config.search.backend = value.parse().map_err(anyhow::Error::msg)?,
         "telemetry_enabled" | "telemetry.enabled" | "telemetry" => {
             config.telemetry.enabled = parse_bool(value)?
@@ -2401,6 +2424,15 @@ pub fn available_container_name_in_data_root(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn compact_tools_config_entry_accepts_only_booleans() {
+        let mut config = RuntimeConfig::default_for(Path::new(".remi-cat"));
+        assert!(config.compact_tools);
+        apply_runtime_config_entry(&mut config, "compact_tools=false").unwrap();
+        assert!(!config.compact_tools);
+        assert!(apply_runtime_config_entry(&mut config, "compact_tools=invalid").is_err());
+    }
+
     #[test]
     fn search_backend_config_entry_selects_a_known_backend() {
         let mut config = RuntimeConfig::default_for(Path::new(".remi-cat"));

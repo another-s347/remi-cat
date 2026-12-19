@@ -123,12 +123,7 @@ async fn run_manage_yourself_command(args: &[String]) -> anyhow::Result<String> 
         argc = args.len(),
         "manage_yourself.process.start"
     );
-    let mut command = tokio::process::Command::new(&exe);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.as_std_mut().creation_flags(0x0800_0000);
-    }
+    let mut command = crate::background_process::tokio_command(&exe);
     let argv = manage_yourself_argv(
         args,
         std::env::var_os("REMI_PROFILE_PATH")

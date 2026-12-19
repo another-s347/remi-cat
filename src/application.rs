@@ -1,5 +1,6 @@
 //! Thread-safe embedding API for host applications.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -9,12 +10,12 @@ use std::thread::JoinHandle;
 use anyhow::{anyhow, Context};
 use bot_core::{
     AgentProfile, BuiltinSkill, Content, DynamicTool, ModelProfileConfig, ReasoningEffort,
-    SkillSummary, SteerSubmitResult, ThreadHistoryMessage, ToolApprovalDecision,
+    SkillSummary, SteerQueuedEvent, SteerSubmitResult, ThreadHistoryMessage, ToolApprovalDecision,
     ToolApprovalRequest, UserQuestionRequest, UserQuestionResponse, WorkflowDefinition,
 };
 use futures::StreamExt;
 use remi_agentloop::prelude::CancellationToken;
-use remi_agentloop::prelude::{ProtocolEvent, SubSessionEvent};
+use remi_agentloop::prelude::{ProtocolEvent, RunId, SubSessionEvent, ThreadId};
 use tokio::sync::{mpsc, oneshot};
 use tracing::Instrument as _;
 
@@ -238,14 +239,31 @@ impl RunOptions {
     }
 }
 
+#[derive(Clone)]
+struct RunResource {
+    _lease: Arc<dyn Send + Sync>,
+}
+
+impl std::fmt::Debug for RunResource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("RunResource")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RunRequest {
     pub session_id: String,
     pub content: Content,
     pub options: RunOptions,
+    pub output_protocol_prompt: Option<String>,
     pub output_context: Option<crate::OutputProtocolContext>,
     /// Trusted embedding-host context, supplied separately from model arguments and user text.
     pub host_context: Option<serde_json::Value>,
+    source: Option<ChannelConfig>,
+    source_message_id: Option<String>,
+    exclusive: bool,
+    run_context: serde_json::Map<String, serde_json::Value>,
+    resource: Option<RunResource>,
 }
 
 impl RunRequest {
@@ -254,8 +272,14 @@ impl RunRequest {
             session_id: session_id.into(),
             content,
             options: RunOptions::default(),
+            output_protocol_prompt: None,
             output_context: None,
             host_context: None,
+            source: None,
+            source_message_id: None,
+            exclusive: false,
+            run_context: Default::default(),
+            resource: None,
         }
     }
     pub fn text(session_id: impl Into<String>, text: impl Into<String>) -> Self {
@@ -263,6 +287,26 @@ impl RunRequest {
     }
     pub fn options(mut self, options: RunOptions) -> Self {
         self.options = options;
+        self
+    }
+    /// Set the origin and sender of this submission.
+    pub fn source(mut self, source: ChannelConfig) -> Self {
+        self.source = Some(source);
+        self
+    }
+    /// Preserve the original message ID supplied by an authenticated channel.
+    pub fn source_message_id(mut self, id: impl Into<String>) -> Self {
+        self.source_message_id = Some(id.into());
+        self
+    }
+
+    /// Reject the submission if the specified session already has an active run.
+    pub fn exclusive(mut self) -> Self {
+        self.exclusive = true;
+        self
+    }
+    pub fn output_protocol_prompt(mut self, prompt: impl Into<String>) -> Self {
+        self.output_protocol_prompt = Some(prompt.into());
         self
     }
     pub fn output_context(mut self, context: crate::OutputProtocolContext) -> Self {
@@ -273,6 +317,17 @@ impl RunRequest {
         self.host_context = Some(context);
         self
     }
+    /// Add trusted context that stays fixed when later submissions join this run.
+    pub fn run_context(mut self, context: serde_json::Map<String, serde_json::Value>) -> Self {
+        self.run_context = context;
+        self
+    }
+    /// Keep a host resource alive while this message's run can use it.
+    pub fn with_resource(mut self, resource: impl Send + Sync + 'static) -> Self {
+        self.resource = Some(RunResource { _lease: Arc::new(resource) });
+        self
+    }
+
     pub(crate) fn with_optional_output_context(
         mut self,
         context: Option<crate::OutputProtocolContext>,
@@ -290,6 +345,45 @@ pub enum ApplicationEvent {
     Cat(bot_core::CatEvent),
     ResponseCompleted { message_id: String, text: String },
     Done,
+}
+
+pub enum TurnSubmission {
+    Run(RunHandle),
+    Steer(SteerQueuedEvent),
+    NextTurn(SteerQueuedEvent),
+}
+
+/// Responses to a single submission through [`ApplicationHandle::chat`].
+#[derive(Debug)]
+pub enum ChatResponse {
+    Started(RunControl),
+    Steer(SteerQueuedEvent),
+    NextTurn(SteerQueuedEvent),
+    Event(ApplicationEvent),
+    Finished(ChatCompletion),
+}
+
+/// The terminal response of a run that completed or was cancelled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatCompletion {
+    Completed,
+    Cancelled,
+    Interrupted { reason: String },
+}
+
+enum RunReply {
+    Explicit(oneshot::Sender<anyhow::Result<RunHandle>>),
+    Exclusive(oneshot::Sender<anyhow::Result<RunHandle>>),
+    Submit(oneshot::Sender<anyhow::Result<TurnSubmission>>),
+}
+
+impl RunReply {
+    fn send(self, result: anyhow::Result<RunHandle>) {
+        match self {
+            Self::Explicit(reply) | Self::Exclusive(reply) => { let _ = reply.send(result); }
+            Self::Submit(reply) => { let _ = reply.send(result.map(TurnSubmission::Run)); }
+        }
+    }
 }
 
 pub struct RunHandle {
@@ -356,6 +450,7 @@ impl RunHandle {
 }
 
 pub struct ApplicationBuilder {
+    usage_sink: Option<bot_core::usage::Sink>,
     app_id: String,
     profile: Option<ApplicationProfileInfo>,
     data_dir: PathBuf,
@@ -373,17 +468,68 @@ pub struct ApplicationBuilder {
     include_default_skills: bool,
     file_skills: bool,
     discover_hooks: bool,
+    hook_data_dir: Option<PathBuf>,
     hook_sources: Vec<bot_core::HookSource>,
     external_agent_registry_root: Option<PathBuf>,
     sentry_dsn: Option<String>,
     sentry_agent_tracing: Option<SentryAgentTracingOptions>,
     credentials: Option<std::collections::BTreeMap<String, String>>,
     secret_store: Option<SecretStore>,
+    runtime_config: ApplicationRuntimeConfig,
+    resolved_paths: Option<ApplicationResolvedPaths>,
+}
+
+#[derive(Clone)]
+struct ApplicationResolvedPaths {
+    runtime_config: PathBuf,
+    models: PathBuf,
+    agents: PathBuf,
+    skills: Vec<PathBuf>,
+    workflows: PathBuf,
+    memory: PathBuf,
+    sessions: PathBuf,
+    users: PathBuf,
+    tasks: PathBuf,
+}
+
+/// Configuration applied only to one embedded [`Application`] instance.
+/// Unlike installed extensions, none of these values are written to data_dir.
+#[derive(Clone, Default)]
+pub struct ApplicationRuntimeConfig {
+    pub model_auth_data_dir: Option<PathBuf>,
+    pub sandbox: Option<bot_core::SandboxConfig>,
+    pub bash_experimental_pty_default: bool,
+    pub compaction_percent: Option<usize>,
+    pub disabled_builtin_tools: Vec<String>,
+    pub agent_profiles: Vec<AgentProfile>,
+}
+
+impl ApplicationRuntimeConfig {
+    pub fn sandbox(mut self, config: bot_core::SandboxConfig) -> Self {
+        self.sandbox = Some(config);
+        self
+    }
+
+    pub fn disable_builtin_tool(mut self, name: impl Into<String>) -> Self {
+        self.disabled_builtin_tools.push(name.into());
+        self
+    }
+
+    pub fn bash_experimental_pty_default(mut self, enabled: bool) -> Self {
+        self.bash_experimental_pty_default = enabled;
+        self
+    }
+
+    pub fn agent_profile(mut self, profile: AgentProfile) -> Self {
+        self.agent_profiles.push(profile);
+        self
+    }
 }
 
 impl ApplicationBuilder {
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
         Self {
+            usage_sink: None,
             app_id: "remi-cat".into(),
             profile: None,
             data_dir: data_dir.into(),
@@ -401,13 +547,21 @@ impl ApplicationBuilder {
             include_default_skills: true,
             file_skills: true,
             discover_hooks: true,
+            hook_data_dir: None,
             hook_sources: Vec::new(),
             external_agent_registry_root: None,
             sentry_dsn: None,
             sentry_agent_tracing: None,
             credentials: None,
             secret_store: None,
+            runtime_config: ApplicationRuntimeConfig::default(),
+            resolved_paths: None,
         }
+    }
+
+    pub fn usage_sink(mut self, sink: bot_core::usage::Sink) -> Self {
+        self.usage_sink = Some(sink);
+        self
     }
 
     pub fn app_id(mut self, app_id: impl Into<String>) -> Self {
@@ -425,6 +579,29 @@ impl ApplicationBuilder {
         let profile = ApplicationProfileInfo::from(profile);
         self.app_id = profile.id.clone();
         self.profile = Some(profile);
+        self
+    }
+
+    /// Bind all profile-owned resource and state paths to this application
+    /// instance without mutating process-global REMI_* environment variables.
+    pub fn resolved_profile(mut self, profile: &crate::instance_profile::InstanceProfile) -> Self {
+        self.app_id = profile.manifest.id.clone();
+        self.profile = Some(ApplicationProfileInfo::from(&profile.manifest));
+        self.data_dir = profile.data_dir.clone();
+        if let Some(workspace) = &profile.workspace {
+            self.workspace = workspace.clone();
+        }
+        self.resolved_paths = Some(ApplicationResolvedPaths {
+            runtime_config: profile.runtime_config.clone(),
+            models: profile.models_dir.clone(),
+            agents: profile.agents_dir.clone(),
+            skills: profile.skills_dirs.clone(),
+            workflows: profile.workflows_dir.clone(),
+            memory: profile.memory_dir.clone(),
+            sessions: profile.sessions_path.clone(),
+            users: profile.users_path.clone(),
+            tasks: profile.tasks_dir.clone(),
+        });
         self
     }
     /// Enable application-scoped telemetry using the embedding host's DSN.
@@ -478,6 +655,11 @@ impl ApplicationBuilder {
         self.agent_profiles.push(profile);
         self
     }
+    /// Configure this application instance without mutating data_dir.
+    pub fn runtime_config(mut self, config: ApplicationRuntimeConfig) -> Self {
+        self.runtime_config = config;
+        self
+    }
     pub fn workflow(mut self, workflow: WorkflowDefinition) -> Self {
         self.workflows.push(workflow);
         self
@@ -509,6 +691,12 @@ impl ApplicationBuilder {
     }
     pub fn discover_hooks(mut self, discover: bool) -> Self {
         self.discover_hooks = discover;
+        self
+    }
+    /// Use a separate Remi hook configuration and state root for this
+    /// application. Defaults to the application's data directory.
+    pub fn hook_data_dir(mut self, path: impl Into<PathBuf>) -> Self {
+        self.hook_data_dir = Some(path.into());
         self
     }
     pub fn hook_file(mut self, path: impl Into<PathBuf>) -> Self {
@@ -621,10 +809,14 @@ impl ApplicationBuilder {
         let include_default_skills = self.include_default_skills;
         let file_skills = self.file_skills;
         let discover_hooks = self.discover_hooks;
+        let hook_data_dir = self.hook_data_dir.unwrap_or_else(|| data_dir.clone());
         let hook_sources = self.hook_sources;
         let credentials = self.credentials;
         let secret_store = self.secret_store;
+        let runtime_config = self.runtime_config;
+        let resolved_paths = self.resolved_paths;
         let thread_telemetry = telemetry.clone();
+        let usage_sink = self.usage_sink;
         let agent_tracing = sentry_agent_tracing
             .map(|options| bot_core::AgentTracingOptions::enabled(options.capture_content))
             .unwrap_or_default();
@@ -681,11 +873,14 @@ impl ApplicationBuilder {
                             include_default_skills,
                             file_skills,
                             discover_hooks,
+                            hook_data_dir,
                             hook_sources,
                             credentials,
                             secret_store,
                             agent_tracing,
                             a2a_delegate_transport,
+                            runtime_config,
+                            resolved_paths,
                         )
                         .await
                         {
@@ -697,6 +892,7 @@ impl ApplicationBuilder {
                                     thread_tx,
                                     Arc::from(app_id),
                                     execute_telemetry.clone(),
+                                    usage_sink,
                                 )
                                 .await;
                             }
@@ -769,7 +965,42 @@ pub struct ApplicationHandle {
     info: Arc<ApplicationInfo>,
 }
 
+/// Dropping this on cancellation or failure leaves the provisional title intact.
+pub struct PendingSessionTitle {
+    finish: oneshot::Sender<String>,
+    updated: oneshot::Receiver<bool>,
+}
+
+impl PendingSessionTitle {
+    pub fn finish(
+        self,
+        assistant: &str,
+    ) -> impl std::future::Future<Output = bool> + Send + 'static {
+        let excerpt: String = assistant.chars().take(1200).collect();
+        async move {
+            if excerpt.trim().is_empty() || self.finish.send(excerpt).is_err() {
+                return false;
+            }
+            self.updated.await.unwrap_or(false)
+        }
+    }
+}
+
 impl ApplicationHandle {
+    pub async fn begin_session_title(
+        &self,
+        id: &str,
+        user: &str,
+        options: RunOptions,
+    ) -> anyhow::Result<Option<PendingSessionTitle>> {
+        request(&self.commands, |reply| Command::BeginSessionTitle {
+            id: id.into(),
+            user: user.chars().take(1600).collect(),
+            options,
+            reply,
+        }).await
+    }
+
     pub fn app_id(&self) -> &str {
         &self.info.app_id
     }
@@ -779,35 +1010,18 @@ impl ApplicationHandle {
     pub fn profile(&self) -> &ApplicationProfileInfo {
         &self.info.profile
     }
+    /// Protect new secret values without changing model credentials or rebuilding.
+    pub async fn protect_secrets(&self,entries:std::collections::HashMap<String,String>)->anyhow::Result<()>{request(&self.commands,|reply|Command::ProtectSecrets{entries,reply}).await}
     pub async fn catalog(&self) -> anyhow::Result<ApplicationCatalog> {
         request(&self.commands, |reply| Command::Catalog { reply }).await
     }
-    pub fn channel(&self, config: ChannelConfig) -> ChannelHandle {
-        ChannelHandle {
-            commands: self.commands.clone(),
-            config,
-            info: self.info.clone(),
-        }
-    }
-}
-
-#[derive(Clone)]
-pub struct ChannelHandle {
-    commands: mpsc::Sender<Command>,
-    config: ChannelConfig,
-    info: Arc<ApplicationInfo>,
-}
-
-impl ChannelHandle {
-    pub fn app_id(&self) -> &str {
-        &self.info.app_id
-    }
-    pub fn application_info(&self) -> ApplicationInfo {
-        (*self.info).clone()
-    }
-    pub async fn resolve_session(&self, channel_id: impl Into<String>) -> anyhow::Result<Session> {
+    pub async fn resolve_session(
+        &self,
+        platform: impl Into<String>,
+        channel_id: impl Into<String>,
+    ) -> anyhow::Result<Session> {
         request(&self.commands, |reply| Command::ResolveSession {
-            platform: self.config.id.clone(),
+            platform: platform.into(),
             channel_id: channel_id.into(),
             reply,
         })
@@ -823,9 +1037,27 @@ impl ChannelHandle {
         })
         .await
     }
-    pub async fn catalog(&self) -> anyhow::Result<ApplicationCatalog> {
-        request(&self.commands, |reply| Command::Catalog { reply }).await
+    pub async fn bind_desktop_session(
+        &self,
+        id: String,
+        expected_update: String,
+        platform: String,
+        channel_id: String,
+        fields: serde_json::Map<String, serde_json::Value>,
+    ) -> anyhow::Result<Session> {
+        request(&self.commands, |reply| Command::BindDesktopSession {
+            id, expected_update, platform, channel_id, fields, reply,
+        }).await
     }
+
+    /// Backfill navigation metadata without overwriting changes made since the snapshot.
+    pub async fn fill_session_metadata(
+        &self,
+        defaults: Vec<(String, serde_json::Map<String, serde_json::Value>)>,
+    ) -> anyhow::Result<usize> {
+        request(&self.commands, |reply| Command::FillSessionMetadata { defaults, reply }).await
+    }
+
     pub async fn patch_session(
         &self,
         id: impl Into<String>,
@@ -837,49 +1069,6 @@ impl ChannelHandle {
             reply,
         })
         .await
-    }
-    pub async fn effective_session_config(
-        &self,
-        id: impl Into<String>,
-    ) -> anyhow::Result<Option<EffectiveSessionConfig>> {
-        let Some(session) = self.session(id).await? else {
-            return Ok(None);
-        };
-        let model_profile_id = session
-            .metadata
-            .get(crate::SESSION_MODEL_PROFILE_METADATA_KEY)
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string);
-        let agent_id = session
-            .metadata
-            .get(crate::SESSION_AGENT_ID_METADATA_KEY)
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or(&session.root_agent_id)
-            .to_string();
-        let reasoning_effort = session
-            .metadata
-            .get(crate::app::SESSION_REASONING_EFFORT_METADATA_KEY)
-            .and_then(serde_json::Value::as_str)
-            .and_then(ReasoningEffort::parse);
-        let workspace = session
-            .metadata
-            .get("tui_workspace_dir")
-            .and_then(serde_json::Value::as_str)
-            .map(PathBuf::from);
-        let input_history = session
-            .metadata
-            .get(crate::SESSION_INPUT_HISTORY_METADATA_KEY)
-            .cloned()
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
-        Ok(Some(EffectiveSessionConfig {
-            session,
-            model_profile_id,
-            agent_id,
-            reasoning_effort,
-            workspace,
-            input_history,
-        }))
     }
     pub async fn compact(&self, id: impl Into<String>) -> anyhow::Result<usize> {
         request(&self.commands, |reply| Command::Compact {
@@ -924,19 +1113,6 @@ impl ChannelHandle {
         })
         .await
     }
-    pub async fn record_sub_session(
-        &self,
-        parent_id: impl Into<String>,
-        event: SubSessionEvent,
-    ) -> anyhow::Result<String> {
-        request(&self.commands, |reply| Command::RecordSubSession {
-            parent_id: parent_id.into(),
-            event,
-            config: self.config.clone(),
-            reply,
-        })
-        .await
-    }
     pub async fn preprocess_command(
         &self,
         session_id: impl Into<String>,
@@ -949,152 +1125,12 @@ impl ChannelHandle {
         })
         .await
     }
-    pub async fn background_tasks(
+    pub async fn tool_tasks(
         &self,
         session_id: impl Into<String>,
     ) -> anyhow::Result<Vec<bot_core::ToolTaskRecord>> {
-        request(&self.commands, |reply| Command::BackgroundTasks {
+        request(&self.commands, |reply| Command::ToolTasks {
             session_id: session_id.into(),
-            reply,
-        })
-        .await
-    }
-    pub async fn background_task(
-        &self,
-        task_id: impl Into<String>,
-    ) -> anyhow::Result<Option<bot_core::ToolTaskRecord>> {
-        request(&self.commands, |reply| Command::BackgroundTask {
-            task_id: task_id.into(),
-            reply,
-        })
-        .await
-    }
-    pub async fn cancel_background_task(
-        &self,
-        task_id: impl Into<String>,
-    ) -> anyhow::Result<Option<bot_core::ToolTaskRecord>> {
-        request(&self.commands, |reply| Command::CancelBackgroundTask {
-            task_id: task_id.into(),
-            reply,
-        })
-        .await
-    }
-    pub async fn wait_background_task(
-        &self,
-        task_id: impl Into<String>,
-    ) -> anyhow::Result<Option<bot_core::ToolTaskRecord>> {
-        request(&self.commands, |reply| Command::WaitBackgroundTask {
-            task_id: task_id.into(),
-            reply,
-        })
-        .await
-    }
-    pub async fn todo(&self, session_id: impl Into<String>) -> anyhow::Result<Option<String>> {
-        request(&self.commands, |reply| Command::Todo {
-            session_id: session_id.into(),
-            reply,
-        })
-        .await
-    }
-    pub async fn workflow_status(
-        &self,
-        session_id: impl Into<String>,
-    ) -> anyhow::Result<Option<bot_core::WorkflowInstance>> {
-        request(&self.commands, |reply| Command::WorkflowStatus {
-            session_id: session_id.into(),
-            reply,
-        })
-        .await
-    }
-    pub async fn start_workflow(
-        &self,
-        session_id: impl Into<String>,
-        workflow_id: impl Into<String>,
-        context: serde_json::Value,
-        max_rounds: bot_core::WorkflowMaxRounds,
-    ) -> anyhow::Result<bot_core::WorkflowInstance> {
-        request(&self.commands, |reply| Command::StartWorkflow {
-            session_id: session_id.into(),
-            workflow_id: workflow_id.into(),
-            context,
-            max_rounds,
-            reply,
-        })
-        .await
-    }
-    pub async fn pause_workflow(&self, session_id: impl Into<String>) -> anyhow::Result<()> {
-        request(&self.commands, |reply| Command::PauseWorkflow {
-            session_id: session_id.into(),
-            reply,
-        })
-        .await
-    }
-    pub async fn stop_workflow(&self, session_id: impl Into<String>) -> anyhow::Result<()> {
-        request(&self.commands, |reply| Command::StopWorkflow {
-            session_id: session_id.into(),
-            reply,
-        })
-        .await
-    }
-    pub async fn model_inputs(
-        &self,
-        session_id: impl Into<String>,
-        limit: Option<usize>,
-    ) -> anyhow::Result<Vec<serde_json::Value>> {
-        request(&self.commands, |reply| Command::ModelInputs {
-            session_id: session_id.into(),
-            limit,
-            reply,
-        })
-        .await
-    }
-    pub async fn context_estimate(&self, session_id: impl Into<String>) -> anyhow::Result<u32> {
-        request(&self.commands, |reply| Command::ContextEstimate {
-            session_id: session_id.into(),
-            reply,
-        })
-        .await
-    }
-    pub async fn sub_sessions(
-        &self,
-        parent_id: impl Into<String>,
-    ) -> anyhow::Result<Vec<crate::session::SubSession>> {
-        Ok(self
-            .session(parent_id)
-            .await?
-            .map(|session| session.sub_sessions)
-            .unwrap_or_default())
-    }
-    pub async fn sub_session_events(
-        &self,
-        session_id: impl Into<String>,
-        offset: u64,
-        limit: usize,
-    ) -> anyhow::Result<SubSessionEventPage> {
-        request(&self.commands, |reply| Command::SubSessionEvents {
-            session_id: session_id.into(),
-            offset,
-            limit,
-            reply,
-        })
-        .await
-    }
-    pub async fn steer_sub_session(
-        &self,
-        thread_id: impl Into<String>,
-        content: Content,
-    ) -> anyhow::Result<SteerSubmitResult> {
-        request(&self.commands, |reply| Command::SteerSubSession {
-            thread_id: thread_id.into(),
-            content,
-            config: self.config.clone(),
-            reply,
-        })
-        .await
-    }
-    pub async fn cancel_sub_session(&self, thread_id: impl Into<String>) -> anyhow::Result<bool> {
-        request(&self.commands, |reply| Command::CancelSubSession {
-            thread_id: thread_id.into(),
             reply,
         })
         .await
@@ -1111,18 +1147,20 @@ impl ChannelHandle {
         })
         .await
     }
-    pub async fn fork_session(
+    pub async fn fork_session_at(
         &self,
         source_id: impl Into<String>,
+        message_id: impl Into<String>,
+        platform: impl Into<String>,
         channel_id: impl Into<String>,
         title: Option<String>,
     ) -> anyhow::Result<Option<Session>> {
-        request(&self.commands, |reply| Command::ForkSession {
+        request(&self.commands, |reply| Command::ForkSessionAt {
             source_id: source_id.into(),
-            platform: self.config.id.clone(),
+            message_id: message_id.into(),
+            platform: platform.into(),
             channel_id: channel_id.into(),
             title,
-            user_id: self.config.sender_user_id.clone(),
             reply,
         })
         .await
@@ -1144,30 +1182,6 @@ impl ChannelHandle {
         })
         .await
     }
-    pub async fn run(&self, request_: RunRequest) -> anyhow::Result<RunHandle> {
-        let config = self.config.clone();
-        request(&self.commands, |reply| Command::Run {
-            request: request_,
-            config,
-            reply,
-        })
-        .await
-    }
-    pub async fn steer(&self, request_: RunRequest) -> anyhow::Result<SteerSubmitResult> {
-        self.submit(request_, false).await
-    }
-    pub async fn next_turn(&self, request_: RunRequest) -> anyhow::Result<SteerSubmitResult> {
-        self.submit(request_, true).await
-    }
-    async fn submit(&self, request_: RunRequest, next: bool) -> anyhow::Result<SteerSubmitResult> {
-        request(&self.commands, |reply| Command::Submit {
-            request: request_,
-            config: self.config.clone(),
-            next,
-            reply,
-        })
-        .await
-    }
     pub async fn cancel(&self, run_id: u64) -> anyhow::Result<bool> {
         request(&self.commands, |reply| Command::Cancel {
             run_id,
@@ -1178,6 +1192,70 @@ impl ChannelHandle {
     }
     pub async fn active_runs(&self) -> anyhow::Result<Vec<ActiveRunInfo>> {
         request(&self.commands, |reply| Command::ActiveRuns { reply }).await
+    }
+
+    pub fn channel(&self, config: ChannelConfig) -> ChannelHandle {
+        ChannelHandle {
+            application: self.clone(),
+            config,
+        }
+    }
+    /// Submit a chat turn when the stream is first polled.
+    ///
+    /// A new run yields its control, its events, and one terminal item
+    /// (`Finished` or an error). Input accepted by an existing run yields only
+    /// a receipt. Its events continue on the original stream.
+    ///
+    /// The source defaults to the application's ID. Dropping the stream
+    /// detaches delivery; use the control to cancel a run.
+    pub fn chat(
+        &self,
+        mut request_: RunRequest,
+    ) -> impl futures::Stream<Item = anyhow::Result<ChatResponse>> + Send + 'static {
+        let commands = self.commands.clone();
+        let config = request_
+            .source
+            .take()
+            .unwrap_or_else(|| ChannelConfig::new(self.app_id()));
+        async_stream::try_stream! {
+            let submission = request(&commands, |reply| Command::Run {
+                request: request_,
+                config,
+                reply: RunReply::Submit(reply),
+            }).await?;
+            match submission {
+                TurnSubmission::Run(mut run) => {
+                    yield ChatResponse::Started(run.control());
+                    let mut completion = Ok(ChatCompletion::Completed);
+                    while let Some(event) = run.recv().await {
+                        match event {
+                            ApplicationEvent::Cat(bot_core::CatEvent::Done) => {}
+                            ApplicationEvent::Cat(bot_core::CatEvent::Cancelled) => {
+                                if matches!(completion, Ok(ChatCompletion::Completed)) {
+                                    completion = Ok(ChatCompletion::Cancelled);
+                                }
+                            }
+                            ApplicationEvent::Cat(bot_core::CatEvent::UserInterrupted { reason }) => {
+                                if completion.is_ok() {
+                                    completion = Ok(ChatCompletion::Interrupted { reason });
+                                }
+                            }
+                            ApplicationEvent::Cat(bot_core::CatEvent::Error(error)) => {
+                                completion = Err(error);
+                            }
+                            ApplicationEvent::Done => {
+                                yield ChatResponse::Finished(completion?);
+                                return;
+                            }
+                            event => yield ChatResponse::Event(event),
+                        }
+                    }
+                    Err(anyhow!("chat run stream closed before completion"))?;
+                }
+                TurnSubmission::Steer(event) => yield ChatResponse::Steer(event),
+                TurnSubmission::NextTurn(event) => yield ChatResponse::NextTurn(event),
+            }
+        }
     }
     pub async fn hooks(&self) -> anyhow::Result<Vec<bot_core::HookStatus>> {
         request(&self.commands, |reply| Command::Hooks { reply }).await
@@ -1226,18 +1304,436 @@ impl ChannelHandle {
         };
         Ok(HookMutationResult { found, hook })
     }
+    pub async fn reload_models(
+        &self,
+        models: PathBuf,
+        default: String,
+        compaction_percent: usize,
+        credentials: std::collections::BTreeMap<String, String>,
+    ) -> anyhow::Result<()> {
+        request(&self.commands, |reply| Command::ReloadModels {
+            models, default, compaction_percent, credentials, reply,
+        }).await
+    }
+
     pub async fn reload_hooks(&self) -> anyhow::Result<HookReloadReport> {
         request(&self.commands, |reply| Command::ReloadHooks { reply }).await
     }
 }
 
+#[derive(Clone)]
+pub struct ChannelHandle {
+    application: ApplicationHandle,
+    config: ChannelConfig,
+}
+
+impl ChannelHandle {
+    pub fn app_id(&self) -> &str {
+        self.application.app_id()
+    }
+    pub fn application_info(&self) -> ApplicationInfo {
+        self.application.info()
+    }
+    pub async fn resolve_session(&self, channel_id: impl Into<String>) -> anyhow::Result<Session> {
+        self.application
+            .resolve_session(self.config.id.clone(), channel_id)
+            .await
+    }
+    pub async fn sessions(&self) -> anyhow::Result<Vec<Session>> {
+        self.application.sessions().await
+    }
+    pub async fn session(&self, id: impl Into<String>) -> anyhow::Result<Option<Session>> {
+        self.application.session(id).await
+    }
+    pub async fn catalog(&self) -> anyhow::Result<ApplicationCatalog> {
+        self.application.catalog().await
+    }
+    pub async fn patch_session(
+        &self,
+        id: impl Into<String>,
+        patch: SessionPatch,
+    ) -> anyhow::Result<Option<Session>> {
+        self.application.patch_session(id, patch).await
+    }
+    pub async fn effective_session_config(
+        &self,
+        id: impl Into<String>,
+    ) -> anyhow::Result<Option<EffectiveSessionConfig>> {
+        let Some(session) = self.session(id).await? else {
+            return Ok(None);
+        };
+        let model_profile_id = session
+            .metadata
+            .get(crate::SESSION_MODEL_PROFILE_METADATA_KEY)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let agent_id = session
+            .metadata
+            .get(crate::SESSION_AGENT_ID_METADATA_KEY)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(&session.root_agent_id)
+            .to_string();
+        let reasoning_effort = session
+            .metadata
+            .get(crate::app::SESSION_REASONING_EFFORT_METADATA_KEY)
+            .and_then(serde_json::Value::as_str)
+            .and_then(ReasoningEffort::parse);
+        let workspace = session
+            .metadata
+            .get("tui_workspace_dir")
+            .and_then(serde_json::Value::as_str)
+            .map(PathBuf::from);
+        let input_history = session
+            .metadata
+            .get(crate::SESSION_INPUT_HISTORY_METADATA_KEY)
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        Ok(Some(EffectiveSessionConfig {
+            session,
+            model_profile_id,
+            agent_id,
+            reasoning_effort,
+            workspace,
+            input_history,
+        }))
+    }
+    pub async fn compact(&self, id: impl Into<String>) -> anyhow::Result<usize> {
+        self.application.compact(id).await
+    }
+    pub async fn decide_approval(
+        &self,
+        id: impl Into<String>,
+        decision: ToolApprovalDecision,
+    ) -> anyhow::Result<Option<ToolApprovalRequest>> {
+        self.application.decide_approval(id, decision).await
+    }
+    pub async fn answer_user_question(
+        &self,
+        id: impl Into<String>,
+        response: UserQuestionResponse,
+    ) -> anyhow::Result<Option<UserQuestionRequest>> {
+        self.application.answer_user_question(id, response).await
+    }
+    pub async fn cancel_user_question(
+        &self,
+        id: impl Into<String>,
+        source: Option<String>,
+    ) -> anyhow::Result<Option<UserQuestionRequest>> {
+        self.application.cancel_user_question(id, source).await
+    }
+    pub async fn record_sub_session(
+        &self,
+        parent_id: impl Into<String>,
+        event: SubSessionEvent,
+    ) -> anyhow::Result<String> {
+        request(&self.application.commands, |reply| Command::RecordSubSession {
+            parent_id: parent_id.into(),
+            event,
+            config: self.config.clone(),
+            reply,
+        })
+        .await
+    }
+    pub async fn preprocess_command(
+        &self,
+        session_id: impl Into<String>,
+        command: impl Into<String>,
+    ) -> anyhow::Result<CommandPreprocessResult> {
+        self.application.preprocess_command(session_id, command).await
+    }
+    pub async fn background_tasks(
+        &self,
+        session_id: impl Into<String>,
+    ) -> anyhow::Result<Vec<bot_core::ToolTaskRecord>> {
+        request(&self.application.commands, |reply| Command::BackgroundTasks {
+            session_id: session_id.into(),
+            reply,
+        })
+        .await
+    }
+    pub async fn tool_tasks(
+        &self,
+        session_id: impl Into<String>,
+    ) -> anyhow::Result<Vec<bot_core::ToolTaskRecord>> {
+        self.application.tool_tasks(session_id).await
+    }
+    pub async fn background_task(
+        &self,
+        task_id: impl Into<String>,
+    ) -> anyhow::Result<Option<bot_core::ToolTaskRecord>> {
+        request(&self.application.commands, |reply| Command::BackgroundTask {
+            task_id: task_id.into(),
+            reply,
+        })
+        .await
+    }
+    pub async fn cancel_background_task(
+        &self,
+        task_id: impl Into<String>,
+    ) -> anyhow::Result<Option<bot_core::ToolTaskRecord>> {
+        request(&self.application.commands, |reply| Command::CancelBackgroundTask {
+            task_id: task_id.into(),
+            reply,
+        })
+        .await
+    }
+    pub async fn wait_background_task(
+        &self,
+        task_id: impl Into<String>,
+    ) -> anyhow::Result<Option<bot_core::ToolTaskRecord>> {
+        request(&self.application.commands, |reply| Command::WaitBackgroundTask {
+            task_id: task_id.into(),
+            reply,
+        })
+        .await
+    }
+    pub async fn todo(&self, session_id: impl Into<String>) -> anyhow::Result<Option<String>> {
+        request(&self.application.commands, |reply| Command::Todo {
+            session_id: session_id.into(),
+            reply,
+        })
+        .await
+    }
+    pub async fn workflow_status(
+        &self,
+        session_id: impl Into<String>,
+    ) -> anyhow::Result<Option<bot_core::WorkflowInstance>> {
+        request(&self.application.commands, |reply| Command::WorkflowStatus {
+            session_id: session_id.into(),
+            reply,
+        })
+        .await
+    }
+    pub async fn start_workflow(
+        &self,
+        session_id: impl Into<String>,
+        workflow_id: impl Into<String>,
+        context: serde_json::Value,
+        max_rounds: bot_core::WorkflowMaxRounds,
+    ) -> anyhow::Result<bot_core::WorkflowInstance> {
+        request(&self.application.commands, |reply| Command::StartWorkflow {
+            session_id: session_id.into(),
+            workflow_id: workflow_id.into(),
+            context,
+            max_rounds,
+            reply,
+        })
+        .await
+    }
+    pub async fn pause_workflow(&self, session_id: impl Into<String>) -> anyhow::Result<()> {
+        request(&self.application.commands, |reply| Command::PauseWorkflow {
+            session_id: session_id.into(),
+            reply,
+        })
+        .await
+    }
+    pub async fn stop_workflow(&self, session_id: impl Into<String>) -> anyhow::Result<()> {
+        request(&self.application.commands, |reply| Command::StopWorkflow {
+            session_id: session_id.into(),
+            reply,
+        })
+        .await
+    }
+    pub async fn model_inputs(
+        &self,
+        session_id: impl Into<String>,
+        limit: Option<usize>,
+    ) -> anyhow::Result<Vec<serde_json::Value>> {
+        request(&self.application.commands, |reply| Command::ModelInputs {
+            session_id: session_id.into(),
+            limit,
+            reply,
+        })
+        .await
+    }
+    pub async fn context_estimate(&self, session_id: impl Into<String>) -> anyhow::Result<u32> {
+        request(&self.application.commands, |reply| Command::ContextEstimate {
+            session_id: session_id.into(),
+            reply,
+        })
+        .await
+    }
+    pub async fn sub_sessions(
+        &self,
+        parent_id: impl Into<String>,
+    ) -> anyhow::Result<Vec<crate::session::SubSession>> {
+        Ok(self
+            .session(parent_id)
+            .await?
+            .map(|session| session.sub_sessions)
+            .unwrap_or_default())
+    }
+    pub async fn sub_session_events(
+        &self,
+        session_id: impl Into<String>,
+        offset: u64,
+        limit: usize,
+    ) -> anyhow::Result<SubSessionEventPage> {
+        request(&self.application.commands, |reply| Command::SubSessionEvents {
+            session_id: session_id.into(),
+            offset,
+            limit,
+            reply,
+        })
+        .await
+    }
+    pub async fn steer_sub_session(
+        &self,
+        thread_id: impl Into<String>,
+        content: Content,
+    ) -> anyhow::Result<SteerSubmitResult> {
+        request(&self.application.commands, |reply| Command::SteerSubSession {
+            thread_id: thread_id.into(),
+            content,
+            config: self.config.clone(),
+            reply,
+        })
+        .await
+    }
+    pub async fn cancel_sub_session(&self, thread_id: impl Into<String>) -> anyhow::Result<bool> {
+        request(&self.application.commands, |reply| Command::CancelSubSession {
+            thread_id: thread_id.into(),
+            reply,
+        })
+        .await
+    }
+    pub async fn rename_session(
+        &self,
+        id: impl Into<String>,
+        title: impl Into<String>,
+    ) -> anyhow::Result<Option<Session>> {
+        self.application.rename_session(id, title).await
+    }
+    pub async fn fork_session(
+        &self,
+        source_id: impl Into<String>,
+        channel_id: impl Into<String>,
+        title: Option<String>,
+    ) -> anyhow::Result<Option<Session>> {
+        request(&self.application.commands, |reply| Command::ForkSession {
+            source_id: source_id.into(),
+            platform: self.config.id.clone(),
+            channel_id: channel_id.into(),
+            title,
+            user_id: self.config.sender_user_id.clone(),
+            reply,
+        })
+        .await
+    }
+    pub async fn fork_session_at(
+        &self,
+        source_id: impl Into<String>,
+        message_id: impl Into<String>,
+        channel_id: impl Into<String>,
+        title: Option<String>,
+    ) -> anyhow::Result<Option<Session>> {
+        self.application
+            .fork_session_at(
+                source_id,
+                message_id,
+                self.config.id.clone(),
+                channel_id,
+                title,
+            )
+            .await
+    }
+    pub async fn delete_session(&self, id: impl Into<String>) -> anyhow::Result<Option<Session>> {
+        self.application.delete_session(id).await
+    }
+    pub async fn history(
+        &self,
+        id: impl Into<String>,
+    ) -> anyhow::Result<Vec<ThreadHistoryMessage>> {
+        self.application.history(id).await
+    }
+    pub async fn run(&self, request_: RunRequest) -> anyhow::Result<RunHandle> {
+        let config = self.config.clone();
+        request(&self.application.commands, |reply| Command::Run {
+            request: request_,
+            config,
+            reply: RunReply::Explicit(reply),
+        })
+        .await
+    }
+    /// Choose a new turn, a steer, or a queued next turn in the application worker.
+    pub async fn submit_turn(&self, request_: RunRequest) -> anyhow::Result<TurnSubmission> {
+        request(&self.application.commands, |reply| Command::Run {
+            request: request_,
+            config: self.config.clone(),
+            reply: RunReply::Submit(reply),
+        }).await
+    }
+    pub async fn run_exclusive(&self, request_: RunRequest) -> anyhow::Result<RunHandle> {
+        request(&self.application.commands, |reply| Command::Run {
+            request: request_,
+            config: self.config.clone(),
+            reply: RunReply::Exclusive(reply),
+        }).await
+    }
+    pub async fn steer(&self, request_: RunRequest) -> anyhow::Result<SteerSubmitResult> {
+        self.submit(request_, false).await
+    }
+    pub async fn next_turn(&self, request_: RunRequest) -> anyhow::Result<SteerSubmitResult> {
+        self.submit(request_, true).await
+    }
+    async fn submit(&self, request_: RunRequest, next: bool) -> anyhow::Result<SteerSubmitResult> {
+        request(&self.application.commands, |reply| Command::Submit {
+            request: request_,
+            config: self.config.clone(),
+            next,
+            reply,
+        })
+        .await
+    }
+    pub async fn cancel(&self, run_id: u64) -> anyhow::Result<bool> {
+        self.application.cancel(run_id).await
+    }
+    pub async fn active_runs(&self) -> anyhow::Result<Vec<ActiveRunInfo>> {
+        self.application.active_runs().await
+    }
+    pub async fn hooks(&self) -> anyhow::Result<Vec<bot_core::HookStatus>> {
+        self.application.hooks().await
+    }
+    pub async fn set_hook_trusted(
+        &self,
+        hash: impl Into<String>,
+        trusted: bool,
+    ) -> anyhow::Result<HookMutationResult> {
+        self.application.set_hook_trusted(hash, trusted).await
+    }
+    pub async fn set_hook_enabled(
+        &self,
+        hash: impl Into<String>,
+        enabled: bool,
+    ) -> anyhow::Result<HookMutationResult> {
+        self.application.set_hook_enabled(hash, enabled).await
+    }
+    pub async fn reload_hooks(&self) -> anyhow::Result<HookReloadReport> {
+        self.application.reload_hooks().await
+    }
+}
+
 enum Command {
+    ProtectSecrets{entries:std::collections::HashMap<String,String>,reply:oneshot::Sender<anyhow::Result<()>>},
     ContextEstimate {
         session_id: String,
         reply: oneshot::Sender<anyhow::Result<u32>>,
     },
     Catalog {
         reply: oneshot::Sender<anyhow::Result<ApplicationCatalog>>,
+    },
+    BindDesktopSession {
+        id: String,
+        expected_update: String,
+        platform: String,
+        channel_id: String,
+        fields: serde_json::Map<String, serde_json::Value>,
+        reply: oneshot::Sender<anyhow::Result<Session>>,
+    },
+    FillSessionMetadata {
+        defaults: Vec<(String, serde_json::Map<String, serde_json::Value>)>,
+        reply: oneshot::Sender<anyhow::Result<usize>>,
     },
     PatchSession {
         id: String,
@@ -1275,6 +1771,10 @@ enum Command {
         reply: oneshot::Sender<anyhow::Result<CommandPreprocessResult>>,
     },
     BackgroundTasks {
+        session_id: String,
+        reply: oneshot::Sender<anyhow::Result<Vec<bot_core::ToolTaskRecord>>>,
+    },
+    ToolTasks {
         session_id: String,
         reply: oneshot::Sender<anyhow::Result<Vec<bot_core::ToolTaskRecord>>>,
     },
@@ -1346,6 +1846,12 @@ enum Command {
         id: String,
         reply: oneshot::Sender<anyhow::Result<Option<Session>>>,
     },
+    BeginSessionTitle {
+        id: String,
+        user: String,
+        options: RunOptions,
+        reply: oneshot::Sender<anyhow::Result<Option<PendingSessionTitle>>>,
+    },
     RenameSession {
         id: String,
         title: String,
@@ -1359,6 +1865,14 @@ enum Command {
         user_id: Option<String>,
         reply: oneshot::Sender<anyhow::Result<Option<Session>>>,
     },
+    ForkSessionAt {
+        source_id: String,
+        message_id: String,
+        platform: String,
+        channel_id: String,
+        title: Option<String>,
+        reply: oneshot::Sender<anyhow::Result<Option<Session>>>,
+    },
     DeleteSession {
         id: String,
         reply: oneshot::Sender<anyhow::Result<Option<Session>>>,
@@ -1370,7 +1884,7 @@ enum Command {
     Run {
         request: RunRequest,
         config: ChannelConfig,
-        reply: oneshot::Sender<anyhow::Result<RunHandle>>,
+        reply: RunReply,
     },
     Submit {
         request: RunRequest,
@@ -1402,6 +1916,13 @@ enum Command {
     ReloadHooks {
         reply: oneshot::Sender<anyhow::Result<HookReloadReport>>,
     },
+    ReloadModels {
+        models: PathBuf,
+        default: String,
+        compaction_percent: usize,
+        credentials: std::collections::BTreeMap<String, String>,
+        reply: oneshot::Sender<anyhow::Result<()>>,
+    },
     RunFinished(u64),
     Shutdown(oneshot::Sender<anyhow::Result<()>>),
 }
@@ -1411,6 +1932,9 @@ struct ActiveRun {
     cancel: CancellationToken,
     stop_delivery: CancellationToken,
     join: tokio::task::JoinHandle<()>,
+    background_waiting: Rc<Cell<bool>>,
+    resources: Vec<RunResource>,
+    run_context: serde_json::Map<String, serde_json::Value>,
 }
 
 async fn request<T>(
@@ -1515,11 +2039,14 @@ async fn build_runtime(
     include_default_skills: bool,
     file_skills: bool,
     discover_hooks: bool,
+    hook_data_dir: PathBuf,
     hook_sources: Vec<bot_core::HookSource>,
     credentials: Option<std::collections::BTreeMap<String, String>>,
     configured_secret_store: Option<SecretStore>,
     agent_tracing: bot_core::AgentTracingOptions,
     a2a_delegate_transport: Arc<dyn bot_core::A2aDelegateTransport>,
+    runtime_config: ApplicationRuntimeConfig,
+    resolved_paths: Option<ApplicationResolvedPaths>,
 ) -> anyhow::Result<Rc<Runtime>> {
     std::fs::create_dir_all(&data_dir)?;
     let bridge: Arc<dyn ImFileBridge> = Arc::new(LocalImFileBridge::new(None));
@@ -1538,42 +2065,56 @@ async fn build_runtime(
                 .filter(|value| !value.is_empty())
         })
         .or_else(|| {
-            crate::runtime_config::load_runtime_config(source)
-                .ok()
-                .flatten()
-                .map(|config| config.model_profile)
+            match resolved_paths.as_ref() {
+                Some(paths) => {
+                    crate::runtime_config::load_runtime_config_at(&paths.runtime_config, &data_dir)
+                }
+                None => crate::runtime_config::load_runtime_config(source),
+            }
+            .ok()
+            .flatten()
+            .map(|config| config.model_profile)
         });
     let hook_manager = bot_core::HookManager::with_sources(
         workspace.clone(),
-        data_dir.clone(),
+        hook_data_dir,
         discover_hooks,
         hook_sources,
     )
     .context("loading application hook sources")?;
-    let models_dir = std::env::var_os("REMI_MODELS_DIR")
-        .map(PathBuf::from)
+    let models_dir = resolved_paths
+        .as_ref()
+        .map(|paths| paths.models.clone())
+        .or_else(|| std::env::var_os("REMI_MODELS_DIR").map(PathBuf::from))
         .unwrap_or_else(|| source.join("models"));
-    let mut builder = CatBotBuilder::from_models_dir_with_api_keys(
+    let model_auth_data_dir = runtime_config.model_auth_data_dir.unwrap_or_else(|| data_dir.clone());
+    let mut builder = CatBotBuilder::from_models_dir_with_shared_auth(
         &data_dir,
         models_dir,
         selected.as_deref(),
         &secret_entries,
+        &model_auth_data_dir,
     )?
     .memory_dir(
-        std::env::var_os("REMI_MEMORY_DIR")
-            .map(PathBuf::from)
+        resolved_paths
+            .as_ref()
+            .map(|paths| paths.memory.clone())
+            .or_else(|| std::env::var_os("REMI_MEMORY_DIR").map(PathBuf::from))
             .unwrap_or_else(|| data_dir.join("memory")),
     )
     .workspace(workspace)
     .agent_tracing(agent_tracing)
     .a2a_delegate_transport(a2a_delegate_transport)
     .hook_manager(hook_manager);
-    let runtime_config_path = std::env::var_os("REMI_RUNTIME_CONFIG")
-        .map(PathBuf::from)
+    let runtime_config_path = resolved_paths.as_ref().map(|paths| paths.runtime_config.clone())
+        .or_else(|| std::env::var_os("REMI_RUNTIME_CONFIG").map(PathBuf::from))
         .unwrap_or_else(|| source.join("runtime.yaml"));
     if let Some(runtime_config) =
         crate::runtime_config::load_runtime_config_at(&runtime_config_path, source)?
     {
+        builder = builder
+            .compact_tools(runtime_config.compact_tools)
+            .web_search_backend(runtime_config.search.backend);
         let config = runtime_config.experimental_jev_approval;
         if config.enabled {
             let dir = std::env::var_os("REMI_DECISION_MODELS_DIR")
@@ -1587,18 +2128,42 @@ async fn build_runtime(
             builder = builder.jev_approval(profile, key, config.min_low_probability_bps);
         }
     }
-    let agents_dir = std::env::var_os("REMI_AGENTS_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| data_dir.join("agents"));
-    let agents = bot_core::AgentRegistry::load(agents_dir)?;
-    if let Some(profile) = agents.get(&root_agent_id) {
-        builder = builder.agent_profile(profile.clone())?;
+    if let Some(config) = runtime_config.sandbox {
+        builder = builder.sandbox_config(config);
+    }
+    builder = builder.bash_experimental_pty_default(runtime_config.bash_experimental_pty_default).compaction_percent(runtime_config.compaction_percent);
+    for name in runtime_config.disabled_builtin_tools {
+        builder = builder.disable_builtin_tool(name);
+    }
+    let runtime_profile = runtime_config
+        .agent_profiles
+        .into_iter()
+        .find(|profile| profile.id == root_agent_id);
+    if let Some(profile) = runtime_profile {
+        builder = builder.agent_profile(profile)?;
+    } else {
+        let agents_dir = resolved_paths
+            .as_ref()
+            .map(|paths| paths.agents.clone())
+            .or_else(|| std::env::var_os("REMI_AGENTS_DIR").map(PathBuf::from))
+            .unwrap_or_else(|| data_dir.join("agents"));
+        let agents = bot_core::AgentRegistry::load(agents_dir)?;
+        if let Some(profile) = agents.get(&root_agent_id) {
+            builder = builder.agent_profile(profile.clone())?;
+        }
     }
     builder = builder
         .im_bridge(bridge.clone())
         .include_default_agents(false)
         .include_default_skills(include_default_skills)
         .file_skills(file_skills);
+    if let Some(paths) = &resolved_paths {
+        builder = builder
+            .agents_dir(paths.agents.clone())
+            .skills_dirs(paths.skills.clone())
+            .tasks_dir(paths.tasks.clone())
+            .workflows_dir(paths.workflows.clone());
+    }
     for tool in tools {
         builder = builder.enabled_tool(tool);
     }
@@ -1608,20 +2173,24 @@ async fn build_runtime(
     for skill in builtin_skills {
         builder = builder.builtin_skill(skill);
     }
-    let bot = Rc::new(builder.build()?);
+    let bot = Rc::new(builder.build_with_shared_model_auth(model_auth_data_dir)?);
     bot.update_secret_redactor(&crate::secret_store::redaction_entries(&secret_entries));
     let secret_store = Arc::new(tokio::sync::Mutex::new(secrets));
     Ok(Rc::new(Runtime {
         bot,
         secret_store,
         user_store: Arc::new(UserStore::load(
-            std::env::var_os("REMI_USERS_PATH")
-                .map(PathBuf::from)
+            resolved_paths
+                .as_ref()
+                .map(|paths| paths.users.clone())
+                .or_else(|| std::env::var_os("REMI_USERS_PATH").map(PathBuf::from))
                 .unwrap_or_else(|| data_dir.join("users.json")),
         )?),
         sessions: Arc::new(tokio::sync::Mutex::new(SessionRuntime::load_path(
-            std::env::var_os("REMI_SESSIONS_PATH")
-                .map(PathBuf::from)
+            resolved_paths
+                .as_ref()
+                .map(|paths| paths.sessions.clone())
+                .or_else(|| std::env::var_os("REMI_SESSIONS_PATH").map(PathBuf::from))
                 .unwrap_or_else(|| data_dir.join("sessions.json")),
         )?)),
         im_bridge: bridge,
@@ -1631,22 +2200,30 @@ async fn build_runtime(
 }
 
 fn chat_request(
-    request: RunRequest,
+    mut request: RunRequest,
     config: ChannelConfig,
     cancel: Option<CancellationToken>,
     app_id: &str,
 ) -> ChatRequest {
+    if !request.run_context.is_empty() {
+        let mut context = match request.host_context.take() {
+            Some(serde_json::Value::Object(context)) => context,
+            _ => serde_json::Map::new(),
+        };
+        context.extend(request.run_context);
+        request.host_context = Some(context.into());
+    }
     let mut result = ChatRequest::text(request.session_id, ChatChannel::Cli, "")
         .with_content(request.content)
         .with_platform(Some(config.id))
         .with_app_id(app_id)
         .with_host_context(request.host_context)
-        .with_output_protocol_prompt(request.output_context.map(|context| context.prompt()));
+        .with_output_protocol_prompt(request.output_protocol_prompt.or_else(|| request.output_context.map(|context| context.prompt())));
     if let Some(user_id) = config.sender_user_id {
         result = result.with_sender(user_id, config.sender_username);
     }
     if let Some(chat_type) = config.chat_type {
-        result = result.with_message(uuid::Uuid::new_v4().to_string(), chat_type);
+        result = result.with_message(request.source_message_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()), chat_type);
     }
     result = result.with_runtime_overrides(
         request.options.model_profile_id,
@@ -1666,6 +2243,7 @@ async fn dispatch(
     command_tx: mpsc::Sender<Command>,
     app_id: Arc<str>,
     telemetry: Option<Arc<crate::telemetry::ApplicationTelemetry>>,
+    usage_sink: Option<bot_core::usage::Sink>,
 ) {
     let (internal_tx, mut internal_rx) = mpsc::unbounded_channel();
     let mut runs: HashMap<u64, ActiveRun> = HashMap::new();
@@ -1675,20 +2253,32 @@ async fn dispatch(
         let Some(command) = command else { break };
         match command {
             Command::Catalog { reply } => {
+                let (default, models) = runtime.bot.current_model_catalog();
                 let value = runtime
                     .bot
                     .workflow_definitions()
                     .map(|workflows| ApplicationCatalog {
-                        default_model_profile_id: Some(
-                            runtime.bot.default_model_profile().id.clone(),
-                        ),
-                        models: runtime.bot.model_profiles().into_iter().cloned().collect(),
+                        default_model_profile_id: Some(default),
+                        models,
                         agents: runtime.bot.agent_profiles().into_iter().cloned().collect(),
                         skills: runtime.bot.skill_summaries(),
                         workflows,
                     })
                     .map_err(anyhow::Error::from);
                 let _ = reply.send(value);
+            }
+            Command::BindDesktopSession { id, expected_update, platform, channel_id, fields, reply } => {
+                let result = if runs.values().any(|run| run.session_id == id && !run.join.is_finished()) {
+                    Err(anyhow!("请等待会话运行结束再同步"))
+                } else {
+                    runtime.sessions.lock().await.bind_desktop_session(
+                        &id, &expected_update, &platform, &channel_id, fields,
+                    )
+                };
+                let _ = reply.send(result);
+            }
+            Command::FillSessionMetadata { defaults, reply } => {
+                let _ = reply.send(runtime.sessions.lock().await.fill_metadata(defaults));
             }
             Command::PatchSession { id, patch, reply } => {
                 let mut metadata = patch.metadata;
@@ -1709,7 +2299,7 @@ async fn dispatch(
                 let app_id = app_id.clone();
                 let session = runtime.sessions.lock().await.get(&id);
                 let data_dir = runtime.data_dir.clone();
-                tokio::task::spawn_local(async move {
+                tokio::task::spawn_local(bot_core::usage::scope(usage_sink.clone(), id.clone(), "compression", async move {
                     let model_profile_id = session.as_ref().and_then(|session| {
                         session
                             .metadata
@@ -1748,7 +2338,7 @@ async fn dispatch(
                         }
                     }
                     let _ = reply.send(value);
-                });
+                }));
             }
             Command::DecideApproval {
                 id,
@@ -1818,6 +2408,10 @@ async fn dispatch(
                     .tool_task_manager()
                     .list_session_background(&session_id)
                     .await;
+                let _ = reply.send(Ok(value));
+            }
+            Command::ToolTasks { session_id, reply } => {
+                let value = runtime.bot.tool_task_manager().list_session_timeline(&session_id).await;
                 let _ = reply.send(Ok(value));
             }
             Command::BackgroundTask { task_id, reply } => {
@@ -1995,6 +2589,10 @@ async fn dispatch(
                 }
                 let _ = reply.send(Ok(session));
             }
+            Command::BeginSessionTitle { id, user, options, reply } => {
+                let result = begin_session_title(&runtime, id, user, options, usage_sink.clone()).await;
+                let _ = reply.send(result);
+            }
             Command::RenameSession { id, title, reply } => {
                 let value = runtime.sessions.lock().await.rename(&id, &title);
                 let _ = reply.send(value);
@@ -2052,6 +2650,76 @@ async fn dispatch(
                                     Ok(_) => Err(anyhow!(error).context("copying forked session state (new session rolled back)")),
                                     Err(cleanup_error) => Err(anyhow!(error).context(format!("copying forked session state; rollback also failed: {cleanup_error:#}"))),
                                 }
+                            }
+                        }
+                    }
+                    other => other,
+                };
+                let _ = reply.send(value);
+            }
+            Command::ForkSessionAt {
+                source_id,
+                message_id,
+                platform,
+                channel_id,
+                title,
+                reply,
+            } => {
+                let fork_result = {
+                    runtime.sessions.lock().await.fork_session(
+                        &source_id,
+                        &platform,
+                        &channel_id,
+                        title,
+                    )
+                };
+                let value = match fork_result {
+                    Ok(Some(mut fork)) => {
+                        let copied = runtime
+                            .bot
+                            .fork_thread_data_at(&source_id, &fork.id, &message_id)
+                            .await;
+                        if let Err(error) = copied {
+                            let _ = runtime.sessions.lock().await.delete(&fork.id);
+                            let _ = runtime.bot.delete_thread_data(&fork.id, None).await;
+                            Err(anyhow!(error).context(
+                                "copying forked session history at selected message (new session rolled back)",
+                            ))
+                        } else {
+                            let metadata_result = {
+                                let mut sessions = runtime.sessions.lock().await;
+                                sessions
+                                    .set_metadata_string(
+                                        &fork.id,
+                                        SESSION_APP_ID_METADATA_KEY,
+                                        &app_id,
+                                    )
+                                    .and_then(|found| {
+                                        if found {
+                                            sessions.set_metadata_string(
+                                                &fork.id,
+                                                "forked_from_message_id",
+                                                &message_id,
+                                            )
+                                        } else {
+                                            Ok(false)
+                                        }
+                                    })
+                            };
+                            if !matches!(metadata_result, Ok(true)) {
+                                let _ = runtime.sessions.lock().await.delete(&fork.id);
+                                let _ = runtime.bot.delete_thread_data(&fork.id, None).await;
+                                Err(anyhow!("fork target disappeared while persisting metadata"))
+                            } else {
+                                fork.metadata.insert(
+                                    SESSION_APP_ID_METADATA_KEY.into(),
+                                    serde_json::Value::String(app_id.to_string()),
+                                );
+                                fork.metadata.insert(
+                                    "forked_from_message_id".into(),
+                                    serde_json::Value::String(message_id),
+                                );
+                                Ok(Some(fork))
                             }
                         }
                     }
@@ -2117,10 +2785,40 @@ async fn dispatch(
                 let _ = reply.send(Ok(value));
             }
             Command::Run {
-                request,
+                mut request,
                 config,
                 reply,
             } => {
+                let exclusive = request.exclusive || matches!(reply, RunReply::Exclusive(_));
+                if exclusive && runs.values()
+                    .any(|run| run.session_id == request.session_id && !run.join.is_finished())
+                {
+                    reply.send(Err(anyhow!("session is already running")));
+                    continue;
+                }
+                let reply = match reply {
+                    RunReply::Submit(reply) if !exclusive => {
+                        if let Some((_, active)) = runs.iter_mut()
+                            .filter(|(_, run)| run.session_id == request.session_id)
+                            .max_by_key(|(id, _)| *id)
+                        {
+                            let next = active.background_waiting.get();
+                            let mut queued_request = request.clone();
+                            queued_request.run_context = active.run_context.clone();
+                            let input = chat_request(queued_request, config.clone(), None, &app_id);
+                            let result = if next { runtime.submit_next_turn(input) } else { runtime.submit_steer(input) };
+                            if let SteerSubmitResult::Queued(event) = result {
+                                active.resources.extend(request.resource.take());
+                                let result = if next { TurnSubmission::NextTurn(event) } else { TurnSubmission::Steer(event) };
+                                let _ = reply.send(Ok(result));
+                                continue;
+                            }
+                        }
+                        RunReply::Submit(reply)
+                    }
+                    reply => reply,
+                };
+                let unified = !matches!(reply, RunReply::Explicit(_));
                 let id = next_id;
                 next_id += 1;
                 let session_id = request.session_id.clone();
@@ -2132,39 +2830,64 @@ async fn dispatch(
                 match metadata_updated {
                     Ok(true) => {}
                     Ok(false) => {
-                        let _ = reply.send(Err(anyhow!("session not found: {session_id}")));
+                        reply.send(Err(anyhow!("session not found: {session_id}")));
                         continue;
                     }
                     Err(error) => {
-                        let _ = reply.send(Err(error));
+                        reply.send(Err(error));
                         continue;
                     }
                 }
+                crate::command::restore_approval_mode(&runtime, &session_id).await;
+                let resources = request.resource.take().into_iter().collect();
+                let run_context = request.run_context.clone();
+                let background_waiting = Rc::new(Cell::new(false));
+                let run_background_waiting = background_waiting.clone();
+                let reservation = unified.then(|| runtime.bot.reserve_turn_queue(&session_id));
                 let cancel = CancellationToken::new();
                 let stop_delivery = CancellationToken::new();
                 let (event_tx, event_rx) = mpsc::channel(EVENT_CAPACITY);
                 let runtime = runtime.clone();
                 let finished = internal_tx.clone();
                 let run_cancel = cancel.clone();
-                let delivery_cancel = cancel.clone();
                 let run_stop_delivery = stop_delivery.clone();
                 let run_app_id = app_id.clone();
                 let run_session_id = session_id.clone();
                 let run_telemetry = telemetry.clone();
                 let span = tracing::info_span!("application.run", app_id = %run_app_id, session_id = %run_session_id, run_id = id);
-                let join = tokio::task::spawn_local(async move {
+                let usage_session = run_context.get("personalInterface")
+                    .and_then(serde_json::Value::as_str).unwrap_or(&session_id).to_owned();
+                let join = tokio::task::spawn_local(bot_core::usage::scope(usage_sink.clone(), usage_session, "chat", async move {
                     let sub_session_config = config.clone();
+                    let mut sub_session_tool_owners = HashMap::<String, String>::new();
                     let mut deliver_events = true;
-                    let mut stream = Box::pin(Rc::clone(&runtime).chat(chat_request(
+                    let _reservation = reservation;
+                    let mut request = chat_request(
                         request,
                         config,
                         Some(run_cancel),
                         &run_app_id,
-                    )));
+                    );
+                    request.steer_existing_turn = !unified;
+                    let mut stream = Box::pin(Rc::clone(&runtime).chat(request));
                     while let Some(event) = stream.next().await {
+                        match &event {
+                            CoreChatEvent::Bot(bot_core::CatEvent::BackgroundTasksWaiting { .. }) => run_background_waiting.set(true),
+                            CoreChatEvent::Bot(bot_core::CatEvent::SteerInjected(_)) => run_background_waiting.set(false),
+                            _ => {}
+                        }
                         if let CoreChatEvent::Bot(bot_core::CatEvent::SubSession(child)) = &event {
-                            if let Err(error) = record_sub_session(&runtime, &run_session_id, child, &run_app_id, &sub_session_config).await {
-                                tracing::warn!(error = %error, "failed to persist sub-session conversation");
+                            // A delegated stream can forward a child event as a sibling
+                            // of the event for the tool that started it.
+                            let parent = sub_session_tool_owners.get(&child.parent_tool_call_id)
+                                .unwrap_or(&run_session_id);
+                            match record_sub_session(&runtime, parent, child, &run_app_id, &sub_session_config).await {
+                                Ok(session_id) => {
+                                    if let ProtocolEvent::ToolCallStart { id, .. } = child.event.as_ref() {
+                                        sub_session_tool_owners.insert(id.clone(), session_id);
+                                    }
+                                }
+                                Err(error) => tracing::warn!(error = %error, "failed to persist sub-session conversation"),
                             }
                         }
                         if let CoreChatEvent::Bot(bot_core::CatEvent::ModelInputSnapshot(snapshot)) = &event {
@@ -2195,16 +2918,17 @@ async fn dispatch(
                             }
                             CoreChatEvent::Done => ApplicationEvent::Done,
                         };
+                        // Execution cancellation must still deliver History,
+                        // Cancelled and Done. Only shutdown/termination disables delivery.
                         tokio::select! {
                             result = event_tx.send(event) => {
                                 if result.is_err() { deliver_events = false; }
                             }
                             _ = run_stop_delivery.cancelled() => { deliver_events = false; }
-                            _ = delivery_cancel.cancelled() => { deliver_events = false; }
                         }
                     }
                     let _ = finished.send(Command::RunFinished(id));
-                }.instrument(span));
+                }).instrument(span));
                 runs.insert(
                     id,
                     ActiveRun {
@@ -2212,9 +2936,12 @@ async fn dispatch(
                         cancel,
                         stop_delivery,
                         join,
+                        background_waiting,
+                        resources,
+                        run_context,
                     },
                 );
-                let _ = reply.send(Ok(RunHandle {
+                reply.send(Ok(RunHandle {
                     id,
                     app_id: app_id.clone(),
                     rx: event_rx,
@@ -2289,6 +3016,7 @@ async fn dispatch(
                     .map_err(anyhow::Error::from);
                 let _ = reply.send(value);
             }
+            Command::ProtectSecrets{entries,reply}=>{runtime.bot.extend_secret_redactor(&entries);let _=reply.send(Ok(()));}
             Command::ReloadHooks { reply } => {
                 let manager = runtime.bot.hook_manager();
                 let value = match manager.reload().await {
@@ -2298,6 +3026,9 @@ async fn dispatch(
                     Err(error) => Err(anyhow!(error)),
                 };
                 let _ = reply.send(value);
+            }
+            Command::ReloadModels { models, default, compaction_percent, credentials, reply } => {
+                let _ = reply.send(runtime.bot.update_model_settings(&models, &default, compaction_percent, credentials));
             }
             Command::RunFinished(id) => {
                 runs.remove(&id);
@@ -2333,7 +3064,105 @@ fn interpret_legacy_app_id(session: &mut Session, app_id: &str) {
     }
 }
 
+async fn begin_session_title(
+    runtime: &Runtime,
+    id: String,
+    user: String,
+    options: RunOptions,
+    usage_sink: Option<bot_core::usage::Sink>,
+) -> anyhow::Result<Option<PendingSessionTitle>> {
+    let sessions = runtime.sessions.clone();
+    let mut store = sessions.lock().await;
+    let Some(session) = store.get(&id).filter(|s| s.title.is_none()) else {
+        return Ok(None);
+    };
+    let user = runtime.bot.redact_title_text(&user);
+    let fallback = if user.trim().is_empty() {
+        "图片对话"
+    } else {
+        &user
+    };
+    store.set_title_if_empty(&id, fallback)?;
+    let expected = store.get(&id).and_then(|s| s.title);
+    drop(store);
+
+    let stored = |key: &str| {
+        session
+            .metadata
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+    };
+    let generate = runtime.bot.session_title_generator(
+        options
+            .model_profile_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .or_else(|| stored(crate::SESSION_MODEL_PROFILE_METADATA_KEY)),
+        options
+            .agent_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .or_else(|| stored(SESSION_AGENT_ID_METADATA_KEY)),
+    )?;
+    let (finish, input) = oneshot::channel();
+    let (updated, result) = oneshot::channel();
+    tokio::task::spawn_local(async move {
+        let Ok(assistant) = input.await else { return };
+        let unchanged =
+            |store: &SessionRuntime| store.get(&id).is_some_and(|s| s.title == expected);
+        if !unchanged(&*sessions.lock().await) {
+            return;
+        }
+        let Ok(Ok(title)) = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            bot_core::usage::scope(usage_sink, id.clone(), "title", generate(user, assistant)),
+        )
+        .await
+        else {
+            tracing::debug!("session title unavailable, keeping provisional title");
+            return;
+        };
+        // Recheck under the write lock: a user may rename or delete during inference.
+        let mut store = sessions.lock().await;
+        if unchanged(&store) {
+            let _ = updated.send(matches!(store.rename(&id, &title), Ok(Some(_))));
+        }
+    });
+    Ok(Some(PendingSessionTitle {
+        finish,
+        updated: result,
+    }))
+}
+
 async fn record_sub_session(
+    runtime: &Rc<Runtime>,
+    parent_id: &str,
+    event: &SubSessionEvent,
+    app_id: &str,
+    config: &ChannelConfig,
+) -> anyhow::Result<String> {
+    let outer_id = record_one_sub_session(runtime, parent_id, event, app_id, config).await?;
+    let mut parent_id = outer_id.clone();
+    let mut protocol = event.event.as_ref();
+    while let ProtocolEvent::SubSession {
+        parent_tool_call_id, sub_thread_id, sub_run_id, agent_name, title, depth, event,
+    } = protocol {
+        let child = SubSessionEvent::new(
+            parent_tool_call_id.clone(),
+            ThreadId(sub_thread_id.clone()),
+            RunId(sub_run_id.clone()),
+            agent_name.clone(),
+            title.clone(),
+            *depth,
+            event.as_ref().clone(),
+        );
+        parent_id = record_one_sub_session(runtime, &parent_id, &child, app_id, config).await?;
+        protocol = event.as_ref();
+    }
+    Ok(outer_id)
+}
+
+async fn record_one_sub_session(
     runtime: &Rc<Runtime>,
     parent_id: &str,
     event: &SubSessionEvent,
@@ -2402,8 +3231,16 @@ async fn record_sub_session(
         ));
     }
     let mut sessions = runtime.sessions.lock().await;
+    // Desktop used the TUI binding for child sessions before sharing its run channel.
+    let platform = if config.id == "desktop"
+        && sessions.channel_session_id("tui", thread_id).is_some()
+    {
+        "tui"
+    } else {
+        config.id.as_str()
+    };
     let child =
-        if persists_session_state || sessions.channel_session_id(&config.id, thread_id).is_none() {
+        if persists_session_state || sessions.channel_session_id(platform, thread_id).is_none() {
             sessions.upsert_sub_session_channel(
                 parent_id,
                 thread_id,
@@ -2411,13 +3248,13 @@ async fn record_sub_session(
                 &event.agent_name,
                 event.title.clone(),
                 status,
-                &config.id,
+                platform,
                 &runtime.root_agent_id,
                 child_metadata,
             )?
         } else {
             let child_id = sessions
-                .channel_session_id(&config.id, thread_id)
+                .channel_session_id(platform, thread_id)
                 .context("sub-session channel disappeared")?;
             sessions
                 .get(&child_id)
@@ -2525,19 +3362,21 @@ mod tests {
     }
 
     fn application_e2e_sse_tool_call() -> String {
+        application_e2e_worker_chat("call-memory-worker", serde_json::json!({"agent":"local:worker"}))
+    }
+
+    fn application_e2e_worker_chat(id: &str, mut arguments: serde_json::Value) -> String {
+        arguments["message"] = serde_json::json!("Return MEMORY_A2A_CHILD_OK exactly.");
         let chunk = serde_json::json!({
             "choices": [{
                 "index": 0,
                 "delta": {"tool_calls": [{
                     "index": 0,
-                    "id": "call-memory-worker",
+                    "id": id,
                     "type": "function",
                     "function": {
-                        "name": "agent__worker",
-                        "arguments": serde_json::json!({
-                            "task": "Return MEMORY_A2A_CHILD_OK exactly.",
-                            "named": "memory-e2e"
-                        }).to_string()
+                        "name": "agent__chat",
+                        "arguments": arguments.to_string()
                     }
                 }]},
                 "finish_reason": null
@@ -2546,6 +3385,7 @@ mod tests {
         format!("data: {chunk}\n\ndata: [DONE]\n\n")
     }
     include!("application/portable_apps_test.rs");
+    include!("application/chat_stream_tests.rs");
 
     fn assert_send_sync<T: Send + Sync>() {}
     #[test]
@@ -2553,6 +3393,101 @@ mod tests {
         assert_send_sync::<ApplicationHandle>();
         assert_send_sync::<ChannelHandle>();
         assert_send_sync::<RunControl>();
+    }
+
+    #[tokio::test]
+    async fn session_title_is_tool_free_and_respects_manual_names() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(StdMutex::new(Vec::new()));
+        let state = ApplicationE2eModel {
+            requests: requests.clone(),
+            responses: Arc::new(StdMutex::new(VecDeque::from([
+                application_e2e_sse_text("“修复登录超时”"),
+                application_e2e_sse_text("  "),
+            ]))),
+        };
+        let server = tokio::spawn(async move {
+            let router = axum::Router::new()
+                .route(
+                    "/v1/chat/completions",
+                    axum::routing::post(application_e2e_model_response),
+                )
+                .with_state(state);
+            axum::serve(listener, router).await.unwrap();
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let model = serde_yaml::from_str(&format!(
+            "id: title-test\nname: Title test\nmodel: mock-model\nprovider: openai\nbase_url: http://{address}/v1\ncontext_tokens: 32768\nmax_output_tokens: 1024\nsupports_images: false\noverflow_bytes: 32768\ncontext_compaction: off\n"
+        )).unwrap();
+        let app = ApplicationBuilder::new(dir.path())
+            .workspace(dir.path())
+            .default_model("title-test")
+            .model_profile(model)
+            .credentials(std::collections::BTreeMap::from([(
+                "OPENAI_API_KEY".into(),
+                "test-only".into(),
+            )]))
+            .discover_hooks(false)
+            .include_default_skills(false)
+            .file_skills(false)
+            .spawn()
+            .await
+            .unwrap();
+        let handle = app.handle();
+        let channel = handle.channel(ChannelConfig::new("desktop"));
+        let id = channel.resolve_session("first").await.unwrap().id;
+        let job = handle
+            .begin_session_title(
+                &id,
+                "登录超时怎么办",
+                RunOptions::default().model_profile("").agent(""),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(requests.lock().unwrap().is_empty());
+        assert!(job.finish("检查连接").await);
+        assert_eq!(
+            handle.session(&id).await.unwrap().unwrap().title.as_deref(),
+            Some("修复登录超时")
+        );
+        assert!(handle
+            .begin_session_title(&id, "第二轮", RunOptions::default())
+            .await
+            .unwrap()
+            .is_none());
+        assert!(channel.history(&id).await.unwrap().is_empty());
+        let id = channel.resolve_session("manual").await.unwrap().id;
+        let job = handle
+            .begin_session_title(&id, "临时标题", RunOptions::default())
+            .await
+            .unwrap()
+            .unwrap();
+        handle.rename_session(&id, "手动命名").await.unwrap();
+        assert!(!job.finish("回复").await);
+        assert_eq!(
+            handle.session(&id).await.unwrap().unwrap().title.as_deref(),
+            Some("手动命名")
+        );
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        let id = channel.resolve_session("fallback").await.unwrap().id;
+        let job = handle
+            .begin_session_title(&id, "临时标题", RunOptions::default())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!job.finish("回复").await);
+        assert_eq!(
+            handle.session(&id).await.unwrap().unwrap().title.as_deref(),
+            Some("临时标题")
+        );
+        let recorded = requests.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2);
+        let request: serde_json::Value = serde_json::from_str(&recorded[0]).unwrap();
+        assert!(request["tools"].is_null() || request["tools"] == serde_json::json!([]));
+        assert!(recorded[0].contains("登录超时怎么办") && recorded[0].contains("检查连接"));
+        server.abort();
     }
 
     #[test]
@@ -2669,6 +3604,33 @@ mod tests {
             .err()
             .expect("zero sample rate should fail");
         assert!(error.to_string().contains("between 1 and 100"));
+    }
+
+    #[test]
+    fn runtime_configuration_is_instance_scoped() {
+        let profile = AgentProfile::from_markdown(
+            "---\nid: desktop\nname: Desktop\ntools: [powershell]\n---\nDesktop agent.",
+        )
+        .unwrap();
+        let builder = ApplicationBuilder::new("data").runtime_config(
+            ApplicationRuntimeConfig::default()
+                .sandbox(bot_core::SandboxConfig::NoSandbox {
+                    host_dir: PathBuf::from("workspace"),
+                })
+                .disable_builtin_tool("bash")
+                .agent_profile(profile),
+        );
+        assert_eq!(builder.runtime_config.disabled_builtin_tools, ["bash"]);
+        assert_eq!(builder.runtime_config.agent_profiles[0].id, "desktop");
+        assert!(builder.agent_profiles.is_empty());
+    }
+
+    #[test]
+    fn application_can_use_an_independent_hook_data_directory() {
+        let builder = ApplicationBuilder::new("application-data").hook_data_dir("shared-hooks");
+
+        assert_eq!(builder.data_dir, PathBuf::from("application-data"));
+        assert_eq!(builder.hook_data_dir, Some(PathBuf::from("shared-hooks")));
     }
 
     #[tokio::test]
@@ -2873,7 +3835,175 @@ mod tests {
             .unwrap();
         let parent = channel.session(&session.id).await.unwrap().unwrap();
         assert_eq!(parent.sub_sessions[0].status, "done");
+        let nested = SubSessionEvent::new(
+            "parent-tool",
+            ThreadId("child-thread".into()),
+            RunId("child-run".into()),
+            "coder",
+            None,
+            1,
+            ProtocolEvent::SubSession {
+                parent_tool_call_id: "nested-tool".into(),
+                sub_thread_id: "grandchild-thread".into(),
+                sub_run_id: "grandchild-run".into(),
+                agent_name: "acp".into(),
+                title: Some("grandchild".into()),
+                depth: 2,
+                event: Box::new(ProtocolEvent::RunStart {
+                    thread_id: "grandchild-thread".into(),
+                    run_id: "grandchild-run".into(),
+                    metadata: None,
+                }),
+            },
+        );
+        channel.record_sub_session(&session.id, nested).await.unwrap();
+        let persisted = channel.sessions().await.unwrap();
+        let grandchild = persisted.iter().find(|s| s.title.as_deref() == Some("grandchild")).unwrap();
+        assert_eq!(grandchild.metadata["sub_session_parent_session_id"], child.id);
+        let saved_child = persisted.iter().find(|s| s.id == child.id).unwrap();
+        assert_eq!(saved_child.sub_sessions[0].kind, SubSessionKind::Acp);
         application.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn subagent_a2a_approval_round_trip_waits_for_parent_decision() {
+        use axum::routing::post;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(StdMutex::new(Vec::new()));
+        let state = ApplicationE2eModel {
+            responses: Arc::new(StdMutex::new(VecDeque::from([
+                application_e2e_sse_tool_call(),
+                format!("data: {}\n\ndata: [DONE]\n\n", serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"guarded-call","type":"function","function":{"name":"test_guarded","arguments":"{}"}}]},"finish_reason":null}]})),
+                application_e2e_sse_text("MEMORY_A2A_CHILD_OK"),
+                application_e2e_sse_text("MEMORY_A2A_E2E_OK"),
+            ]))),
+            requests: Arc::clone(&requests),
+        };
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                axum::Router::new()
+                    .route("/v1/chat/completions", post(application_e2e_model_response))
+                    .with_state(state),
+            )
+            .await
+            .unwrap();
+        });
+
+        let data_dir = tempfile::tempdir().unwrap();
+        let model = bot_core::ModelProfileConfig {
+            id: "memory-e2e".into(),
+            name: "Memory A2A E2E".into(),
+            model: "mock-model".into(),
+            base_url: Some(format!("http://{address}/v1")),
+            thinking: None,
+            reasoning_effort: None,
+            max_output_tokens: 1024,
+            context_tokens: 16_384,
+            supports_images: false,
+            legacy_short_term_tokens: None,
+            overflow_bytes: 16_384,
+            context_compaction: bot_core::ContextCompactionMode::Off,
+            description: None,
+            provider: Some("openai".into()),
+            extra_options: serde_json::Map::new(),
+        };
+        let root = bot_core::AgentProfile {
+            id: "default".into(),
+            name: "Default".into(),
+            description: "E2E parent".into(),
+            model: Some("mock-model".into()),
+            base_url: None,
+            models: bot_core::AgentModelBindings::default(),
+            tools: vec!["agent__worker".into()],
+            delegates: vec!["worker".into()],
+            max_turns: Some(4),
+            persistent_sessions: true,
+            system_prompt: "Use the worker, then report its result.".into(),
+        };
+        let worker = bot_core::AgentProfile {
+            id: "worker".into(),
+            name: "Worker".into(),
+            description: "E2E child".into(),
+            model: Some("mock-model".into()),
+            base_url: None,
+            models: bot_core::AgentModelBindings::default(),
+            tools: vec!["test_guarded".into()],
+            delegates: Vec::new(),
+            max_turns: Some(2),
+            persistent_sessions: true,
+            system_prompt: "Return the requested marker.".into(),
+        };
+        let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = Arc::clone(&executions);
+        let guarded = DynamicTool::from_parts(
+            "test_guarded", "An inert tool requiring approval",
+            serde_json::json!({"type":"object","properties":{}}),
+            move |_args, _resume, _ctx| {
+                let observed = Arc::clone(&observed);
+                async move {
+                    observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok::<_, remi_agentloop::prelude::AgentError>(remi_agentloop::prelude::ToolResult::Output(
+                        futures::stream::iter(vec![remi_agentloop::prelude::ToolOutput::text("GUARDED_TOOL_EXECUTED")])
+                    ))
+                }
+            },
+        ).risk(bot_core::DynamicToolRisk::Medium);
+        let application = ApplicationBuilder::new(data_dir.path())
+            .tool(guarded)
+            .workspace(data_dir.path())
+            .default_model("memory-e2e")
+            .model_profile(model)
+            .agent_profile(root)
+            .agent_profile(worker)
+            .credentials(std::collections::BTreeMap::from([(
+                "OPENAI_API_KEY".to_string(),
+                "test-key".to_string(),
+            )]))
+            .discover_hooks(false)
+            .include_default_skills(false)
+            .file_skills(false)
+            .spawn()
+            .await
+            .unwrap();
+
+        let channel = application.handle().channel(ChannelConfig::new("tui"));
+        let session = channel.resolve_session("approval-round-trip").await.unwrap();
+        let mut run = channel.run(RunRequest::text(session.id, "Ask worker to run the guarded tool.")).await.unwrap();
+        let request = loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), run.recv()).await.unwrap().unwrap() {
+                ApplicationEvent::Cat(bot_core::CatEvent::ToolApprovalRequested(request))
+                    if request.tool_name == "test_guarded" => break request,
+                ApplicationEvent::Done => panic!("parent ended before receiving child approval"),
+                _ => {},
+            }
+        };
+        assert!(request.id.starts_with("a2a-"), "approval must cross the A2A proxy");
+        assert_eq!(request.platform.as_deref(), Some("a2a"));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(100);
+        while let Ok(Some(event)) = tokio::time::timeout_at(deadline, run.recv()).await {
+            match event {
+                ApplicationEvent::Cat(bot_core::CatEvent::ToolApprovalResolved { request: resolved, .. }) if resolved.id == request.id => panic!("child approval resolved without a caller decision"),
+                ApplicationEvent::Done => panic!("parent ended while child approval should be pending"),
+                _ => {},
+            }
+        }
+        assert_eq!(executions.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(channel.decide_approval(request.id.clone(), bot_core::ToolApprovalDecision::AllowOnce).await.unwrap().is_some());
+        let mut text = String::new();
+        while let Some(event) = tokio::time::timeout(std::time::Duration::from_secs(5), run.recv()).await.unwrap() {
+            match event {
+                ApplicationEvent::Cat(bot_core::CatEvent::Text(delta)) => text.push_str(&delta),
+                ApplicationEvent::Done => break,
+                _ => {},
+            }
+        }
+        assert_eq!(executions.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(text.contains("MEMORY_A2A_E2E_OK"), "{text}");
+        assert_eq!(requests.lock().unwrap().len(), 4);
+        application.shutdown().await.unwrap();
+        server.abort();
     }
 
     #[tokio::test]
@@ -3080,6 +4210,108 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn message_fork_round_trips_through_application_and_cleans_future_state() {
+        use remi_agentloop::prelude::Message;
+
+        let dir = tempfile::tempdir().unwrap();
+        let application = ApplicationBuilder::new(dir.path())
+            .workspace(dir.path())
+            .credentials(std::collections::BTreeMap::from([(
+                "OPENAI_API_KEY".to_string(),
+                "test-key".to_string(),
+            )]))
+            .discover_hooks(false)
+            .include_default_skills(false)
+            .file_skills(false)
+            .spawn()
+            .await
+            .unwrap();
+        let channel = application
+            .handle()
+            .channel(ChannelConfig::new("desktop-e2e"));
+        let source = channel.resolve_session("source-channel").await.unwrap();
+        let mut blocked = Message::assistant("background work still running");
+        blocked.metadata = Some(serde_json::json!({"fork_background_tasks": 1}));
+        let blocked_id = blocked.id.0.clone();
+        let mut boundary = Message::assistant("fork from this final answer");
+        boundary.metadata = Some(serde_json::json!({"fork_background_tasks": 0}));
+        let boundary_id = boundary.id.0.clone();
+        let messages = vec![
+            Message::user("first question"),
+            blocked,
+            Message::user("second question"),
+            boundary,
+            Message::user("future question"),
+            Message::assistant("future answer"),
+        ];
+        let source_memory = dir.path().join("memory").join(&source.id);
+        tokio::fs::create_dir_all(source_memory.join("mid_term"))
+            .await
+            .unwrap();
+        let mut ledger = Vec::new();
+        for message in &messages {
+            ledger.extend(serde_json::to_vec(message).unwrap());
+            ledger.push(b'\n');
+        }
+        tokio::fs::write(source_memory.join("short_term.jsonl"), ledger)
+            .await
+            .unwrap();
+        tokio::fs::write(
+            source_memory.join("user_state.json"),
+            br#"{"todos":[{"content":"future"}],"workflow":{"node":"future"}}"#,
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(source_memory.join("mid_term/future.md"), "future summary")
+            .await
+            .unwrap();
+
+        let source_history = channel.history(&source.id).await.unwrap();
+        assert_eq!(source_history.len(), 6);
+        assert!(!source_history[1].forkable);
+        assert_eq!(
+            source_history[1].fork_block_reason.as_deref(),
+            Some("background_tasks_pending")
+        );
+        assert!(source_history[3].forkable);
+        let sessions_before_rejected_fork = channel.sessions().await.unwrap().len();
+        assert!(channel
+            .fork_session_at(&source.id, &blocked_id, "blocked-target", None)
+            .await
+            .is_err());
+        assert_eq!(
+            channel.sessions().await.unwrap().len(),
+            sessions_before_rejected_fork
+        );
+
+        let target = channel
+            .fork_session_at(
+                &source.id,
+                &boundary_id,
+                "fork-target",
+                Some("Forked session".to_string()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(target.title.as_deref(), Some("Forked session"));
+        assert_eq!(target.metadata["forked_from_session_id"], source.id);
+        assert_eq!(target.metadata["forked_from_message_id"], boundary_id);
+        let target_history = channel.history(&target.id).await.unwrap();
+        assert_eq!(target_history.len(), 4);
+        assert_eq!(
+            target_history.last().unwrap().text,
+            "fork from this final answer"
+        );
+        assert_eq!(channel.history(&source.id).await.unwrap().len(), 6);
+        let target_memory = dir.path().join("memory").join(&target.id);
+        assert!(!target_memory.join("user_state.json").exists());
+        assert!(!target_memory.join("mid_term").exists());
+
+        application.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn cancelled_a2a_worker_can_retry_same_name_and_return_to_parent() {
         use axum::{
             body::{Body, Bytes},
@@ -3102,7 +4334,6 @@ mod tests {
             responses: Arc::new(StdMutex::new(VecDeque::from([
                 application_e2e_sse_tool_call(),
                 "__hold_child__".into(),
-                application_e2e_sse_tool_call().replace("call-memory-worker", "call-retry-worker"),
                 application_e2e_sse_text("CHILD_RETRY_OK"),
                 application_e2e_sse_text("PARENT_RETRY_OK"),
             ]))),
@@ -3160,22 +4391,46 @@ mod tests {
             .run(RunRequest::text(&session.id, "Ask the worker to inspect."))
             .await
             .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(10), started.notified())
-            .await
-            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                tokio::select! {
+                    _ = started.notified() => break,
+                    event = run.recv() => match event {
+                        Some(ApplicationEvent::Cat(bot_core::CatEvent::Error(error))) => panic!("run failed before child started: {error}"),
+                        Some(ApplicationEvent::Done) | None => panic!("run ended before child started"),
+                        _ => {}
+                    }
+                }
+            }
+        }).await.unwrap();
         assert!(run.cancel().await.unwrap());
+        let mut saw_cancelled = false;
+        let mut saw_done = false;
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             while let Some(event) = run.recv().await {
+                saw_cancelled |= matches!(event, ApplicationEvent::Cat(bot_core::CatEvent::Cancelled));
                 if matches!(event, ApplicationEvent::Done) {
+                    saw_done = true;
                     break;
                 }
             }
         })
         .await
         .unwrap();
+        assert!(saw_cancelled, "consumer must receive the cancellation event");
+        assert!(saw_done, "consumer must receive completion after cancellation");
         tokio::time::timeout(std::time::Duration::from_secs(10), disconnected.notified())
             .await
             .expect("cancel must close the worker's model stream");
+        // An agent target always creates a new session. Resume the cancelled session by ID.
+        let scope = std::fs::read_dir(dir.path().join("agent-sessions")).unwrap()
+            .next().unwrap().unwrap().path();
+        let record = std::fs::read_dir(scope).unwrap().flatten().map(|f|f.path())
+            .find(|p|p.extension().is_some_and(|ext|ext=="json")).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(record).unwrap()).unwrap();
+        scripted_responses.lock().unwrap().push_front(application_e2e_worker_chat(
+            "call-retry-worker",serde_json::json!({"session":saved["id"]}),
+        ));
         let mut retry = channel
             .run(RunRequest::text(
                 &session.id,
@@ -3189,6 +4444,7 @@ mod tests {
             while let Some(event) = retry.recv().await {
                 match event {
                     ApplicationEvent::Cat(bot_core::CatEvent::Text(text)) => reply.push_str(&text),
+                    ApplicationEvent::Cat(bot_core::CatEvent::ToolCallResult { success: false, result, .. }) => panic!("retry tool failed: {result}"),
                     ApplicationEvent::Cat(bot_core::CatEvent::SubSession(event)) => {
                         child_reply |= serde_json::to_string(&event)
                             .unwrap()

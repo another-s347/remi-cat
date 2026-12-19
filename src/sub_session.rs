@@ -256,6 +256,11 @@ mod tests {
             tool_call_id: None,
             tool_calls: None,
             pretty: None,
+            source_message_id: None,
+            source_platform: None,
+            sender_username: None,
+            forkable: false,
+            fork_block_reason: None,
         }
     }
 
@@ -552,6 +557,7 @@ pub(crate) fn output_events(
             result: result.clone(),
             success: bot_core::tool_success(result),
             elapsed_ms: 0,
+            background_task_id: None,
         },
         ProtocolEvent::Custom { event_type, extra } if event_type == "sub_session_done" => {
             let mut events = Vec::new();

@@ -1191,60 +1191,22 @@ impl TuiApp {
                 }
                 KeyCode::Enter => {
                     let decision = self.pending_approval.as_ref()
-                        .and_then(|request| approval_option(request, self.approval_selected))
+                        .and_then(|request| approval_options(request).nth(self.approval_selected))
                         .map(|option| option.decision)
                         .unwrap_or(ToolApprovalDecision::Deny);
                     self.decide_pending_approval(decision).await;
                     return Ok(false);
                 }
-                KeyCode::Char('1') => {
-                    self.decide_pending_approval(ToolApprovalDecision::AllowOnce)
-                        .await;
+                KeyCode::Char('1' | 'n' | 'N') | KeyCode::Esc => {
+                    self.decide_pending_approval(ToolApprovalDecision::Deny).await;
                     return Ok(false);
                 }
-                KeyCode::Char('2') => {
-                    self.decide_pending_approval(ToolApprovalDecision::AllowSameCommandSession)
-                        .await;
+                KeyCode::Char('2' | 'y' | 'Y') => {
+                    self.decide_pending_approval(ToolApprovalDecision::AllowOnce).await;
                     return Ok(false);
                 }
-                KeyCode::Char('3') => {
-                    self.decide_pending_approval(ToolApprovalDecision::AllowRiskLevelSession)
-                        .await;
-                    return Ok(false);
-                }
-                KeyCode::Char('4') => {
-                    self.decide_pending_approval(ToolApprovalDecision::Deny)
-                        .await;
-                    return Ok(false);
-                }
-                KeyCode::Char('y') | KeyCode::Char('Y') => {
-                    self.decide_pending_approval(ToolApprovalDecision::AllowOnce)
-                        .await;
-                    return Ok(false);
-                }
-                KeyCode::Char('s') | KeyCode::Char('S') => {
-                    self.decide_pending_approval(ToolApprovalDecision::AllowSameCommandSession)
-                        .await;
-                    return Ok(false);
-                }
-                KeyCode::Char('m') | KeyCode::Char('M') => {
-                    self.decide_pending_approval(ToolApprovalDecision::AllowRiskLevelSession)
-                        .await;
-                    return Ok(false);
-                }
-                KeyCode::Char('p') | KeyCode::Char('P') => {
-                    self.decide_pending_approval(ToolApprovalDecision::AllowSameCommandSession)
-                        .await;
-                    return Ok(false);
-                }
-                KeyCode::Char('a') | KeyCode::Char('A') | KeyCode::Char('5') => {
-                    self.decide_pending_approval(ToolApprovalDecision::AlwaysAllowSameCommand)
-                        .await;
-                    return Ok(false);
-                }
-                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                    self.decide_pending_approval(ToolApprovalDecision::Deny)
-                        .await;
+                KeyCode::Char('3' | 's' | 'S') => {
+                    self.decide_pending_approval(ToolApprovalDecision::AllowSimilarSession).await;
                     return Ok(false);
                 }
                 _ => {}
@@ -2208,7 +2170,7 @@ impl TuiApp {
             }
             BotEvent::ApprovalUpdated(request) => {
                 self.pending_approval = Some(request.clone());
-                self.approval_selected = self.approval_selected.min(approval_options_len(&request) - 1);
+                self.approval_selected = self.approval_selected.min(approval_options(&request).count().saturating_sub(1));
                 self.approval_state = "reviewed";
                 self.upsert_approval_cell(approval_cell(
                     &request,
@@ -3057,7 +3019,7 @@ impl TuiApp {
     }
 
     fn move_approval_selection(&mut self, direction: isize) {
-        let len = self.pending_approval.as_ref().map_or(0, approval_options_len);
+        let len = self.pending_approval.as_ref().map_or(0, |request| approval_options(request).count());
         if len == 0 {
             return;
         }
@@ -4331,6 +4293,7 @@ fn forward_cat_event_to_tui(event: CatEvent, tx: &mpsc::UnboundedSender<BotEvent
             result,
             success,
             elapsed_ms,
+            ..
         } => {
             let _ = tx.send(BotEvent::ToolDone {
                 id,
@@ -6014,12 +5977,17 @@ mod tests {
     fn persisted_supervisor_instruction_reloads_as_supervisor_cell() {
         let cell = history_cell(ThreadHistoryMessage {
             id: "supervisor-message-1".to_string(),
+            source_message_id: None,
+            source_platform: None,
+            sender_username: None,
             role: "supervisor".to_string(),
             text: "Inspect the current node only.".to_string(),
             timestamp: None,
             tool_call_id: None,
             tool_calls: None,
             pretty: None,
+            forkable: false,
+            fork_block_reason: Some("supervisor_message".to_string()),
         })
         .expect("supervisor history is visible");
 
@@ -6045,12 +6013,17 @@ mod tests {
         );
         let cell = history_cell(ThreadHistoryMessage {
             id: "tool-message".to_string(),
+            source_message_id: None,
+            source_platform: None,
+            sender_username: None,
             role: "tool".to_string(),
             text: pretty.response.clone().unwrap(),
             timestamp: None,
             tool_call_id: Some("call-agent".to_string()),
             tool_calls: None,
             pretty: Some(pretty),
+            forkable: false,
+            fork_block_reason: Some("tool_message".to_string()),
         })
         .expect("subagent history is visible");
 
@@ -6153,13 +6126,13 @@ mod tests {
             app_id: None,
             tool_call_id: "call-1".to_string(),
             tool_name: "fs_remove".to_string(),
-            risk: bot_core::ToolRiskLevel::Medium,
+            risk: bot_core::ToolRiskLevel::Risky,
             args_summary: "{\"path\":\"target/tmp\"}".to_string(),
             command_key: Some("test-command-key".to_string()),
             model_review_reason: None,
             platform: Some("tui".to_string()),
             review: Some(bot_core::ToolRiskReview {
-                risk: bot_core::ToolRiskLevel::Medium,
+                risk: bot_core::ToolRiskLevel::Risky,
                 reason: "mutates files".to_string(),
                 concerns: vec!["Deletes local data".to_string()],
                 model: None,

@@ -23,7 +23,7 @@ async fn portable_app_provider_and_frozen_context_cross_embedding_boundary() {
             Ok((name == "apps/counter/main").then(|| SkillDocument {
                 association: Some(SkillAssociation { app_ref: "counter-binding".into(), version: "1".into() }),
                 id: name.into(), name: name.into(), description: "Counter".into(), source: "host".into(),
-                content: "PORTABLE_SKILL_BODY: use apps.call for counter.set and counter.get.".into(),
+                content: "PORTABLE_SKILL_BODY: use apps_call for counter.set and counter.get.".into(),
                 pin: false, root: None, skill_file_path: None, resource_root_path: None,
                 parent_id: None, children: Vec::new(),
             }))
@@ -38,6 +38,26 @@ async fn portable_app_provider_and_frozen_context_cross_embedding_boundary() {
         }]},"finish_reason":null}]});
         format!("data: {chunk}\n\ndata: [DONE]\n\n")
     }
+    async fn strict_model_response(
+        state: axum::extract::State<ApplicationE2eModel>,
+        body: axum::body::Bytes,
+    ) -> axum::response::Response {
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        let names = request["tools"].as_array().into_iter().flatten()
+            .chain(request["messages"].as_array().into_iter().flatten()
+                .flat_map(|message| message["tool_calls"].as_array().into_iter().flatten()))
+            .map(|tool| tool["function"]["name"].as_str().unwrap_or_default());
+        for name in names {
+            let mut bytes = name.bytes();
+            if !bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic())
+                || !bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+            {
+                return axum::response::IntoResponse::into_response((axum::http::StatusCode::BAD_REQUEST,
+                    "function name is invalid, must start with a letter"));
+            }
+        }
+        application_e2e_model_response(state, body).await
+    }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let requests = Arc::new(StdMutex::new(Vec::new()));
@@ -46,22 +66,22 @@ async fn portable_app_provider_and_frozen_context_cross_embedding_boundary() {
         responses: Arc::new(StdMutex::new(VecDeque::from([
             call("discover", "search", json!({"query":"counter","scope":"skills"})),
             call("instructions", "skill__get", json!({"name":"apps/counter/main"})),
-            call("set", "apps.call", json!({"app":"counter-binding","operation":"counter.set","input":{"value":7}})),
+            call("set", "apps_call", json!({"app":"counter-binding","operation":"counter.set","input":{"value":7}})),
             application_e2e_sse_text("COUNTER_SET_OK"),
-            call("read", "apps.call", json!({"app":"counter-binding","operation":"counter.get","input":{}})),
+            call("read", "apps_call", json!({"app":"counter-binding","operation":"counter.get","input":{}})),
             application_e2e_sse_text("COUNTER_READ_OK"),
         ]))),
     };
     let server = tokio::spawn(async move {
         axum::serve(listener, axum::Router::new().route("/v1/chat/completions",
-            axum::routing::post(application_e2e_model_response)).with_state(model_state)).await.unwrap();
+            axum::routing::post(strict_model_response)).with_state(model_state)).await.unwrap();
     });
     let provider = Arc::new(Provider::default());
     let observed = Arc::new(StdMutex::new(Vec::new()));
     let seen = observed.clone();
     let counter = Arc::new(AtomicUsize::new(0));
     let value = counter.clone();
-    let tool = DynamicTool::from_parts("apps.call", "Invoke an authorized App operation",
+    let tool = DynamicTool::from_parts("apps_call", "Invoke an authorized App operation",
         json!({"type":"object","properties":{"app":{"type":"string"},"operation":{"type":"string"},"input":{"type":"object"}},"required":["app","operation","input"],"additionalProperties":false}),
         move |args, _, ctx| {
             let seen = seen.clone(); let value = value.clone();
@@ -87,7 +107,7 @@ async fn portable_app_provider_and_frozen_context_cross_embedding_boundary() {
     let agent = AgentProfile {
         id:"default".into(),name:"Contract Agent".into(),description:"Embedding contract".into(),
         model:Some("mock-model".into()),base_url:None,models:bot_core::AgentModelBindings::default(),
-        tools:vec!["search".into(),"skill__get".into(),"apps.call".into()],delegates:Vec::new(),
+        tools:vec!["search".into(),"skill__get".into(),"apps_call".into()],delegates:Vec::new(),
         max_turns:Some(8),persistent_sessions:true,system_prompt:"Use the App Skill and report the result.".into(),
     };
     let data = tempfile::tempdir().unwrap();
@@ -120,6 +140,10 @@ async fn portable_app_provider_and_frozen_context_cross_embedding_boundary() {
     assert!(!sent[0].contains("PORTABLE_SKILL_BODY"));
     assert!(sent[3].contains("PORTABLE_SKILL_BODY"));
     assert!(sent[5].contains("\\\"count\\\":7"));
+    let second_turn: Value = serde_json::from_str(&sent[4]).unwrap();
+    assert!(second_turn["messages"].as_array().unwrap().iter()
+        .flat_map(|message| message["tool_calls"].as_array().into_iter().flatten())
+        .any(|call| call["id"] == "set" && call["function"]["name"] == "apps_call"));
     assert!(sent.iter().all(|body| !body.contains("HOST_ONLY_SENTINEL")), "Host context leaked to model requests");
     application.shutdown().await.unwrap();
     server.abort();

@@ -49,21 +49,21 @@ pub fn build_injected_history(ctx: &MemoryContext) -> Vec<Message> {
     let mut msgs: Vec<Message> = Vec::new();
 
     if let Some(text) = &ctx.agent_md {
-        msgs.push(Message::system(text.clone()));
+        msgs.push(crate::local_trace::tag_prompt(Message::system(text.clone()), "memory"));
     }
     if let Some(text) = &ctx.soul_md {
-        msgs.push(Message::system(text.clone()));
+        msgs.push(crate::local_trace::tag_prompt(Message::system(text.clone()), "memory"));
     }
     if !ctx.long_term.entries.is_empty() {
         let start = ctx.long_term.entries.len().saturating_sub(20);
-        msgs.push(build_tier_msg("LONG-TERM", &ctx.long_term.entries[start..]));
+        msgs.push(crate::local_trace::tag_prompt(build_tier_msg("LONG-TERM", &ctx.long_term.entries[start..]), "memory"));
     }
     if ctx.latest_summary.is_none() && !ctx.mid_term.entries.is_empty() {
         let start = ctx.mid_term.entries.len().saturating_sub(20);
-        msgs.push(build_tier_msg("MID-TERM", &ctx.mid_term.entries[start..]));
+        msgs.push(crate::local_trace::tag_prompt(build_tier_msg("MID-TERM", &ctx.mid_term.entries[start..]), "memory"));
     }
     if let Some(summary) = &ctx.latest_summary {
-        msgs.push(latest_summary_message(summary));
+        msgs.push(crate::local_trace::tag_prompt(latest_summary_message(summary), "memory"));
     }
     if !ctx.retained_user_inputs.is_empty() {
         let text = ctx

@@ -32,9 +32,9 @@ pub(crate) enum ChatGptCommand {
         model: Option<String>,
         #[arg(long, default_value = "chatgpt-main")]
         id: String,
-        /// Local context budget; keep within the chosen model's supported capacity.
-        #[arg(long, default_value_t = 32768)]
-        context_tokens: u32,
+        /// Local context budget; defaults to catalog capacity, otherwise 256000.
+        #[arg(long)]
+        context_tokens: Option<u32>,
         /// Local output reservation, not a server generation limit.
         #[arg(long, default_value_t = 4096)]
         max_output_tokens: u32,
@@ -125,8 +125,11 @@ pub(crate) async fn run(profile: &InstanceProfile, command: &ChatGptCommand) -> 
                 .iter()
                 .find(|entry| entry["slug"].as_str() == Some(&slug))
                 .context("selected model is not listed for this account")?;
-            let mut config =
-                subscription_model(entry, id, &slug, *context_tokens, *max_output_tokens);
+            let context_tokens = context_tokens.unwrap_or_else(|| {
+                crate::chatgpt_setup::catalog_context_window(entry)
+                    .unwrap_or(crate::chatgpt_setup::DEFAULT_CONTEXT_TOKENS)
+            });
+            let mut config = subscription_model(entry, id, &slug, context_tokens, *max_output_tokens);
             let path = model_destination(profile, id);
             if path.exists() {
                 let existing = ModelProfileRegistry::load(&profile.models_dir)?
@@ -320,7 +323,7 @@ fn print_location(profile: &InstanceProfile) {
         profile.runtime_config.display()
     );
 }
-fn visible_models(catalog: &serde_json::Value) -> Result<Vec<&serde_json::Value>> {
+pub(crate) fn visible_models(catalog: &serde_json::Value) -> Result<Vec<&serde_json::Value>> {
     let models: Vec<_> = catalog["models"]
         .as_array()
         .context("model catalog missing")?
@@ -369,7 +372,7 @@ fn choose_model(models: &[&serde_json::Value]) -> Result<String> {
         println!("Enter a number from 1 to {}.", models.len());
     }
 }
-fn subscription_model(
+pub(crate) fn subscription_model(
     entry: &serde_json::Value,
     id: &str,
     slug: &str,

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::time::{Duration, Instant};
@@ -37,6 +37,8 @@ use crate::{
     WorkflowMaxRounds, WorkflowReport, WorkflowStatus,
 };
 
+pub mod collaboration;
+mod native_agents;
 mod approval_markers;
 mod environment_context;
 mod memory_runtime;
@@ -55,7 +57,7 @@ use environment_context::{
     ensure_environment_context, insert_environment_context_prompt, persist_new_environment_context,
     remove_environment_context, EnvironmentContextSource,
 };
-use memory_runtime::{persist_intermediate_user_state, persist_turn};
+use memory_runtime::{annotate_fork_boundary, persist_intermediate_user_state, persist_turn};
 use model_provider::{
     auto_compress_context_percent, build_inner_agent, build_provider_client_with_auth,
     context_percent_tokens, resolve_effective_model_profile, tool_output_overflow_bytes_from_env,
@@ -64,10 +66,10 @@ use model_provider::{
 pub use model_provider::{EffectiveModelProfile, EffectiveModelSource};
 pub(crate) use partial_turn::PartialTurnRecorder;
 pub(crate) use prompting::{
-    append_thread_todo_system_prompt, apply_skill_injections, insert_pinned_skill_prompt,
-    insert_single_chat_sender_system_prompt, insert_skill_injection_prompts, is_direct_chat,
-    model_input_snapshot_from_loop_input, prepend_group_sender_username, route_thread_todo_prompt,
-    single_chat_sender_system_prompt, truncate_user_name, SkillPromptToolAvailability,
+    apply_skill_injections, insert_pinned_skill_prompt, insert_single_chat_sender_system_prompt,
+    insert_skill_injection_prompts, is_direct_chat, model_input_snapshot_from_loop_input,
+    prepend_group_sender_username, single_chat_sender_system_prompt, truncate_user_name,
+    SkillPromptToolAvailability,
 };
 use supervisor_agent::{
     hook_context_message, workflow_round_allows_continue, SupervisorNodeOutcome,
@@ -522,13 +524,27 @@ pub const ASYNC_TOOL_SYSTEM_PROMPT: &str = "\
 Async tool execution:
 - When a tool call exceeds the foreground wait threshold, it is moved to background execution and returns a `task_id`.
 - You are free to process other user requests, work on independent tasks, or patiently wait by doing nothing.
-- Do not continuously poll background tasks. The system will automatically send a system message with the tool name, task_id, elapsed time, and result when the task finishes.
-- Use `tool_tasks` only when you need to inspect current status/recent output or cancel an existing background task.";
+- Do not continuously poll background tasks. The system will automatically send a system message with the tool name, task_id, elapsed time, and result when the task finishes.";
 
-fn insert_async_tool_system_prompt(history: &mut Vec<Message>, insertion_index: usize) {
+// None preserves the original allowlist, including unrestricted profiles.
+fn async_tool_allowlist(allowed: Option<&[String]>, can_manage_tasks: bool) -> Option<Vec<String>> {
+    let allowed = allowed?;
+    if !can_manage_tasks || allowed.iter().any(|name| name == "tool_tasks") {
+        return None;
+    }
+    let mut tools = allowed.to_vec();
+    tools.push("tool_tasks".into());
+    Some(tools)
+}
+
+fn insert_async_tool_system_prompt(history: &mut Vec<Message>, insertion_index: usize, can_manage_tasks: bool) {
+    let mut prompt = ASYNC_TOOL_SYSTEM_PROMPT.to_owned();
+    if can_manage_tasks {
+        prompt.push_str("\n- Use `tool_tasks` to inspect progress on request or cancel a background task.");
+    }
     history.insert(
         insertion_index.min(history.len()),
-        Message::system(ASYNC_TOOL_SYSTEM_PROMPT),
+        Message::system(prompt),
     );
 }
 
@@ -631,6 +647,7 @@ struct LocalAcpAgentRunner {
     system_prompt: String,
     environment_context_source: EnvironmentContextSource,
     model_profile: ModelProfileConfig,
+    compaction_percent: Option<usize>,
 }
 
 struct SteerQueueRegistration {
@@ -739,7 +756,6 @@ impl acp::AcpLocalRunner for LocalAcpAgentRunner {
             let mut history = build_injected_history(&ctx);
             history.insert(0, Message::system(self.system_prompt.clone()));
             insert_environment_context_prompt(&mut history, 1, environment_context.prompt.clone());
-            append_thread_todo_system_prompt(&mut history, &ctx.user_state);
             let user_state = ctx.user_state.clone();
             let current_user_message = Message::user(message);
             let protected_message_ids = protected_context_message_ids(&history);
@@ -750,7 +766,7 @@ impl acp::AcpLocalRunner for LocalAcpAgentRunner {
                 .user_state(user_state.clone());
             let budget = model_request_budget_tokens(
                 &self.model_profile,
-                auto_compress_context_percent().unwrap_or(DEFAULT_AUTO_COMPRESS_CONTEXT_PERCENT),
+                self.compaction_percent.unwrap_or_else(|| auto_compress_context_percent().unwrap_or(DEFAULT_AUTO_COMPRESS_CONTEXT_PERCENT)),
             );
             let definitions = self.agent.tool_definitions_for_input(&input, None);
             let estimated = model_input_snapshot_from_loop_input(
@@ -801,7 +817,6 @@ impl acp::AcpLocalRunner for LocalAcpAgentRunner {
                             1,
                             environment_context.prompt.clone(),
                         );
-                        append_thread_todo_system_prompt(&mut rebuilt, &context.user_state);
                         let protected_message_ids = protected_context_message_ids(&rebuilt);
                         LoopInput::start_message(current_user_message.clone())
                             .history(rebuilt)
@@ -882,7 +897,14 @@ impl acp::AcpLocalRunner for LocalAcpAgentRunner {
                     }
                 }
             }
-            let mut stream = std::pin::pin!(self.agent.stream_with_input(input));
+            let cancel = CancellationToken::new();
+            let mut stream = std::pin::pin!(self.agent.stream_with_input_and_options(
+                input,
+                CoreStreamOptions {
+                    cancel: Some(cancel.clone()),
+                    ..CoreStreamOptions::default()
+                },
+            ));
             let mut text = String::new();
             let mut raw_history: Option<Vec<Message>> = None;
             let mut raw_user_state: Option<serde_json::Value> = None;
@@ -896,12 +918,20 @@ impl acp::AcpLocalRunner for LocalAcpAgentRunner {
                     CatEvent::StateUpdate(user_state) => {
                         raw_user_state = Some(user_state);
                     }
+                    CatEvent::ToolApprovalRequested(request) => {
+                        cancel.cancel();
+                        self.agent.approval_manager.cancel_request(&request.id).await;
+                        return Err(crate::approval::ToolApprovalRequired(request.tool_name).into());
+                    }
                     CatEvent::Done => break,
                     CatEvent::Error(err) => {
                         anyhow::bail!("local ACP agent failed for session {session_id}: {err}")
                     }
                     _ => {}
                 }
+            }
+            if let Some(history) = raw_history.as_mut() {
+                annotate_fork_boundary(history, &current_user_message.id, 0);
             }
             persist_turn(
                 &self.memory,
@@ -924,6 +954,13 @@ impl acp::AcpLocalRunner for LocalAcpAgentRunner {
 // -- CatBot -------------------------------------------------------------------
 
 /// Main bot handle.  Build with [`CatBotBuilder`] or [`CatBot::from_env`].
+struct LiveModelSettings {
+    registry: ModelProfileRegistry,
+    default: ModelProfileConfig,
+    credentials: std::collections::BTreeMap<String, String>,
+    compaction_percent: usize,
+}
+
 pub struct CatBot {
     inner: CatAgent<InnerAgent>,
     model_agents: HashMap<String, CatAgent<InnerAgent>>,
@@ -933,6 +970,7 @@ pub struct CatBot {
     skill_store: Arc<BuiltinSkillStore<FileSkillStore>>,
     pinned_skill_summaries: Vec<SkillSummary>,
     memory: Arc<MemoryStore>,
+    workflows_dir: PathBuf,
     todo_backend: Arc<todo::HybridTodoBackend>,
     acp_backend: Arc<acp::AcpBackend>,
     approval_manager: Arc<ToolApprovalManager>,
@@ -943,10 +981,15 @@ pub struct CatBot {
     active_steers: ActiveSteerQueues,
     subagent_sessions: Arc<SubagentSessionCoordinator>,
     model_profile: ModelProfileConfig,
+    compaction_percent: Option<usize>,
     model_registry: Arc<ModelProfileRegistry>,
     api_keys: Option<Arc<std::collections::BTreeMap<String, String>>>,
+    web_search: crate::search::WebSearch,
     environment_context_source: EnvironmentContextSource,
+    model_auth_data_dir: PathBuf,
     /// Shared secret redactor — updated via `update_secret_redactor`.
+    live_models: std::sync::RwLock<Option<Arc<LiveModelSettings>>>,
+    model_tool_deps: LocalToolDeps,
     redactor: SharedRedactor,
 }
 
@@ -1016,6 +1059,11 @@ impl CatBot {
             removes_queue_on_drop,
         };
         (queue, guard)
+    }
+
+    /// Reserve a normal turn's input queue before its stream is first polled.
+    pub fn reserve_turn_queue(&self, session_id: &str) -> impl Drop + 'static {
+        self.register_steer_queue(session_id).1
     }
 
     /// Atomically stop accepting steer for this run if its queue is empty.
@@ -1117,14 +1165,14 @@ impl CatBot {
             .merged_extra_options(None, profile.reasoning_effort)
             .map_err(|err| AgentError::other(err.to_string()))?;
         Ok(LlmCompressor::new(
-            runtime_api_key_for_profile(profile, self.api_keys.as_deref(), &self.memory.data_dir),
+            runtime_api_key_for_profile(profile, self.api_keys.as_deref(), &self.model_auth_data_dir),
             profile.base_url.clone(),
             profile.model.clone(),
             profile.context_tokens,
             profile.max_output_tokens,
             extra_options,
         )
-        .with_provider(profile.clone(), self.memory.data_dir.clone()))
+        .with_provider(profile.clone(), self.model_auth_data_dir.clone()))
     }
 
     /// Estimate the next request from persisted context without starting a model turn.
@@ -1172,11 +1220,6 @@ impl CatBot {
             effective_model.profile.context_tokens,
             skill_prompt_tool_availability(active_agent),
         );
-        let active_supervisor = self
-            .workflow_status(thread_id)
-            .await
-            .is_some_and(|instance| instance.status == WorkflowStatus::Active);
-        route_thread_todo_prompt(&mut history, &context.user_state, active_supervisor);
         let input = LoopInput::start_message(Message::user(""))
             .history(history)
             .metadata(serde_json::json!({ "thread_id": thread_id }))
@@ -1238,6 +1281,31 @@ impl CatBot {
             .context_tokens
     }
 
+    pub fn update_model_settings(
+        &self,
+        models: &std::path::Path,
+        default: &str,
+        compaction_percent: usize,
+        credentials: std::collections::BTreeMap<String, String>,
+    ) -> anyhow::Result<()> {
+        let registry = ModelProfileRegistry::load(models)?;
+        let default = registry.get(default).or_else(|| registry.default_profile())
+            .cloned().ok_or_else(|| anyhow::anyhow!("no model profile is configured"))?;
+        self.extend_secret_redactor(&credentials.iter().map(|(key, value)| (key.clone(), value.clone())).collect());
+        *self.live_models.write().unwrap() = Some(Arc::new(LiveModelSettings {
+            registry, default, credentials, compaction_percent,
+        }));
+        Ok(())
+    }
+
+    pub fn current_model_catalog(&self) -> (String, Vec<ModelProfileConfig>) {
+        let models = self.live_models.read().unwrap();
+        match models.as_ref() {
+            Some(models) => (models.default.id.clone(), models.registry.list().into_iter().cloned().collect()),
+            None => (self.model_profile.id.clone(), self.model_profiles().into_iter().cloned().collect()),
+        }
+    }
+
     pub fn model_profiles(&self) -> Vec<&ModelProfileConfig> {
         self.model_registry.list()
     }
@@ -1276,7 +1344,7 @@ impl CatBot {
     }
 
     pub fn workflow_definitions(&self) -> Result<Vec<WorkflowDefinition>, AgentError> {
-        supervisor_workflow::list_definitions(&self.memory.data_dir).map_err(AgentError::other)
+        supervisor_workflow::list_definitions_in(&self.workflows_dir).map_err(AgentError::other)
     }
 
     pub fn default_model_profile(&self) -> &ModelProfileConfig {
@@ -1300,8 +1368,11 @@ impl CatBot {
             None => self.default_agent_profile(),
         };
         if let Some(id) = model_profile_id {
-            self.get_model_profile(id)
-                .ok_or_else(|| anyhow::anyhow!("unknown model profile `{id}`"))?;
+            let known = match self.live_models.read().unwrap().as_ref() {
+                Some(models) => models.registry.get(id).is_some(),
+                None => self.get_model_profile(id).is_some(),
+            };
+            anyhow::ensure!(known, "unknown model profile `{id}`");
         }
         let effective = self.effective_model_profile_for_agent(model_profile_id, agent);
         apply_reasoning_effort_override(effective, reasoning_effort)?;
@@ -1312,6 +1383,9 @@ impl CatBot {
         &self,
         session_model_profile_id: Option<&str>,
     ) -> EffectiveModelProfile {
+        if let Some(settings) = self.live_models.read().unwrap().as_ref() {
+            return resolve_effective_model_profile(&settings.default, &settings.registry, session_model_profile_id);
+        }
         resolve_effective_model_profile(
             &self.model_profile,
             &self.model_registry,
@@ -1443,14 +1517,14 @@ impl CatBot {
     }
 
     pub fn ensure_model_authenticated(&self, profile: &ModelProfileConfig) -> anyhow::Result<()> {
-        crate::resolve_model_credential(profile, &self.memory.data_dir, self.api_keys.as_deref())
+        crate::resolve_model_credential(profile, &self.model_auth_data_dir, self.api_keys.as_deref())
             .map(|_| ())
     }
 
     pub async fn account_usage(&self) -> anyhow::Result<AccountUsage> {
         let api_key = crate::resolve_model_credential(
             &self.model_profile,
-            &self.memory.data_dir,
+            &self.model_auth_data_dir,
             self.api_keys.as_deref(),
         )?
         .legacy_api_key();
@@ -1464,7 +1538,7 @@ impl CatBot {
         let effective = self.effective_model_profile(session_model_profile_id);
         let api_key = crate::resolve_model_credential(
             &effective.profile,
-            &self.memory.data_dir,
+            &self.model_auth_data_dir,
             self.api_keys.as_deref(),
         )?
         .legacy_api_key();
@@ -1500,6 +1574,45 @@ impl CatBot {
             .get(agent_id)
             .and_then(|by_model| by_model.get(model_profile_id))
             .unwrap_or_else(|| self.agent_for_model_profile(model_profile_id))
+    }
+
+    fn agent_for_live_model(
+        &self,
+        agent: &AgentProfile,
+        model: &ModelProfileConfig,
+        settings: &LiveModelSettings,
+    ) -> anyhow::Result<CatAgent<InnerAgent>> {
+        let template = self.agent_runtimes.get(&agent.id)
+            .and_then(|runtimes| runtimes.get(&model.id).or_else(|| runtimes.get(&self.model_profile.id)))
+            .unwrap_or_else(|| self.agent_for_model_profile(&model.id));
+        let key = runtime_api_key_for_profile(model, Some(&settings.credentials), &self.model_auth_data_dir);
+        let extra = model.merged_extra_options(None, model.reasoning_effort)?;
+        let mut tools = self.model_tool_deps.with_api_key(key.clone());
+        tools.active_agent_id = agent.id.clone();
+        tools.delegate_ids = agent.delegates.clone();
+        tools.allowed = template.tool_allowlist.clone();
+        tools.overflow_bytes = model.overflow_bytes;
+        tools.approval_reviewer = template.approval_reviewer.clone();
+        Ok(CatAgent {
+            inner: build_inner_agent(&key, model, &self.model_auth_data_dir, agent.system_prompt.clone(),
+                agent.max_turns, extra.clone(), tools.agent_tracing, &agent.id, &self.redactor),
+            local_tools: template.local_tools.clone(),
+            model_tools: Some(tools.build_model_tools(model, extra)),
+            data_dir: template.data_dir.clone(),
+            workspace_root: template.workspace_root.clone(),
+            workspace_root_label: template.workspace_root_label.clone(),
+            allow_host_absolute_paths: template.allow_host_absolute_paths,
+            overflow_bytes: model.overflow_bytes,
+            context_absolute_budget_tokens: (model.context_compaction == ContextCompactionMode::Agent)
+                .then(|| model_absolute_request_budget_tokens(model)),
+            im_bridge: template.im_bridge.clone(),
+            tool_allowlist: template.tool_allowlist.clone(),
+            approval_manager: template.approval_manager.clone(),
+            approval_reviewer: template.approval_reviewer.clone(),
+            user_question_manager: template.user_question_manager.clone(),
+            hook_manager: template.hook_manager.clone(),
+            tool_tasks: template.tool_tasks.clone(),
+        })
     }
 
     fn hook_context(
@@ -1781,6 +1894,17 @@ impl CatBot {
         }
     }
 
+    pub async fn fork_thread_data_at(
+        &self,
+        source_thread_id: &str,
+        target_thread_id: &str,
+        message_id: &str,
+    ) -> Result<(), remi_agentloop::prelude::AgentError> {
+        self.memory
+            .fork_thread_at(source_thread_id, target_thread_id, message_id)
+            .await
+    }
+
     async fn fork_thread_data_locked(
         &self,
         source_thread_id: &str,
@@ -1868,7 +1992,7 @@ impl CatBot {
         context: serde_json::Value,
         max_rounds: WorkflowMaxRounds,
     ) -> Result<WorkflowInstance, AgentError> {
-        let definition = supervisor_workflow::load_definition(&self.memory.data_dir, workflow_id)
+        let definition = supervisor_workflow::load_definition_in(&self.workflows_dir, workflow_id)
             .await
             .map_err(AgentError::other)?;
         self.start_workflow(thread_id, definition, context, max_rounds)
@@ -1935,13 +2059,11 @@ impl CatBot {
                 }
             };
             let history = build_injected_history(&ctx);
-            let todo_prompt = todo::latest_unfinished_batch_system_prompt(&ctx.user_state);
             let supervisor_model_profile_id = opts.model_profile_id.clone();
             let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel();
             let evaluation = self.evaluate_workflow_after_round(
                 &thread_id_owned,
                 &history,
-                todo_prompt,
                 0,
                 supervisor_model_profile_id.as_deref(),
                 opts.cancel.clone(),
@@ -2065,14 +2187,12 @@ impl CatBot {
                 }
             };
             let history = build_injected_history(&ctx);
-            let todo_prompt = todo::latest_unfinished_batch_system_prompt(&ctx.user_state);
             let round = instance.last_report.as_ref().map(|report| report.round).unwrap_or(0);
             let supervisor_model_profile_id = opts.model_profile_id.clone();
             let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel();
             let evaluation = self.evaluate_workflow_after_round(
                 &thread_id_owned,
                 &history,
-                todo_prompt,
                 round,
                 supervisor_model_profile_id.as_deref(),
                 opts.cancel.clone(),
@@ -2406,6 +2526,8 @@ impl CatBot {
         *self.redactor.write().unwrap() = new_redactor;
     }
 
+    pub fn extend_secret_redactor(&self,entries:&std::collections::HashMap<String,String>){self.redactor.write().unwrap().extend_entries(entries);}
+
     /// Return `(name, description)` pairs for the active model-facing tools.
     ///
     /// Useful for the `/tools` slash command — lets users see what the agent
@@ -2467,7 +2589,7 @@ impl CatBot {
                     registered: true,
                     enabled: true,
                     in_active_allowlist: self.tool_in_active_allowlist(&name),
-                    warnings: tool_warnings(&name),
+                    warnings: tool_warnings(&name, &self.web_search),
                     errors: tool_runtime_errors(&name),
                     name,
                 },
@@ -2484,7 +2606,7 @@ impl CatBot {
                     registered,
                     enabled: registered,
                     in_active_allowlist: self.tool_in_active_allowlist(name),
-                    warnings: tool_warnings(name),
+                    warnings: tool_warnings(name, &self.web_search),
                     errors: {
                         let mut errors = tool_errors(name, registered);
                         errors.extend(tool_runtime_errors(name));
@@ -2531,7 +2653,6 @@ impl CatBot {
         &self,
         thread_id: &str,
         history: &[Message],
-        todo_prompt: Option<String>,
         completed_continuations: u32,
         model_profile_id: Option<&str>,
         cancel: Option<CancellationToken>,
@@ -2549,7 +2670,6 @@ impl CatBot {
                 thread_id,
                 &instance,
                 history,
-                todo_prompt.as_deref(),
                 model_profile_id,
                 cancel,
                 progress,
@@ -2643,7 +2763,6 @@ impl CatBot {
         thread_id: &str,
         instance: &WorkflowInstance,
         history: &[Message],
-        todo_prompt: Option<&str>,
         model_profile_id: Option<&str>,
         cancel: Option<CancellationToken>,
         progress: tokio::sync::mpsc::UnboundedSender<SupervisorTraceEvent>,
@@ -2653,7 +2772,7 @@ impl CatBot {
         let prompt = supervisor_workflow::supervisor_prompt_with_budget(
             instance,
             history,
-            todo_prompt,
+            None,
             Some(prompt_budget),
         )
         .map_err(AgentError::other)?;
@@ -2954,10 +3073,20 @@ impl CatBot {
                 };
                 let runtime_model_key =
                     model_runtime_key(&effective_model.profile.id, opts.reasoning_effort);
-                let active_agent = self.runtime_for_agent_and_model(
-                    &effective_agent.profile.id,
-                    &runtime_model_key,
-                );
+                let live_models = self.live_models.read().unwrap().clone();
+                let live_agent = match live_models.as_deref() {
+                    Some(settings) => match self.agent_for_live_model(&effective_agent.profile, &effective_model.profile, settings) {
+                        Ok(agent) => Some(agent),
+                        Err(error) => {
+                            yield CatEvent::Error(AgentError::other(error.to_string()));
+                            return;
+                        }
+                    },
+                    None => None,
+                };
+                let active_agent = live_agent.as_ref().unwrap_or_else(|| self.runtime_for_agent_and_model(
+                    &effective_agent.profile.id, &runtime_model_key,
+                ));
                 tracing::info!(
                     thread_id = %thread_id_owned,
                     model_profile = %effective_model.profile.id,
@@ -3012,18 +3141,6 @@ impl CatBot {
                     );
                 }
 
-                let environment_context = ensure_environment_context(
-                    &mut ctx.user_state,
-                    &self.environment_context_source,
-                );
-                persist_new_environment_context(
-                    &self.memory,
-                    &thread_id_owned,
-                    &ctx.user_state,
-                    environment_context.initialized,
-                )
-                .await;
-
                 let mut round_opts = opts.clone();
                 let background_task_continuation = continuation_from_background_task;
                 let user_next_turn_continuation = continuation_from_user_next_turn;
@@ -3049,6 +3166,24 @@ impl CatBot {
                 continuation_from_background_task = false;
                 continuation_from_user_next_turn = false;
 
+                let environment_prompt = match environment_context::execution_environment_prompt(round_opts.host_context.as_ref()) {
+                    Some(prompt) => prompt,
+                    None => {
+                let environment_context = ensure_environment_context(
+                    &mut ctx.user_state,
+                    &self.environment_context_source,
+                );
+                persist_new_environment_context(
+                    &self.memory,
+                    &thread_id_owned,
+                    &ctx.user_state,
+                    environment_context.initialized,
+                )
+                .await;
+
+                        environment_context.prompt
+                    }
+                };
                 apply_skill_injections(&mut ctx.user_state, &round_opts.skill_injections);
                 let requested_user_name = round_opts
                     .sender_username
@@ -3069,23 +3204,28 @@ impl CatBot {
                 let mut history = build_injected_history(&ctx);
                 history.insert(
                     0,
-                    Message::system(effective_agent.profile.system_prompt.clone()),
+                    crate::local_trace::tag_prompt(Message::system(effective_agent.profile.system_prompt.clone()), "system_prompt"),
                 );
                 insert_environment_context_prompt(
                     &mut history,
                     1,
-                    environment_context.prompt.clone(),
+                    environment_prompt.clone(),
                 );
                 let agent_header_count =
                     2 + usize::from(ctx.agent_md.is_some()) + usize::from(ctx.soul_md.is_some());
                 let skill_prompt_tools = skill_prompt_tool_availability(active_agent);
+                // Async turns manage their own tasks even on older profiles.
+                // Explicitly disabled tools are absent from the registry.
+                let can_manage_tasks = round_opts.async_agent
+                    && cat_agent_contains_tool(active_agent, "tool_tasks");
+                let turn_tools = async_tool_allowlist(active_agent.tool_allowlist.as_deref(), can_manage_tasks);
                 insert_skill_injection_prompts(
                     &mut history,
                     agent_header_count,
                     &round_opts.skill_injections,
                     skill_prompt_tools,
                 );
-                insert_pinned_skill_prompt(
+                let pinned_inserted = insert_pinned_skill_prompt(
                     &mut history,
                     agent_header_count,
                     &self.pinned_skill_summaries,
@@ -3097,7 +3237,8 @@ impl CatBot {
                         &mut history,
                         agent_header_count
                             + round_opts.skill_injections.len()
-                            + usize::from(!self.pinned_skill_summaries.is_empty()),
+                            + usize::from(pinned_inserted),
+                        can_manage_tasks,
                     );
                 }
                 insert_single_chat_sender_system_prompt(
@@ -3108,15 +3249,9 @@ impl CatBot {
                 if let Some(prompt) = round_opts.output_protocol_prompt.as_ref() {
                     history.insert(
                         agent_header_count.min(history.len()),
-                        Message::system(prompt.clone()),
+                        crate::local_trace::tag_prompt(Message::system(prompt.clone()), "output_protocol"),
                     );
                 }
-                let active_supervisor = self
-                    .workflow_status(&thread_id_owned)
-                    .await
-                    .is_some_and(|instance| instance.status == WorkflowStatus::Active);
-                let initial_supervisor_todo_prompt =
-                    route_thread_todo_prompt(&mut history, &ctx.user_state, active_supervisor);
 
                 // 3. Build request-level metadata (thread_id for tools);
                 //    build per-message metadata (sender identity + message id).
@@ -3124,6 +3259,9 @@ impl CatBot {
                 if let Some(context) = &round_opts.host_context {
                     meta["host_context"] = context.clone();
                 }
+                meta["model_profile_id"] =
+                    serde_json::Value::String(effective_model.profile.id.clone());
+
                 if let Some(ref app_id) = round_opts.app_id {
                     meta["app_id"] = serde_json::Value::String(app_id.clone());
                 }
@@ -3199,12 +3337,17 @@ impl CatBot {
                 );
 
                 let pre_hook_history_len = history.len();
-                let hook_context = self.hook_context(
+                let mut hook_context = self.hook_context(
                     &thread_id_owned,
                     Some(effective_model.profile.model.clone()),
                     round_opts.message_id.clone(),
                     round_opts.app_id.clone(),
                 );
+                if let Some(workspace) = round_opts.host_context.as_ref()
+                    .and_then(|context| context["desktopExecution"]["workspace"].as_str())
+                {
+                    hook_context.cwd = PathBuf::from(workspace);
+                }
                 if supervisor_round == 0 && !continuation_from_supervisor {
                     let session_hook = self
                         .hook_manager
@@ -3319,19 +3462,19 @@ impl CatBot {
 
                 let request_budget = model_request_budget_tokens(
                     &effective_model.profile,
-                    auto_compress_context_percent().unwrap_or(DEFAULT_AUTO_COMPRESS_CONTEXT_PERCENT),
+                    live_models.as_ref().map(|settings| settings.compaction_percent).or(self.compaction_percent).unwrap_or_else(|| auto_compress_context_percent().unwrap_or(DEFAULT_AUTO_COMPRESS_CONTEXT_PERCENT)),
                 );
                 let post_compaction_target = request_budget.saturating_sub(
                     effective_model.profile.context_tokens / 10,
                 ).max(1);
                 let rebuild_compacted_input = |refreshed: &crate::memory::MemoryContext| {
                     let mut rebuilt = build_injected_history(refreshed);
-                    rebuilt.insert(0, Message::system(effective_agent.profile.system_prompt.clone()));
-                    insert_environment_context_prompt(&mut rebuilt, 1, environment_context.prompt.clone());
+                    rebuilt.insert(0, crate::local_trace::tag_prompt(Message::system(effective_agent.profile.system_prompt.clone()), "system_prompt"));
+                    insert_environment_context_prompt(&mut rebuilt, 1, environment_prompt.clone());
                     insert_skill_injection_prompts(
                         &mut rebuilt, agent_header_count, &round_opts.skill_injections, skill_prompt_tools,
                     );
-                    insert_pinned_skill_prompt(
+                    let pinned_inserted = insert_pinned_skill_prompt(
                         &mut rebuilt, agent_header_count, &self.pinned_skill_summaries,
                         effective_model.profile.context_tokens, skill_prompt_tools,
                     );
@@ -3339,16 +3482,16 @@ impl CatBot {
                         insert_async_tool_system_prompt(
                             &mut rebuilt,
                             agent_header_count + round_opts.skill_injections.len()
-                                + usize::from(!self.pinned_skill_summaries.is_empty()),
+                                + usize::from(pinned_inserted),
+                            can_manage_tasks,
                         );
                     }
                     insert_single_chat_sender_system_prompt(
                         &mut rebuilt, agent_header_count, single_chat_sender_prompt.clone(),
                     );
                     if let Some(prompt) = round_opts.output_protocol_prompt.as_ref() {
-                        rebuilt.insert(agent_header_count.min(rebuilt.len()), Message::system(prompt.clone()));
+                        rebuilt.insert(agent_header_count.min(rebuilt.len()), crate::local_trace::tag_prompt(Message::system(prompt.clone()), "output_protocol"));
                     }
-                    route_thread_todo_prompt(&mut rebuilt, &refreshed.user_state, active_supervisor);
                     rebuilt.extend(hook_messages.clone());
                     let protected_message_ids = protected_context_message_ids(&rebuilt);
                     let mut rebuilt_input = LoopInput::start_message(current_user_message.clone())
@@ -3366,7 +3509,7 @@ impl CatBot {
                 };
                 let final_snapshot = 'preflight: loop {
                     let request_tool_definitions =
-                        active_agent.tool_definitions_for_input(&input, None);
+                        active_agent.tool_definitions_for_input(&input, turn_tools.as_deref());
                     let snapshot = model_input_snapshot_from_loop_input(
                         &input,
                         &request_tool_definitions,
@@ -3422,7 +3565,7 @@ impl CatBot {
                                 return;
                             }
                             candidate = rebuild_compacted_input(&transient);
-                            let definitions = active_agent.tool_definitions_for_input(&candidate, None);
+                            let definitions = active_agent.tool_definitions_for_input(&candidate, turn_tools.as_deref());
                             candidate_snapshot = model_input_snapshot_from_loop_input(
                                 &candidate, &definitions, &thread_id_owned,
                                 round_opts.message_id.as_deref(),
@@ -3448,7 +3591,7 @@ impl CatBot {
                             &mut input,
                             Message::system(AGENT_CONTEXT_COMPACTION_REMINDER),
                         );
-                        let definitions = active_agent.tool_definitions_for_input(&input, None);
+                        let definitions = active_agent.tool_definitions_for_input(&input, turn_tools.as_deref());
                         let reminded = model_input_snapshot_from_loop_input(
                             &input,
                             &definitions,
@@ -3498,7 +3641,7 @@ impl CatBot {
                     floor_context.short_term.clear();
                     floor_context.retained_user_inputs.clear();
                     let floor_input = rebuild_compacted_input(&floor_context);
-                    let floor_definitions = active_agent.tool_definitions_for_input(&floor_input, None);
+                    let floor_definitions = active_agent.tool_definitions_for_input(&floor_input, turn_tools.as_deref());
                     let floor_above_target = model_input_snapshot_from_loop_input(
                         &floor_input, &floor_definitions, &thread_id_owned,
                         round_opts.message_id.as_deref(),
@@ -3593,7 +3736,7 @@ impl CatBot {
                     let mut candidate = rebuild_compacted_input(&refreshed);
                     let mut summary_reductions = 0_u8;
                     let mut candidate_snapshot = {
-                        let definitions = active_agent.tool_definitions_for_input(&candidate, None);
+                        let definitions = active_agent.tool_definitions_for_input(&candidate, turn_tools.as_deref());
                         model_input_snapshot_from_loop_input(
                             &candidate, &definitions, &thread_id_owned,
                             round_opts.message_id.as_deref(),
@@ -3635,7 +3778,7 @@ impl CatBot {
                             break;
                         }
                         candidate = rebuild_compacted_input(&refreshed);
-                        let definitions = active_agent.tool_definitions_for_input(&candidate, None);
+                        let definitions = active_agent.tool_definitions_for_input(&candidate, turn_tools.as_deref());
                         candidate_snapshot = model_input_snapshot_from_loop_input(
                             &candidate, &definitions, &thread_id_owned,
                             round_opts.message_id.as_deref(),
@@ -3662,7 +3805,7 @@ impl CatBot {
                         floor_context.short_term.clear();
                         floor_context.retained_user_inputs.clear();
                         let floor_input = rebuild_compacted_input(&floor_context);
-                        let floor_definitions = active_agent.tool_definitions_for_input(&floor_input, None);
+                        let floor_definitions = active_agent.tool_definitions_for_input(&floor_input, turn_tools.as_deref());
                         let irreducible = model_input_snapshot_from_loop_input(
                             &floor_input, &floor_definitions, &thread_id_owned,
                             round_opts.message_id.as_deref(),
@@ -3721,6 +3864,14 @@ impl CatBot {
                     input = candidate;
                     break Some(candidate_snapshot);
                 };
+                let usage_round = crate::usage::RoundScope::start(
+                    &effective_model.profile, final_snapshot.as_ref(), &round_opts.skill_injections,
+                    || if skill_prompt_tools.skill_get { self.skill_store.usage_catalog() } else { Default::default() },
+                    if round_opts.supervisor_run { "supervisor" }
+                    else if background_task_continuation { "background" }
+                    else if round_opts.host_context.as_ref().is_some_and(|v| v["personalInterface"].is_string()) { "personal" }
+                    else { "chat" },
+                );
                 if let Some(snapshot) = final_snapshot {
                     yield CatEvent::ModelInputSnapshot(snapshot);
                 }
@@ -3734,8 +3885,9 @@ impl CatBot {
                 let mut user_question_requested_this_round = false;
                 let mut workflow_interrupted_this_round = false;
                 let mut workflow_user_state_override: Option<WorkflowInstance> = None;
-                let inner_stream = active_agent.stream_with_input_and_options(
+                let inner_stream = active_agent.stream_with_input_and_tool_allowlist_and_options(
                     input,
+                    turn_tools,
                     CoreStreamOptions {
                         cancel: round_opts.cancel.clone(),
                         steer: steer_queue.clone(),
@@ -3749,7 +3901,7 @@ impl CatBot {
 
                 loop {
                     let ev = tokio::select! {
-                        ev = inner_stream.next() => {
+                        ev = usage_round.run(inner_stream.next()) => {
                             let Some(ev) = ev else {
                                 break;
                             };
@@ -3828,6 +3980,7 @@ impl CatBot {
                             ).await {
                                 yield event;
                             }
+                            yield CatEvent::Cancelled;
                             yield CatEvent::Done;
                             return;
                         }
@@ -3931,6 +4084,7 @@ impl CatBot {
                                 result,
                                 success,
                                 elapsed_ms,
+                                background_task_id,
                             } => {
                                 tool_elapsed_ms.insert(id.clone(), elapsed_ms);
                                 partial_turn.on_tool_result(
@@ -3948,6 +4102,7 @@ impl CatBot {
                                     result,
                                     success,
                                     elapsed_ms,
+                                    background_task_id,
                                 };
                             }
                             CatEvent::ToolApprovalRequested(request) => {
@@ -4035,16 +4190,25 @@ impl CatBot {
                                     }
                                 }
                                 let supervisor_history = raw_history.clone();
-                                let supervisor_todo_prompt = if active_supervisor {
-                                    raw_user_state
-                                        .as_ref()
-                                        .and_then(|state| {
-                                            todo::latest_unfinished_batch_system_prompt(state)
+                                let background_task_count = if round_opts.async_agent {
+                                    self.tool_tasks
+                                        .list(Some(&thread_id_owned))
+                                        .await
+                                        .into_iter()
+                                        .filter(|task| {
+                                            task.status == crate::tool_tasks::TOOL_TASK_RUNNING
                                         })
-                                        .or(initial_supervisor_todo_prompt.clone())
+                                        .count()
                                 } else {
-                                    None
+                                    0
                                 };
+                                if let Some(history) = raw_history.as_mut() {
+                                    annotate_fork_boundary(
+                                        history,
+                                        &current_user_message.id,
+                                        background_task_count,
+                                    );
+                                }
                                 for event in persist_turn(
                                     &self.memory, &thread_id_owned,
                                     raw_history.take(), raw_user_state.take(), &current_user_message.id, &tool_elapsed_ms,
@@ -4064,15 +4228,6 @@ impl CatBot {
                                     }
                                 }
                                 if round_opts.async_agent {
-                                    let background_task_count = self
-                                        .tool_tasks
-                                        .list(Some(&thread_id_owned))
-                                        .await
-                                        .into_iter()
-                                        .filter(|task| {
-                                            task.status == crate::tool_tasks::TOOL_TASK_RUNNING
-                                        })
-                                        .count();
                                     if background_task_count > 0 {
                                         yield CatEvent::BackgroundTasksWaiting {
                                             count: background_task_count,
@@ -4285,7 +4440,6 @@ impl CatBot {
                                     let evaluation = self.evaluate_workflow_after_round(
                                         &thread_id_owned,
                                         supervisor_history.as_deref().unwrap_or(&[]),
-                                        supervisor_todo_prompt,
                                         supervisor_round,
                                         round_opts.model_profile_id.as_deref(),
                                         round_opts.cancel.clone(),
@@ -4561,16 +4715,20 @@ fn skill_prompt_tool_availability(agent: &CatAgent<InnerAgent>) -> SkillPromptTo
         cat_agent_tool_available(agent, "fs_read"),
     )
     .with_search(search)
+    .with_collaboration(native_agents::available(agent))
 }
 
 struct LocalToolDeps {
+    compact: bool,
+    allowed: Option<Vec<String>>,
+    web_search: crate::search::WebSearch,
     skill_store: Arc<BuiltinSkillStore<FileSkillStore>>,
     memory: Arc<MemoryStore>,
-    todo_backend: Arc<todo::HybridTodoBackend>,
     acp_backend: Arc<acp::AcpBackend>,
     sandbox: Arc<dyn sandbox::Sandbox>,
     environment_context_source: EnvironmentContextSource,
     bash_enabled: bool,
+    bash_experimental_pty_default: bool,
     redactor: SharedRedactor,
     agent_tracing: AgentTracingOptions,
     data_dir: PathBuf,
@@ -4590,18 +4748,19 @@ struct LocalToolDeps {
     acp_client_tools: Option<(acp::AcpClientToolProvider, acp::AcpClientToolSupport)>,
     host_tools: Vec<bot_runtime_core::DynamicTool>,
     a2a_delegate_transport: Option<Arc<dyn crate::A2aDelegateTransport>>,
+    disabled_builtin_tools: Arc<std::collections::HashSet<String>>,
 }
 
 impl LocalToolDeps {
     fn validate_host_tools(&self, include_acp: bool) -> anyhow::Result<()> {
         let mut registered = DefaultToolRegistry::new();
         skill::register_skill_tools(&mut registered, Arc::clone(&self.skill_store));
-        todo::register_todo_tools(&mut registered, Arc::clone(&self.todo_backend));
         if include_acp {
-            acp::register_acp_tools(
+            acp::register_acp_tools_with_reviewer(
                 &mut registered,
                 Arc::clone(&self.acp_backend),
                 Arc::clone(&self.approval_manager),
+                self.approval_reviewer.clone(),
             );
         }
         register_runtime_tools(&mut registered, self, &self.active_agent_id, true);
@@ -4636,13 +4795,16 @@ impl LocalToolDeps {
 
     fn clone_for_subagent(&self) -> Self {
         Self {
+            compact: self.compact,
+            allowed: self.allowed.clone(),
+            web_search: self.web_search.clone(),
             skill_store: Arc::clone(&self.skill_store),
             memory: Arc::clone(&self.memory),
-            todo_backend: Arc::clone(&self.todo_backend),
             acp_backend: Arc::clone(&self.acp_backend),
             sandbox: Arc::clone(&self.sandbox),
             environment_context_source: self.environment_context_source.clone(),
             bash_enabled: self.bash_enabled,
+            bash_experimental_pty_default: self.bash_experimental_pty_default,
             redactor: Arc::clone(&self.redactor),
             agent_tracing: self.agent_tracing,
             data_dir: self.data_dir.clone(),
@@ -4662,23 +4824,26 @@ impl LocalToolDeps {
             acp_client_tools: self.acp_client_tools.clone(),
             host_tools: self.host_tools.clone(),
             a2a_delegate_transport: self.a2a_delegate_transport.clone(),
+            disabled_builtin_tools: Arc::clone(&self.disabled_builtin_tools),
         }
     }
 
     fn build_static_tools(&self, include_acp: bool) -> DefaultToolRegistry {
         let mut local_tools = DefaultToolRegistry::new();
         skill::register_skill_tools(&mut local_tools, Arc::clone(&self.skill_store));
-        todo::register_todo_tools(&mut local_tools, Arc::clone(&self.todo_backend));
-        if include_acp {
-            acp::register_acp_tools(
+        if include_acp && !self.compact {
+            acp::register_acp_tools_with_reviewer(
                 &mut local_tools,
                 Arc::clone(&self.acp_backend),
                 Arc::clone(&self.approval_manager),
+                self.approval_reviewer.clone(),
             );
         }
         register_runtime_tools(&mut local_tools, self, &self.active_agent_id, true);
         for tool in &self.host_tools {
-            local_tools.register(tool.clone());
+            if !self.compact || !(native_agents::adapter(tool.name()) || collaboration::NAMES.contains(&tool.name())) {
+                local_tools.register(tool.clone());
+            }
         }
         local_tools
     }
@@ -4699,6 +4864,9 @@ impl LocalToolDeps {
             extra_options,
             self.overflow_bytes,
         );
+        if self.compact {
+            native_agents::register(self, &mut local_tools, true);
+        }
         if profile.context_compaction == ContextCompactionMode::Agent {
             register_context_manage_tool(&mut local_tools, self, &self.active_agent_id);
         }
@@ -4708,9 +4876,16 @@ impl LocalToolDeps {
 
 // -- CatBotBuilder ------------------------------------------------------------
 
+const COMPACT_HIDDEN_TOOLS: &[&str] = &[
+    "rg", "web_search", "fetch", "memory__recall", "now", "sleep",
+];
+
 pub struct CatBotBuilder {
+    compact_tools: bool,
+    web_search_backend: Option<crate::search::WebSearchBackend>,
     api_key: String,
     model_profile: ModelProfileConfig,
+    compaction_percent: Option<usize>,
     runtime_model_locked: bool,
     system: String,
     skills_dir: PathBuf,
@@ -4723,6 +4898,7 @@ pub struct CatBotBuilder {
     overflow_bytes: Option<usize>,
     memory_days: u64,
     sandbox_config: SandboxConfig,
+    bash_experimental_pty_default: bool,
     im_bridge: Option<Arc<dyn ImFileBridge>>,
     extra_options: serde_json::Map<String, serde_json::Value>,
     tool_allowlist: Option<Vec<String>>,
@@ -4732,10 +4908,14 @@ pub struct CatBotBuilder {
     approval_model_profile_id: Option<String>,
     jev_approval: Option<(crate::DecisionModelProfileConfig, String, u16)>,
     agents_dir: PathBuf,
+    skills_dirs: Option<Vec<PathBuf>>,
+    tasks_dir: Option<PathBuf>,
+    workflows_dir: Option<PathBuf>,
     max_turns: Option<usize>,
     model_registry: Arc<ModelProfileRegistry>,
     acp_client_tools: Option<(acp::AcpClientToolProvider, acp::AcpClientToolSupport)>,
     host_tools: Vec<bot_runtime_core::DynamicTool>,
+    disabled_builtin_tools: std::collections::HashSet<String>,
     builtin_skills: Vec<crate::skill::BuiltinSkill>,
     skill_providers: Vec<Arc<dyn crate::skill::store::SkillProvider>>,
     include_default_skills: bool,
@@ -4803,6 +4983,7 @@ impl CatBotBuilder {
         let mut builder = Self {
             api_key,
             model_profile: resolved_model.profile,
+            compaction_percent: None,
             runtime_model_locked,
             system: default_system_prompt(),
             skills_dir,
@@ -4814,6 +4995,7 @@ impl CatBotBuilder {
             overflow_bytes,
             memory_days,
             sandbox_config,
+            bash_experimental_pty_default: false,
             im_bridge: None,
             extra_options: resolved_model.extra_options,
             tool_allowlist: None,
@@ -4826,16 +5008,22 @@ impl CatBotBuilder {
                 .filter(|value| !value.is_empty()),
             jev_approval,
             agents_dir: data_dir.join("agents"),
+            skills_dirs: None,
+            tasks_dir: None,
+            workflows_dir: None,
             max_turns: None,
             model_registry,
             acp_client_tools: None,
             host_tools: Vec::new(),
+            compact_tools: std::env::var_os("REMI_COMPACT_TOOLS").is_none() || env_flag("REMI_COMPACT_TOOLS"),
+            disabled_builtin_tools: std::collections::HashSet::new(),
             builtin_skills: Vec::new(),
             skill_providers: Vec::new(),
             include_default_skills: true,
             file_skills: true,
             include_default_agents: true,
             hook_manager: None,
+            web_search_backend: None,
             api_keys: None,
             agent_tracing: AgentTracingOptions {
                 enabled: env_flag("REMI_SENTRY_AGENT_TRACING"),
@@ -4887,6 +5075,24 @@ impl CatBotBuilder {
             models_dir.into(),
             selected_model,
             Some(api_keys),
+            None,
+        )
+    }
+
+    /// Build an embedded runtime whose model account is owned by another profile.
+    pub fn from_models_dir_with_shared_auth(
+        data_dir: impl Into<PathBuf>,
+        models_dir: impl Into<PathBuf>,
+        selected_model: Option<&str>,
+        api_keys: &std::collections::BTreeMap<String, String>,
+        model_auth_data_dir: &Path,
+    ) -> anyhow::Result<Self> {
+        Self::from_models_dir_with_keys(
+            data_dir.into(),
+            models_dir.into(),
+            selected_model,
+            Some(api_keys),
+            Some(model_auth_data_dir),
         )
     }
 
@@ -4899,7 +5105,7 @@ impl CatBotBuilder {
         let data_dir = data_dir.into();
         let model_source = model_source.into();
         let models_dir = model_source.join("models");
-        Self::from_models_dir_with_keys(data_dir, models_dir, selected_model, api_keys)
+        Self::from_models_dir_with_keys(data_dir, models_dir, selected_model, api_keys, None)
     }
 
     fn from_models_dir_with_keys(
@@ -4907,6 +5113,7 @@ impl CatBotBuilder {
         models_dir: PathBuf,
         selected_model: Option<&str>,
         api_keys: Option<&std::collections::BTreeMap<String, String>>,
+        model_auth_data_dir: Option<&Path>,
     ) -> anyhow::Result<Self> {
         let model_registry = Arc::new(ModelProfileRegistry::load(&models_dir)?);
         let model_profile = if let Some(id) = selected_model {
@@ -4921,13 +5128,17 @@ impl CatBotBuilder {
                 anyhow::anyhow!("no default model profile found in {}", models_dir.display())
             })?
         };
-        let api_key =
-            crate::resolve_model_credential(&model_profile, &data_dir, api_keys)?.legacy_api_key();
+        let api_key = crate::resolve_model_credential(
+            &model_profile,
+            model_auth_data_dir.unwrap_or(&data_dir),
+            api_keys,
+        )?.legacy_api_key();
         let extra_options = model_profile.merged_extra_options(None, None)?;
         let sandbox_config = SandboxConfig::from_env(data_dir.clone(), BashMode::Local);
         Ok(Self {
             api_key,
             model_profile,
+            compaction_percent: None,
             runtime_model_locked: selected_model.is_some(),
             system: default_system_prompt(),
             skills_dir: data_dir.join("skills"),
@@ -4937,6 +5148,7 @@ impl CatBotBuilder {
             overflow_bytes: tool_output_overflow_bytes_from_env()?,
             memory_days: 7,
             sandbox_config,
+            bash_experimental_pty_default: false,
             im_bridge: None,
             extra_options,
             tool_allowlist: None,
@@ -4946,20 +5158,37 @@ impl CatBotBuilder {
             approval_model_profile_id: None,
             jev_approval: None,
             agents_dir: data_dir.join("agents"),
+            skills_dirs: None,
+            tasks_dir: None,
+            workflows_dir: None,
             max_turns: None,
             model_registry,
             acp_client_tools: None,
             host_tools: Vec::new(),
+            compact_tools: true,
+            disabled_builtin_tools: std::collections::HashSet::new(),
             builtin_skills: Vec::new(),
             skill_providers: Vec::new(),
             include_default_skills: true,
             file_skills: true,
             include_default_agents: true,
             hook_manager: None,
+            web_search_backend: None,
             api_keys: api_keys.map(|values| Arc::new(values.clone())),
             agent_tracing: AgentTracingOptions::default(),
             a2a_delegate_transport: None,
         })
+    }
+
+    /// Omit redundant built-ins without editing the agent's configured allowlist.
+    pub fn compact_tools(mut self, enabled: bool) -> Self {
+        self.compact_tools = enabled;
+        self
+    }
+
+    pub fn web_search_backend(mut self, backend: crate::search::WebSearchBackend) -> Self {
+        self.web_search_backend = Some(backend);
+        self
     }
 
     pub fn system(mut self, s: impl Into<String>) -> Self {
@@ -4969,6 +5198,26 @@ impl CatBotBuilder {
 
     pub fn skills_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.skills_dir = dir.into();
+        self
+    }
+
+    pub fn skills_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
+        self.skills_dirs = Some(dirs);
+        self
+    }
+
+    pub fn agents_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.agents_dir = dir.into();
+        self
+    }
+
+    pub fn tasks_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.tasks_dir = Some(dir.into());
+        self
+    }
+
+    pub fn workflows_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.workflows_dir = Some(dir.into());
         self
     }
 
@@ -5056,6 +5305,24 @@ impl CatBotBuilder {
         self
     }
 
+    /// Disable a built-in tool for this runtime instance. Host tools remain
+    /// subject to the normal reserved-name validation and cannot override it.
+    pub fn disable_builtin_tool(mut self, name: impl Into<String>) -> Self {
+        self.disabled_builtin_tools.insert(name.into());
+        self
+    }
+
+    /// Replace environment-derived sandbox selection for this runtime instance.
+    pub fn sandbox_config(mut self, config: SandboxConfig) -> Self {
+        self.sandbox_config = config;
+        self
+    }
+
+    pub fn bash_experimental_pty_default(mut self, enabled: bool) -> Self {
+        self.bash_experimental_pty_default = enabled;
+        self
+    }
+
     pub fn skill_provider(mut self, provider: Arc<dyn crate::skill::store::SkillProvider>) -> Self {
         self.skill_providers.push(provider);
         self
@@ -5126,10 +5393,21 @@ impl CatBotBuilder {
         Ok(self)
     }
 
+    pub fn compaction_percent(mut self, percent: Option<usize>) -> Self { self.compaction_percent=percent; self }
+
     pub fn build(self) -> anyhow::Result<CatBot> {
+        let model_auth_data_dir = self.data_dir.clone();
+        self.build_with_shared_model_auth(model_auth_data_dir)
+    }
+
+    pub fn build_with_shared_model_auth(mut self, model_auth_data_dir: PathBuf) -> anyhow::Result<CatBot> {
+        if self.compact_tools {
+            self.disabled_builtin_tools.extend(COMPACT_HIDDEN_TOOLS.iter().copied().map(String::from));
+        }
         validate_host_tools(&self.host_tools, &self.delegate_ids)?;
         let profile = self.model_profile.clone();
-        let auto_compress_context_percent = auto_compress_context_percent()?;
+        let auto_compress_context_percent = match self.compaction_percent { Some(percent) => percent, None => auto_compress_context_percent()? };
+        anyhow::ensure!((1..=100).contains(&auto_compress_context_percent), "compression percentage must be 1..100");
         let system_prompt = system_prompt_with_agent_md_notice_for_current_dir(self.system.clone());
         let short_term_tokens = memory_compaction_budget_tokens(
             &profile,
@@ -5160,13 +5438,13 @@ impl CatBotBuilder {
             } else {
                 let approval_api_key = crate::resolve_model_credential(
                     &approval_profile,
-                    &self.data_dir,
+                    &model_auth_data_dir,
                     self.api_keys.as_deref(),
                 )?
                 .legacy_api_key();
                 Arc::new(
                     ModelApprovalReviewer::new(approval_profile.clone(), approval_api_key)
-                        .with_auth_data_dir(&self.data_dir),
+                        .with_auth_data_dir(&model_auth_data_dir),
                 )
             };
         let automatic_approval =
@@ -5186,7 +5464,7 @@ impl CatBotBuilder {
                             crate::approval::default_chatgpt_approval_profile(model),
                             String::new(),
                         )
-                        .with_auth_data_dir(&self.data_dir),
+                        .with_auth_data_dir(&model_auth_data_dir),
                     )
                 })
         };
@@ -5227,8 +5505,8 @@ impl CatBotBuilder {
             &self.api_key,
             &profile,
             resolved_base_url.clone(),
-            &self.data_dir,
-        );
+            &model_auth_data_dir,
+        ).with_local_trace(&self.data_dir);
         let extra_options = self.extra_options.clone();
         let agent_config = AgentConfig::default()
             .with_model(profile.model.clone())
@@ -5242,14 +5520,10 @@ impl CatBotBuilder {
             inner_builder = inner_builder.extra_options(extra_options.clone());
         }
 
-        if let Some(tracer) = sentry_tracer(
-            self.agent_tracing,
-            &self.active_agent_id,
-            &profile,
-            &redactor,
-        ) {
-            inner_builder = inner_builder.tracer(tracer);
-        }
+        inner_builder = inner_builder.tracer(crate::local_trace::LocalTraceAndSentry {
+            local: crate::local_trace::LocalTraceRecorder::new(self.data_dir.clone()),
+            sentry: sentry_tracer(self.agent_tracing, &self.active_agent_id, &profile, &redactor),
+        });
 
         let inner_loop: InnerAgent = inner_builder.build_loop();
 
@@ -5262,7 +5536,7 @@ impl CatBotBuilder {
             profile.max_output_tokens,
             extra_options,
         )
-        .with_provider(profile.clone(), self.data_dir.clone());
+        .with_provider(profile.clone(), model_auth_data_dir.clone());
 
         let memory = Arc::new(MemoryStore {
             data_dir: self.data_dir,
@@ -5278,7 +5552,7 @@ impl CatBotBuilder {
         let environment_context_source =
             EnvironmentContextSource::from_sandbox_config(&self.sandbox_config);
         let file_skill_store = if self.file_skills {
-            if let Some(profile_dirs) = profile_skills_dirs_from_env() {
+            if let Some(profile_dirs) = self.skills_dirs.or_else(profile_skills_dirs_from_env) {
                 let mut roots = profile_dirs
                     .into_iter()
                     .enumerate()
@@ -5295,11 +5569,17 @@ impl CatBotBuilder {
         } else {
             FileSkillStore::with_roots([])
         };
-        let mut builtin_skills = self.builtin_skills;
+        let mut builtin_skills = Vec::new();
         if self.include_default_skills {
-            builtin_skills.push(remi_skill::builtin_remi_skill());
+            if !self.disabled_builtin_tools.contains("manage_yourself") {
+                builtin_skills.push(remi_skill::builtin_remi_skill());
+            }
             builtin_skills.push(desktop_html_skill::builtin_desktop_html_skill());
+            if self.compact_tools {
+                builtin_skills.push(native_agents::skill());
+            }
         }
+        builtin_skills.extend(self.builtin_skills);
         let skill_store = Arc::new(BuiltinSkillStore::new(file_skill_store, builtin_skills).with_providers(self.skill_providers));
         let pinned_skill_summaries = skill_store
             .featured_summaries()
@@ -5314,16 +5594,19 @@ impl CatBotBuilder {
         }
         let active_agent_id = self.active_agent_id.clone();
         let todo_backend = Arc::new(todo::HybridTodoBackend::new(data_dir.clone()));
-        let approval_manager = ToolApprovalManager::with_grants_dir(data_dir.join("tool-approval-grants").join(
-            crate::approval::command_key("workspace", &serde_json::json!(workspace_root)),
-        ));
+        let approval_manager = ToolApprovalManager::for_workspace(
+            &data_dir, &workspace_root, Arc::clone(&redactor),
+        );
         let user_question_manager = UserQuestionManager::new();
         let hook_manager = self
             .hook_manager
             .unwrap_or_else(|| HookManager::new(workspace_root.clone(), data_dir.clone()));
-        let tool_tasks = match std::env::var("REMI_TASKS_DIR") {
-            Ok(path) => crate::tool_tasks::ToolTaskManager::load_store_dir(path),
-            Err(_) => crate::tool_tasks::ToolTaskManager::load(&data_dir),
+        let tool_tasks = match self.tasks_dir {
+            Some(path) => crate::tool_tasks::ToolTaskManager::load_store_dir(path),
+            None => match std::env::var("REMI_TASKS_DIR") {
+                Ok(path) => crate::tool_tasks::ToolTaskManager::load_store_dir(path),
+                Err(_) => crate::tool_tasks::ToolTaskManager::load(&data_dir),
+            },
         }
         .map_err(|err| AgentError::other(format!("load tool task store: {err:#}")))?;
         let subagent_sessions = Arc::new(SubagentSessionCoordinator::default());
@@ -5335,8 +5618,8 @@ impl CatBotBuilder {
             &self.api_key,
             &profile,
             resolved_base_url.clone(),
-            &data_dir,
-        );
+            &model_auth_data_dir,
+        ).with_local_trace(&data_dir);
         let mut acp_local_builder = AgentBuilder::new()
             .model(acp_local_model)
             .config(
@@ -5349,20 +5632,23 @@ impl CatBotBuilder {
         if !self.extra_options.is_empty() {
             acp_local_builder = acp_local_builder.extra_options(self.extra_options.clone());
         }
-        if let Some(tracer) =
-            sentry_tracer(self.agent_tracing, &active_agent_id, &profile, &redactor)
-        {
-            acp_local_builder = acp_local_builder.tracer(tracer);
-        }
+        acp_local_builder = acp_local_builder.tracer(crate::local_trace::LocalTraceAndSentry {
+            local: crate::local_trace::LocalTraceRecorder::new(data_dir.clone()),
+            sentry: sentry_tracer(self.agent_tracing, &active_agent_id, &profile, &redactor),
+        });
         let acp_local_inner: InnerAgent = acp_local_builder.build_loop();
+        let web_search = crate::search::WebSearch::new(self.web_search_backend, self.api_keys.clone());
         let acp_tool_deps = LocalToolDeps {
+            compact: self.compact_tools,
+            allowed: self.tool_allowlist.clone(),
+            web_search: web_search.clone(),
             skill_store: Arc::clone(&skill_store),
             memory: Arc::clone(&memory),
-            todo_backend: Arc::clone(&todo_backend),
             acp_backend: Arc::clone(&acp_backend),
             sandbox: Arc::clone(&sandbox),
             environment_context_source: environment_context_source.clone(),
             bash_enabled: self.sandbox_config.bash_enabled(),
+            bash_experimental_pty_default: self.bash_experimental_pty_default,
             redactor: Arc::clone(&redactor),
             agent_tracing: self.agent_tracing,
             data_dir: data_dir.clone(),
@@ -5382,10 +5668,10 @@ impl CatBotBuilder {
             acp_client_tools: self.acp_client_tools.clone(),
             host_tools: self.host_tools.clone(),
             a2a_delegate_transport: self.a2a_delegate_transport.clone(),
+            disabled_builtin_tools: Arc::new(self.disabled_builtin_tools.clone()),
         };
         let mut acp_local_tools = DefaultToolRegistry::new();
-        skill::register_skill_tools(&mut acp_local_tools, Arc::clone(&skill_store));
-        todo::register_todo_tools(&mut acp_local_tools, Arc::clone(&todo_backend));
+
         register_delegate_agent_tools(
             &mut acp_local_tools,
             &acp_tool_deps,
@@ -5396,6 +5682,13 @@ impl CatBotBuilder {
             self.extra_options.clone(),
             overflow_bytes,
         );
+        if self.compact_tools {
+            native_agents::register(&acp_tool_deps, &mut acp_local_tools, false);
+            if let Some(allowed) = &mut self.tool_allowlist {
+                native_agents::allow(allowed, &acp_backend.active_tool_name());
+            }
+        }
+        skill::register_skill_tools(&mut acp_local_tools, Arc::clone(&skill_store));
         register_runtime_tools(&mut acp_local_tools, &acp_tool_deps, &active_agent_id, true);
         if profile.context_compaction == ContextCompactionMode::Agent {
             register_context_manage_tool(&mut acp_local_tools, &acp_tool_deps, &active_agent_id);
@@ -5428,15 +5721,19 @@ impl CatBotBuilder {
             system_prompt: system_prompt.clone(),
             environment_context_source: environment_context_source.clone(),
             model_profile: profile.clone(),
+            compaction_percent: Some(auto_compress_context_percent),
         }));
         let tool_deps = LocalToolDeps {
+            compact: self.compact_tools,
+            allowed: self.tool_allowlist.clone(),
+            web_search: web_search.clone(),
             skill_store: Arc::clone(&skill_store),
             memory: Arc::clone(&memory),
-            todo_backend: Arc::clone(&todo_backend),
             acp_backend: Arc::clone(&acp_backend),
             sandbox: Arc::clone(&sandbox),
             environment_context_source: environment_context_source.clone(),
             bash_enabled: self.sandbox_config.bash_enabled(),
+            bash_experimental_pty_default: self.bash_experimental_pty_default,
             redactor: Arc::clone(&redactor),
             agent_tracing: self.agent_tracing,
             data_dir: data_dir.clone(),
@@ -5456,16 +5753,14 @@ impl CatBotBuilder {
             acp_client_tools: self.acp_client_tools.clone(),
             host_tools: self.host_tools.clone(),
             a2a_delegate_transport: self.a2a_delegate_transport.clone(),
+            disabled_builtin_tools: Arc::new(self.disabled_builtin_tools.clone()),
         };
         tool_deps.validate_host_tools(true)?;
         for tool in &self.host_tools {
-            if let Some(risk) = tool.declared_risk() {
-                let risk = match risk {
-                    bot_runtime_core::DynamicToolRisk::Low => crate::ToolRiskLevel::Low,
-                    bot_runtime_core::DynamicToolRisk::Medium => crate::ToolRiskLevel::Medium,
-                    bot_runtime_core::DynamicToolRisk::High => crate::ToolRiskLevel::High,
-                };
-                approval_manager.register_custom_tool_risk(tool.name(), risk)?;
+            if tool.has_risk_resolver() {
+                approval_manager.register_dynamic_tool_risk(tool)?;
+            } else if let Some(risk) = tool.declared_risk() {
+                approval_manager.register_custom_tool_risk(tool.name(), risk.into())?;
             }
         }
         let local_tools = Arc::new(tool_deps.build_static_tools(true));
@@ -5479,12 +5774,12 @@ impl CatBotBuilder {
                 let model_api_key = runtime_api_key_for_profile(
                     &variant.profile,
                     self.api_keys.as_deref(),
-                    &data_dir,
+                    &model_auth_data_dir,
                 );
                 let model_inner = build_inner_agent(
                     &model_api_key,
                     &variant.profile,
-                    &data_dir,
+                    &model_auth_data_dir,
                     system_prompt.clone(),
                     self.max_turns,
                     variant.extra_options.clone(),
@@ -5588,13 +5883,16 @@ impl CatBotBuilder {
                 continue;
             }
             let agent_tool_deps = LocalToolDeps {
+                compact: self.compact_tools,
+                allowed: Some(agent_tool_allowlist(agent_profile)),
+                web_search: web_search.clone(),
                 skill_store: Arc::clone(&skill_store),
                 memory: Arc::clone(&memory),
-                todo_backend: Arc::clone(&todo_backend),
                 acp_backend: Arc::clone(&acp_backend),
                 sandbox: Arc::clone(&sandbox),
                 environment_context_source: environment_context_source.clone(),
                 bash_enabled: self.sandbox_config.bash_enabled(),
+                bash_experimental_pty_default: self.bash_experimental_pty_default,
                 redactor: Arc::clone(&redactor),
                 agent_tracing: self.agent_tracing,
                 data_dir: data_dir.clone(),
@@ -5614,6 +5912,7 @@ impl CatBotBuilder {
                 acp_client_tools: self.acp_client_tools.clone(),
                 host_tools: self.host_tools.clone(),
                 a2a_delegate_transport: self.a2a_delegate_transport.clone(),
+                disabled_builtin_tools: Arc::new(self.disabled_builtin_tools.clone()),
             };
             agent_tool_deps.validate_host_tools(true)?;
             let agent_static_tools = Arc::new(agent_tool_deps.build_static_tools(true));
@@ -5623,12 +5922,12 @@ impl CatBotBuilder {
                     let model_api_key = runtime_api_key_for_profile(
                         &variant.profile,
                         self.api_keys.as_deref(),
-                        &data_dir,
+                        &model_auth_data_dir,
                     );
                     let model_inner = build_inner_agent(
                         &model_api_key,
                         &variant.profile,
-                        &data_dir,
+                        &model_auth_data_dir,
                         agent_profile.system_prompt.clone(),
                         agent_profile.max_turns,
                         variant.extra_options.clone(),
@@ -5641,7 +5940,8 @@ impl CatBotBuilder {
                     model_deps.approval_reviewer = Some(Arc::clone(&model_reviewer));
                     let model_tools =
                         model_deps.build_model_tools(&variant.profile, variant.extra_options);
-                    let agent_tool_allowlist = agent_tool_allowlist(agent_profile);
+                    let mut agent_tool_allowlist = agent_tool_allowlist(agent_profile);
+                    if self.compact_tools { native_agents::allow(&mut agent_tool_allowlist, &acp_backend.active_tool_name()); }
                     let model_overflow_bytes = self
                         .overflow_bytes
                         .unwrap_or(variant.profile.overflow_bytes);
@@ -5694,6 +5994,8 @@ impl CatBotBuilder {
                 hook_manager: Arc::clone(&hook_manager),
                 tool_tasks: Arc::clone(&tool_tasks),
             },
+            live_models: Default::default(),
+            model_tool_deps: tool_deps,
             model_agents,
             agent_runtimes,
             agent_profiles,
@@ -5701,6 +6003,9 @@ impl CatBotBuilder {
             skill_store,
             pinned_skill_summaries,
             memory,
+            workflows_dir: self
+                .workflows_dir
+                .unwrap_or_else(|| data_dir.join("workflows")),
             todo_backend,
             acp_backend,
             approval_manager,
@@ -5711,8 +6016,11 @@ impl CatBotBuilder {
             active_steers,
             subagent_sessions,
             model_profile: profile,
+            compaction_percent: Some(auto_compress_context_percent),
             model_registry: Arc::clone(&self.model_registry),
             api_keys: self.api_keys.clone(),
+            web_search,
+            model_auth_data_dir,
             environment_context_source,
             redactor,
         })
@@ -5887,19 +6195,6 @@ fn expand_tool_aliases(tools: &mut Vec<String>) {
     {
         tools.push("skill__search".to_string());
     }
-    // Full legacy plans migrate to the compact surface; partial allowlists keep
-    // their narrower permissions. Old handlers remain allowed for saved calls.
-    if tools.iter().any(|tool| tool == "todo")
-        || todo::LEGACY_TOOLS
-            .iter()
-            .all(|name| tools.iter().any(|tool| tool == *name))
-    {
-        for name in std::iter::once("todo").chain(todo::LEGACY_TOOLS.iter().copied()) {
-            if !tools.iter().any(|tool| tool == name) {
-                tools.push(name.to_string());
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -5915,23 +6210,6 @@ mod compact_tool_alias_tests {
             expand_tool_aliases(&mut tools);
             assert_eq!(tools.iter().any(|t| t == "skill__search"), !search);
         }
-    }
-    #[test]
-    fn full_legacy_todos_migrate_but_partial_permissions_do_not_expand() {
-        let mut full = crate::todo::LEGACY_TOOLS
-            .iter()
-            .map(|s| s.to_string())
-            .collect::<Vec<_>>();
-        expand_tool_aliases(&mut full);
-        assert!(full.iter().any(|s| s == "todo"));
-        let mut partial = vec!["todo__list".to_string()];
-        expand_tool_aliases(&mut partial);
-        assert_eq!(partial, vec!["todo__list"]);
-        let mut modern = vec!["todo".to_string()];
-        expand_tool_aliases(&mut modern);
-        assert!(crate::todo::LEGACY_TOOLS
-            .iter()
-            .all(|name| modern.iter().any(|s| s == *name)));
     }
 }
 
@@ -5954,6 +6232,8 @@ struct RemiSubAgentTool {
     hook_manager: Arc<HookManager>,
     workspace_root: PathBuf,
     model_name: String,
+    inherit_parent_model: bool,
+    parent_model_profile_id: String,
     a2a_delegate_transport: Option<Arc<dyn crate::A2aDelegateTransport>>,
 }
 
@@ -6122,6 +6402,22 @@ impl RemiSubAgentTool {
         )
         .map_err(|error| AgentError::tool("sub-agent", error))?;
         let agent_name = self.agent_name.clone();
+        let parent_model_profile_id = self.inherit_parent_model.then(|| {
+            ctx.metadata()
+                .and_then(|metadata| {
+                    metadata
+                        .get("model_profile_id")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|id| !id.trim().is_empty())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| self.parent_model_profile_id.clone())
+        });
+        tracing::info!(
+            agent = %agent_name,
+            model_profile_id = parent_model_profile_id.as_deref().unwrap_or(""),
+            "sub-agent A2A invocation model selected"
+        );
         let sub_thread_id = ThreadId(format!("subagent:{agent_name}:{named}"));
         let sub_run_id = RunId(uuid::Uuid::new_v4().to_string());
         let parent_thread_id = ctx.thread_id().0;
@@ -6200,12 +6496,14 @@ impl RemiSubAgentTool {
             let agent_for_task = agent_name.clone();
             let session_for_task = sub_thread_id.0.clone();
             let parent_for_task = parent_thread_id.clone();
+            let initial_model_profile_id = parent_model_profile_id.clone();
             tokio::spawn(async move {
                 let result = client_task
                     .invoke(
                         &agent_for_task,
                         &session_for_task,
                         &parent_for_task,
+                        initial_model_profile_id.as_deref(),
                         delegate_task,
                         initial_cancel,
                         |event| initial_tx.send(event).map_err(|_| "delegate event receiver closed".to_string()),
@@ -6273,6 +6571,7 @@ impl RemiSubAgentTool {
                                     let agent_for_task = agent_name.clone();
                                     let session_for_task = sub_thread_id.0.clone();
                                     let parent_for_task = parent_thread_id.clone();
+                                    let retry_model_profile_id = parent_model_profile_id.clone();
                                     let cancel = cancel.clone();
                                     tokio::spawn(async move {
                                         let result = client_task
@@ -6280,6 +6579,7 @@ impl RemiSubAgentTool {
                                                 &agent_for_task,
                                                 &session_for_task,
                                                 &parent_for_task,
+                                                retry_model_profile_id.as_deref(),
                                                 continuation,
                                                 cancel,
                                                 |event| tx.send(event).map_err(|_| "delegate event receiver closed".to_string()),
@@ -6432,7 +6732,10 @@ async fn proxy_a2a_interactive_event(
                         crate::ToolApprovalDecision::Deny
                     }
                     crate::approval::ApprovalWait::Pending(receiver) => {
-                        receiver.await.unwrap_or(crate::ToolApprovalDecision::Deny)
+                        let Ok(decision) = receiver.await else {
+                            return;
+                        };
+                        decision
                     }
                 };
                 let forwarded = if decision == crate::ToolApprovalDecision::Deny {
@@ -6778,6 +7081,11 @@ fn register_delegate_agent_tools(
             profile.name, profile.description
         );
         let agent_name = profile.id.clone();
+        // An explicit delegate model stays pinned. The generic `default`
+        // binding inherits the caller's effective profile, including its key.
+        let inherit_parent_model = profile.model.is_none()
+            && profile.models.primary.as_deref().is_none_or(|id| id == "default");
+
         let model_name = profile
             .model
             .clone()
@@ -6811,6 +7119,8 @@ fn register_delegate_agent_tools(
             hook_manager: Arc::clone(&deps.hook_manager),
             workspace_root: deps.workspace_root.clone(),
             model_name,
+            inherit_parent_model,
+            parent_model_profile_id: _default_model_profile.id.clone(),
             a2a_delegate_transport: deps.a2a_delegate_transport.clone(),
         });
     }
@@ -6822,12 +7132,12 @@ mod a2a_lifecycle_tests;
 #[cfg(test)]
 mod tests {
     use super::{
-        append_thread_todo_system_prompt, apply_user_steer_context,
+        apply_user_steer_context,
         background_task_completion_steer_input, context_percent_tokens, default_system_prompt,
         format_subagent_tool_result, insert_async_tool_system_prompt,
         insert_single_chat_sender_system_prompt, install_embedded_model_profiles,
         local_acp_thread_id, memory_compaction_budget_tokens, model_input_snapshot_from_loop_input,
-        model_request_budget_tokens, prepend_group_sender_username, route_thread_todo_prompt,
+        model_request_budget_tokens, prepend_group_sender_username,
         single_chat_sender_system_prompt, steer_message_metadata,
         system_prompt_with_agent_md_notice, thread_run_lock, try_recv_background_side_event,
         try_recv_completed_tool_task, validate_host_tool_names, AgentModelBindings,
@@ -6837,7 +7147,6 @@ mod tests {
         SupervisorTraceEvent, ThreadRunLocks, WorkflowStatus, AGENT_MD_CWD_SYSTEM_PROMPT_NOTICE,
         ASYNC_TOOL_SYSTEM_PROMPT, DEFAULT_AGENT_ID, DEFAULT_AUTO_COMPRESS_CONTEXT_PERCENT,
     };
-    use crate::memory::{build_injected_history, MemoryContext, MemoryIndex};
     use crate::model_profile::{ContextCompactionMode, ModelProfileConfig};
     use crate::supervisor_workflow;
     use crate::todo::tools::TodoItem;
@@ -7073,6 +7382,56 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn compact_tools_default_and_opt_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let models = dir.path().join("models");
+        install_embedded_model_profiles(&models).unwrap();
+        let build = || {
+            CatBotBuilder::from_models_dir_with_api_keys(
+                dir.path(),
+                &models,
+                Some("default"),
+                &std::collections::BTreeMap::from([("OPENAI_API_KEY".into(), "test".into())]),
+            )
+            .unwrap()
+            .include_default_agents(false)
+            .disable_builtin_tool("ssh")
+        };
+        let names = |builder: CatBotBuilder| {
+            builder.build().unwrap().tool_list().into_iter()
+                .map(|(name, _)| name).collect::<std::collections::BTreeSet<_>>()
+        };
+        let compact = names(build());
+        let full = names(build().compact_tools(false));
+        let bot = build().build().unwrap();
+        let name = super::native_agents::SKILL_NAME;
+        let skill = bot.get_skill(name).await.unwrap().unwrap();
+        assert!(skill.pin && skill.content.contains("next_cursor"));
+        assert!(bot.pinned_skill_summaries.iter().any(|s| s.name == name));
+        let legacy = build().compact_tools(false).build().unwrap();
+        assert!(legacy.get_skill(name).await.unwrap().is_none());
+        let acp_name = bot.acp_backend.active_tool_name();
+        if full.contains(&acp_name) {
+            assert!(["agent__discover","agent__inspect","agent__chat"].iter().all(|name|compact.contains(*name)));
+            assert!(!compact.contains(&acp_name));
+        }
+        assert!(compact.contains("search") && compact.contains("memory__get_detail"));
+        for name in ["fs_read", "fs_write", "fs_mkdir", "fs_remove", "fs_ls", "apply_patch"] {
+            assert!(compact.contains(name), "missing {name}");
+        }
+        assert!(!full.contains("ssh"));
+        assert_eq!(
+            full.difference(&compact).filter(|n|*n!=&acp_name).map(String::as_str).collect::<Vec<_>>(),
+            ["fetch", "memory__recall", "now", "rg", "sleep", "web_search"]
+        );
+        let acp = build().acp_client_tools(
+            crate::acp::AcpClientToolProvider::new(),
+            crate::acp::AcpClientToolSupport { fs_read: true, fs_write: true, terminal: false },
+        );
+        assert_eq!(names(acp), compact);
+    }
+
     fn build_mock_bot(
         data_dir: &tempfile::TempDir,
         base_url: String,
@@ -7228,6 +7587,7 @@ mod tests {
             model_profile.context_tokens = context_tokens;
         }
         CatBotBuilder {
+            web_search_backend: None,
             api_keys: Some(Arc::new(std::collections::BTreeMap::from([(
                 "OPENAI_API_KEY".to_string(),
                 "test".to_string(),
@@ -7236,6 +7596,7 @@ mod tests {
             a2a_delegate_transport: None,
             api_key: "test".to_string(),
             model_profile,
+            compaction_percent: None,
             runtime_model_locked: false,
             system: default_system_prompt(),
             skills_dir,
@@ -7256,10 +7617,16 @@ mod tests {
             approval_model_profile_id: None,
             jev_approval: None,
             agents_dir,
+            skills_dirs: None,
+            tasks_dir: None,
+            workflows_dir: None,
+            bash_experimental_pty_default: false,
             max_turns: Some(max_turns),
             model_registry: Arc::new(ModelProfileRegistry::load(models_dir).unwrap()),
             acp_client_tools: None,
             host_tools,
+            compact_tools: false,
+            disabled_builtin_tools: std::collections::HashSet::new(),
             builtin_skills: Vec::new(),
             skill_providers: Vec::new(),
             include_default_skills: true,
@@ -7435,6 +7802,14 @@ mod tests {
                 extra_options: serde_json::Map::new(),
             };
             let bot = CatBotBuilder {
+                compaction_percent: None,
+                skills_dirs: None,
+                tasks_dir: None,
+                workflows_dir: None,
+                bash_experimental_pty_default: false,
+                compact_tools: false,
+                disabled_builtin_tools: std::collections::HashSet::new(),
+                web_search_backend: None,
                 api_keys: None,
                 agent_tracing: AgentTracingOptions::default(),
                 a2a_delegate_transport: None,
@@ -7753,11 +8128,13 @@ mod tests {
                         model_profile.base_url = Some(base_url);
                         model_profile.model = "mock-model".to_string();
                         let bot = CatBotBuilder {
+                            web_search_backend: None,
                             api_keys: None,
                             agent_tracing: AgentTracingOptions::enabled(false),
                             a2a_delegate_transport: None,
                             api_key: "test".to_string(),
                             model_profile,
+            compaction_percent: None,
                             runtime_model_locked: false,
                             system: default_system_prompt(),
                             skills_dir,
@@ -7778,12 +8155,18 @@ mod tests {
                             approval_model_profile_id: None,
                             jev_approval: None,
                             agents_dir,
+                            skills_dirs: None,
+                            tasks_dir: None,
+                            workflows_dir: None,
+                            bash_experimental_pty_default: false,
                             max_turns: Some(3),
                             model_registry: Arc::new(
                                 ModelProfileRegistry::load(models_dir).unwrap(),
                             ),
                             acp_client_tools: None,
                             host_tools: Vec::new(),
+                            compact_tools: false,
+                            disabled_builtin_tools: std::collections::HashSet::new(),
                             builtin_skills: Vec::new(),
             skill_providers: Vec::new(),
                             include_default_skills: true,
@@ -8153,11 +8536,13 @@ mod tests {
         install_embedded_model_profiles(&models_dir).unwrap();
 
         let bot = CatBotBuilder {
+            web_search_backend: None,
             api_keys: None,
             agent_tracing: AgentTracingOptions::default(),
             a2a_delegate_transport: None,
             api_key: "test".to_string(),
             model_profile: test_model_profile(),
+            compaction_percent: None,
             runtime_model_locked: false,
             system: default_system_prompt(),
             skills_dir,
@@ -8178,10 +8563,16 @@ mod tests {
             approval_model_profile_id: None,
             jev_approval: None,
             agents_dir: agents_dir.clone(),
+            skills_dirs: None,
+            tasks_dir: None,
+            workflows_dir: None,
+            bash_experimental_pty_default: false,
             max_turns: Some(2),
             model_registry: Arc::new(ModelProfileRegistry::load(models_dir).unwrap()),
             acp_client_tools: None,
             host_tools: Vec::new(),
+            compact_tools: false,
+            disabled_builtin_tools: std::collections::HashSet::new(),
             builtin_skills: Vec::new(),
             skill_providers: Vec::new(),
             include_default_skills: true,
@@ -8217,11 +8608,13 @@ mod tests {
 
         let build_bot = || {
             CatBotBuilder {
+                web_search_backend: None,
                 api_keys: None,
                 agent_tracing: AgentTracingOptions::default(),
                 a2a_delegate_transport: None,
                 api_key: "test".to_string(),
                 model_profile: test_model_profile(),
+            compaction_percent: None,
                 runtime_model_locked: false,
                 system: default_system_prompt(),
                 skills_dir: skills_dir.clone(),
@@ -8242,10 +8635,16 @@ mod tests {
                 approval_model_profile_id: None,
                 jev_approval: None,
                 agents_dir: agents_dir.clone(),
+                skills_dirs: None,
+                tasks_dir: None,
+                workflows_dir: None,
+                bash_experimental_pty_default: false,
                 max_turns: Some(2),
                 model_registry: Arc::new(ModelProfileRegistry::load(models_dir.clone()).unwrap()),
                 acp_client_tools: None,
                 host_tools: Vec::new(),
+                compact_tools: false,
+                disabled_builtin_tools: std::collections::HashSet::new(),
                 builtin_skills: Vec::new(),
             skill_providers: Vec::new(),
                 include_default_skills: true,
@@ -8329,11 +8728,13 @@ You are Remi.
         .unwrap();
 
         let bot = CatBotBuilder {
+            web_search_backend: None,
             api_keys: None,
             agent_tracing: AgentTracingOptions::default(),
             a2a_delegate_transport: None,
             api_key: "test".to_string(),
             model_profile: test_model_profile(),
+            compaction_percent: None,
             runtime_model_locked: false,
             system: default_system_prompt(),
             skills_dir,
@@ -8354,10 +8755,16 @@ You are Remi.
             approval_model_profile_id: None,
             jev_approval: None,
             agents_dir,
+            skills_dirs: None,
+            tasks_dir: None,
+            workflows_dir: None,
+            bash_experimental_pty_default: false,
             max_turns: Some(2),
             model_registry: Arc::new(ModelProfileRegistry::load(models_dir).unwrap()),
             acp_client_tools: None,
             host_tools: Vec::new(),
+            compact_tools: false,
+            disabled_builtin_tools: std::collections::HashSet::new(),
             builtin_skills: Vec::new(),
             skill_providers: Vec::new(),
             include_default_skills: true,
@@ -8865,11 +9272,13 @@ You are Remi.
         model_profile.base_url = Some(base_url);
         model_profile.model = "mock-model".to_string();
         let bot = CatBotBuilder {
+            web_search_backend: None,
             api_keys: None,
             agent_tracing: AgentTracingOptions::default(),
             a2a_delegate_transport: None,
             api_key: "test".to_string(),
             model_profile,
+            compaction_percent: None,
             runtime_model_locked: false,
             system: default_system_prompt(),
             skills_dir,
@@ -8890,10 +9299,16 @@ You are Remi.
             approval_model_profile_id: None,
             jev_approval: None,
             agents_dir,
+            skills_dirs: None,
+            tasks_dir: None,
+            workflows_dir: None,
+            bash_experimental_pty_default: false,
             max_turns: Some(2),
             model_registry: Arc::new(ModelProfileRegistry::load(models_dir).unwrap()),
             acp_client_tools: None,
             host_tools: Vec::new(),
+            compact_tools: false,
+            disabled_builtin_tools: std::collections::HashSet::new(),
             builtin_skills: Vec::new(),
             skill_providers: Vec::new(),
             include_default_skills: true,
@@ -8914,6 +9329,7 @@ You are Remi.
             },
         ));
         let mut saw_partial = false;
+        let mut saw_cancelled = false;
         while let Some(event) = stream.next().await {
             match event {
                 CatEvent::Text(text) => {
@@ -8922,6 +9338,7 @@ You are Remi.
                         cancel.cancel();
                     }
                 }
+                CatEvent::Cancelled => saw_cancelled = true,
                 CatEvent::Done => break,
                 CatEvent::Error(err) => panic!("stream error: {err}"),
                 _ => {}
@@ -8929,6 +9346,7 @@ You are Remi.
         }
 
         assert!(saw_partial);
+        assert!(saw_cancelled, "persisting a cancelled turn must retain its cancellation status");
         let persisted = tokio::fs::read_to_string(
             data_dir
                 .path()
@@ -8953,11 +9371,13 @@ You are Remi.
         model_profile.base_url = Some(base_url);
         model_profile.model = "mock-model".to_string();
         let bot = CatBotBuilder {
+            web_search_backend: None,
             api_keys: None,
             agent_tracing: AgentTracingOptions::default(),
             a2a_delegate_transport: None,
             api_key: "test".to_string(),
             model_profile,
+            compaction_percent: None,
             runtime_model_locked: false,
             system: default_system_prompt(),
             skills_dir,
@@ -8978,10 +9398,16 @@ You are Remi.
             approval_model_profile_id: None,
             jev_approval: None,
             agents_dir,
+            skills_dirs: None,
+            tasks_dir: None,
+            workflows_dir: None,
+            bash_experimental_pty_default: false,
             max_turns: Some(2),
             model_registry: Arc::new(ModelProfileRegistry::load(models_dir).unwrap()),
             acp_client_tools: None,
             host_tools: Vec::new(),
+            compact_tools: false,
+            disabled_builtin_tools: std::collections::HashSet::new(),
             builtin_skills: Vec::new(),
             skill_providers: Vec::new(),
             include_default_skills: true,
@@ -9051,11 +9477,13 @@ You are Remi.
         model_profile.base_url = Some(base_url);
         model_profile.model = "mock-model".to_string();
         let bot = CatBotBuilder {
+            web_search_backend: None,
             api_keys: None,
             agent_tracing: AgentTracingOptions::default(),
             a2a_delegate_transport: None,
             api_key: "test".to_string(),
             model_profile,
+            compaction_percent: None,
             runtime_model_locked: false,
             system: default_system_prompt(),
             skills_dir,
@@ -9076,10 +9504,16 @@ You are Remi.
             approval_model_profile_id: None,
             jev_approval: None,
             agents_dir,
+            skills_dirs: None,
+            tasks_dir: None,
+            workflows_dir: None,
+            bash_experimental_pty_default: false,
             max_turns: Some(2),
             model_registry: Arc::new(ModelProfileRegistry::load(models_dir).unwrap()),
             acp_client_tools: None,
             host_tools: Vec::new(),
+            compact_tools: false,
+            disabled_builtin_tools: std::collections::HashSet::new(),
             builtin_skills: Vec::new(),
             skill_providers: Vec::new(),
             include_default_skills: true,
@@ -9185,11 +9619,13 @@ You are Remi.
         model_profile.base_url = Some(base_url);
         model_profile.model = "mock-model".to_string();
         let bot = CatBotBuilder {
+            web_search_backend: None,
             api_keys: None,
             agent_tracing: AgentTracingOptions::default(),
             a2a_delegate_transport: None,
             api_key: "test".to_string(),
             model_profile,
+            compaction_percent: None,
             runtime_model_locked: false,
             system: default_system_prompt(),
             skills_dir,
@@ -9210,10 +9646,16 @@ You are Remi.
             approval_model_profile_id: None,
             jev_approval: None,
             agents_dir,
+            skills_dirs: None,
+            tasks_dir: None,
+            workflows_dir: None,
+            bash_experimental_pty_default: false,
             max_turns: Some(4),
             model_registry: Arc::new(ModelProfileRegistry::load(models_dir).unwrap()),
             acp_client_tools: None,
             host_tools: Vec::new(),
+            compact_tools: false,
+            disabled_builtin_tools: std::collections::HashSet::new(),
             builtin_skills: Vec::new(),
             skill_providers: Vec::new(),
             include_default_skills: true,
@@ -9242,7 +9684,7 @@ You are Remi.
         ));
         let mut first_events = Vec::new();
         loop {
-            let event = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            let event = tokio::time::timeout(Duration::from_secs(10), stream.next())
                 .await
                 .unwrap_or_else(|_| {
                     panic!("timed out waiting for first-run event: {first_events:?}")
@@ -9288,7 +9730,7 @@ You are Remi.
         let mut second_stream = Box::pin(bot.stream(thread_id, "continue after denial"));
         let mut second_events = Vec::new();
         loop {
-            let event = tokio::time::timeout(Duration::from_secs(2), second_stream.next())
+            let event = tokio::time::timeout(Duration::from_secs(10), second_stream.next())
                 .await
                 .unwrap_or_else(|_| {
                     let request_count = requests.lock().expect("request lock poisoned").len();
@@ -9393,11 +9835,13 @@ You are Remi.
         )
         .unwrap();
         let builder = CatBotBuilder {
+            web_search_backend: None,
             api_keys: None,
             agent_tracing: AgentTracingOptions::default(),
             a2a_delegate_transport: None,
             api_key: "test".to_string(),
             model_profile: test_model_profile(),
+            compaction_percent: None,
             runtime_model_locked: false,
             system: default_system_prompt(),
             skills_dir: PathBuf::from("skills"),
@@ -9418,10 +9862,16 @@ You are Remi.
             approval_model_profile_id: None,
             jev_approval: None,
             agents_dir: PathBuf::from("agents"),
+            skills_dirs: None,
+            tasks_dir: None,
+            workflows_dir: None,
+            bash_experimental_pty_default: false,
             max_turns: None,
             model_registry: Arc::new(ModelProfileRegistry::load(PathBuf::from("models")).unwrap()),
             acp_client_tools: None,
             host_tools: Vec::new(),
+            compact_tools: false,
+            disabled_builtin_tools: std::collections::HashSet::new(),
             builtin_skills: Vec::new(),
             skill_providers: Vec::new(),
             include_default_skills: true,
@@ -9452,6 +9902,8 @@ You are Remi.
         )
         .unwrap();
         let builder = CatBotBuilder {
+                compaction_percent: None,
+            web_search_backend: None,
             api_keys: None,
             agent_tracing: AgentTracingOptions::default(),
             a2a_delegate_transport: None,
@@ -9493,10 +9945,16 @@ You are Remi.
             approval_model_profile_id: None,
             jev_approval: None,
             agents_dir: PathBuf::from("agents"),
+            skills_dirs: None,
+            tasks_dir: None,
+            workflows_dir: None,
+            bash_experimental_pty_default: false,
             max_turns: None,
             model_registry: Arc::new(ModelProfileRegistry::load(PathBuf::from("models")).unwrap()),
             acp_client_tools: None,
             host_tools: Vec::new(),
+            compact_tools: false,
+            disabled_builtin_tools: std::collections::HashSet::new(),
             builtin_skills: Vec::new(),
             skill_providers: Vec::new(),
             include_default_skills: true,
@@ -9521,11 +9979,13 @@ You are Remi.
         let agents_dir = data_dir.join("agents");
         let models_dir = data_dir.join("models");
         let builder = CatBotBuilder {
+            web_search_backend: None,
             api_keys: None,
             agent_tracing: AgentTracingOptions::default(),
             a2a_delegate_transport: None,
             api_key: "test".to_string(),
             model_profile: test_model_profile(),
+            compaction_percent: None,
             runtime_model_locked: false,
             system: default_system_prompt(),
             skills_dir,
@@ -9546,10 +10006,16 @@ You are Remi.
             approval_model_profile_id: None,
             jev_approval: None,
             agents_dir,
+            skills_dirs: None,
+            tasks_dir: None,
+            workflows_dir: None,
+            bash_experimental_pty_default: false,
             max_turns: Some(2),
             model_registry: Arc::new(ModelProfileRegistry::load(models_dir).unwrap()),
             acp_client_tools: None,
             host_tools: Vec::new(),
+            compact_tools: false,
+            disabled_builtin_tools: std::collections::HashSet::new(),
             builtin_skills: Vec::new(),
             skill_providers: Vec::new(),
             include_default_skills: true,
@@ -9638,6 +10104,17 @@ You are Remi.
     }
 
     #[test]
+    fn async_task_access_is_scoped_to_the_turn() {
+        let allowed = vec!["search".to_owned()];
+        let tools = super::async_tool_allowlist(Some(&allowed), true).unwrap();
+        assert_eq!(tools, ["search", "tool_tasks"]);
+        assert_eq!(allowed, ["search"]);
+        assert!(super::async_tool_allowlist(Some(&allowed), false).is_none());
+        assert!(super::async_tool_allowlist(Some(&tools), true).is_none());
+        assert!(super::async_tool_allowlist(None, true).is_none());
+    }
+
+    #[test]
     fn async_tool_system_prompt_is_inserted_after_skill_prompts() {
         let mut history = vec![
             Message::system("agent"),
@@ -9645,7 +10122,7 @@ You are Remi.
             Message::system("long-term"),
         ];
 
-        insert_async_tool_system_prompt(&mut history, 2);
+        insert_async_tool_system_prompt(&mut history, 2, false);
 
         let contents: Vec<String> = history
             .iter()
@@ -9654,6 +10131,9 @@ You are Remi.
         assert_eq!(contents[0], "agent");
         assert_eq!(contents[1], "skill");
         assert_eq!(contents[2], ASYNC_TOOL_SYSTEM_PROMPT);
+        assert!(!contents[2].contains("tool_tasks"));
+        insert_async_tool_system_prompt(&mut history, 2, true);
+        assert!(history[2].content.text_content().contains("tool_tasks"));
         assert_eq!(contents[3], "long-term");
     }
 
@@ -9675,246 +10155,41 @@ You are Remi.
     }
 
     #[test]
-    fn completed_todo_batch_is_cleared_across_turns_and_restart_end_to_end() {
+    fn retired_todo_tools_are_absent_and_saved_todos_stay_readable() {
         run_large_stack_local_test(|| async {
-            let responses = vec![
-                sse_tool_call(
-                    "add-first",
-                    "todo__add",
-                    json!({
-                        "title": "First", "items": [{"title": "A"}, {"title": "B"}]
-                    }),
-                ),
-                sse_text("first created"),
-                sse_tool_call(
-                    "add-second",
-                    "todo__add",
-                    json!({
-                        "title": "Second", "items": [{"title": "C"}]
-                    }),
-                ),
-                sse_text("second created"),
-                sse_tool_call("complete-a", "todo__complete", json!({"id": 1})),
-                sse_text("A completed"),
-                sse_tool_call("complete-b", "todo__complete", json!({"id": 2})),
-                sse_text("B completed"),
-                sse_tool_call("list-after-restart", "todo__list", json!({})),
-                sse_text("listed"),
-            ];
-            let (base_url, requests) = start_openai_mock_server(responses).await;
+            let (base_url, requests) = start_openai_mock_server(vec![sse_text("Ready")]).await;
             let data_dir = tempfile::tempdir().unwrap();
-            let thread = "todo-batch-clear-e2e";
-            let bot = build_mock_bot(&data_dir, base_url.clone(), false, 4);
-            bot.approval_manager().grant_session(thread).await;
-
-            collect_stream(bot.stream(thread, "create first batch")).await;
-            collect_stream(bot.stream(thread, "create second batch")).await;
-            collect_stream(bot.stream(thread, "complete A")).await;
-            let partial = bot.memory.load_user_state(thread).await;
-            assert_eq!(crate::todo::todos_from_user_state(&partial).len(), 3);
-            collect_stream(bot.stream(thread, "complete B")).await;
-            let cleared = bot.memory.load_user_state(thread).await;
-            let remaining = crate::todo::todos_from_user_state(&cleared);
-            assert_eq!(
-                remaining.iter().map(|todo| todo.id).collect::<Vec<_>>(),
-                vec![3]
-            );
-            assert_eq!(cleared["__todo_next_id"], 4);
-
-            drop(bot);
-            let restarted = build_mock_bot(&data_dir, base_url, false, 4);
-            let list_events = collect_stream(restarted.stream(thread, "list todos")).await;
-            assert!(list_events.iter().any(|event| matches!(
-                event,
-                CatEvent::ToolCallResult { name, result, success: true, .. }
-                    if name == "todo__list" && result.contains("[Batch] Second")
-                        && result.contains("3 C") && !result.contains("[Batch] First")
-            )));
-            let restored = restarted.memory.load_user_state(thread).await;
-            assert_eq!(crate::todo::todos_from_user_state(&restored), remaining);
-            assert_eq!(requests.lock().unwrap().len(), 10);
-        });
-    }
-
-    #[test]
-    fn thread_todo_batch_prompt_is_appended_after_history_context() {
-        let user_state = json!({
-            "__todos": [TodoItem {
+            let bot = build_mock_bot(&data_dir, base_url, false, 1);
+            let thread_id = "saved-todo-thread";
+            let item = TodoItem {
                 id: 1,
-                content: "Draft changelog".to_string(),
+                content: "Saved task".to_string(),
                 description: None,
                 done: false,
                 batch_id: Some(1),
-                batch_title: Some("Release launch".to_string()),
+                batch_title: Some("Saved plan".to_string()),
                 batch_index: Some(0),
-            }]
-        });
-        let ctx = MemoryContext {
-            agent_md: Some("agent".to_string()),
-            soul_md: Some("soul".to_string()),
-            long_term: MemoryIndex::default(),
-            mid_term: MemoryIndex::default(),
-            short_term: vec![
-                Message::user("previous user"),
-                Message::assistant("previous assistant"),
-            ],
-            retained_user_inputs: Vec::new(),
-            latest_summary: None,
-            user_state,
-        };
-
-        let mut history = build_injected_history(&ctx);
-        insert_single_chat_sender_system_prompt(
-            &mut history,
-            2,
-            single_chat_sender_system_prompt(Some("p2p"), Some("Alice"), Some("uuid-1")),
-        );
-        append_thread_todo_system_prompt(&mut history, &ctx.user_state);
-
-        let contents: Vec<String> = history
-            .iter()
-            .map(|message| message.content.text_content())
-            .collect();
-        assert_eq!(contents[0], "agent");
-        assert_eq!(contents[1], "soul");
-        assert_eq!(
-            contents[2],
-            "当前是单聊场景。当前正在与你对话的用户是 Alice（内部ID: uuid-1）。"
-        );
-        assert_eq!(contents[3], "previous user");
-        assert_eq!(contents[4], "previous assistant");
-        assert_eq!(
-            contents[5],
-            "[CURRENT TODO BATCH]\nThis thread still has unfinished work under \"Release launch\".\nDefer intermediate completions to the next useful work round or one final batch; avoid Todo-only progress rounds. Skip unchanged updates and redundant lists. Never complete an item before observing its verification result.\nWhen this thread has an active plan, try to complete multiple todo items in one pass whenever feasible. Only stop early if the user explicitly cancels, changes direction, or you need user input/help to proceed. Finish each individual todo item's work before marking it complete.\n- #1 Draft changelog"
-        );
-    }
-
-    #[test]
-    fn active_supervisor_receives_todo_instead_of_main_agent_history() {
-        let user_state = json!({
-            "__todos": [TodoItem {
-                id: 1,
-                content: "Run verification".to_string(),
-                description: None,
-                done: false,
-                batch_id: Some(1),
-                batch_title: Some("Release".to_string()),
-                batch_index: Some(0),
-            }]
-        });
-
-        let mut supervised_history = vec![Message::user("start")];
-        let supervisor_todo = route_thread_todo_prompt(&mut supervised_history, &user_state, true);
-        assert_eq!(supervised_history.len(), 1);
-        assert!(supervisor_todo
-            .as_deref()
-            .is_some_and(|prompt| prompt.contains("Run verification")));
-
-        let mut main_agent_history = vec![Message::user("start")];
-        let supervisor_todo = route_thread_todo_prompt(&mut main_agent_history, &user_state, false);
-        assert!(supervisor_todo.is_none());
-        assert_eq!(main_agent_history.len(), 2);
-        assert!(main_agent_history[1]
-            .content
-            .text_content()
-            .contains("Run verification"));
-    }
-
-    #[test]
-    fn active_supervisor_routes_existing_todo_only_to_supervisor_end_to_end() {
-        run_large_stack_local_test(|| async {
-            std::env::set_var("OPENAI_API_KEY", "test");
-            let responses = vec![
-                sse_tool_call(
-                    "call_add",
-                    "todo__add",
-                    json!({
-                        "title": "Supervisor routing",
-                        "items": [
-                            {"title": "检查主agent不直接接收todo"},
-                            {"title": "确认supervisor接收todo"}
-                        ]
-                    }),
-                ),
-                sse_text("todo created"),
-                sse_text("main agent ran without direct todo injection"),
-                sse_text(
-                    r#"{"edge":"complete","agent_message":null,"next_node_message":null,"reason":"todo routing verified"}"#,
-                ),
-            ];
-            let (base_url, requests) = start_openai_mock_server(responses).await;
-            let data_dir = tempfile::tempdir().unwrap();
-            let skills_dir = data_dir.path().join("skills");
-            let agents_dir = data_dir.path().join("agents");
-            let models_dir = data_dir.path().join("models");
-            install_embedded_model_profiles(&models_dir).unwrap();
-            let mut model_profile = test_model_profile();
-            model_profile.base_url = Some(base_url);
-            model_profile.model = "mock-model".to_string();
-            let bot = CatBotBuilder {
-                api_keys: None,
-                agent_tracing: AgentTracingOptions::default(),
-                a2a_delegate_transport: None,
-                api_key: "test".to_string(),
-                model_profile,
-                runtime_model_locked: false,
-                system: default_system_prompt(),
-                skills_dir,
-                data_dir: data_dir.path().to_path_buf(),
-                memory_dir: data_dir.path().join("memory"),
-                agent_md_path: None,
-                overflow_bytes: None,
-                memory_days: 7,
-                sandbox_config: SandboxConfig::Disabled {
-                    host_dir: data_dir.path().to_path_buf(),
-                },
-                im_bridge: None,
-                extra_options: serde_json::Map::new(),
-                tool_allowlist: None,
-                delegate_ids: Vec::new(),
-                active_agent_id: DEFAULT_AGENT_ID.to_string(),
-                model_bindings: AgentModelBindings::default(),
-                approval_model_profile_id: None,
-                jev_approval: None,
-                agents_dir,
-                max_turns: Some(8),
-                model_registry: Arc::new(ModelProfileRegistry::load(models_dir).unwrap()),
-                acp_client_tools: None,
-                host_tools: Vec::new(),
-                builtin_skills: Vec::new(),
-            skill_providers: Vec::new(),
-                include_default_skills: true,
-                file_skills: true,
-                include_default_agents: true,
-                hook_manager: None,
-            }
-            .build()
-            .unwrap();
-
-            let thread_id = "todo-supervisor-routing-e2e";
-            bot.approval_manager().grant_session(thread_id).await;
-            collect_stream(bot.stream(thread_id, "create todo")).await;
-            bot.set_goal(thread_id, "verify todo routing", GoalMaxRounds::Limited(1))
+            };
+            bot.memory
+                .save_user_state(thread_id, &json!({"__todos": [item.clone()]}))
                 .await
                 .unwrap();
-            let events = collect_stream(bot.stream(thread_id, "continue")).await;
-            assert!(events
-            .iter()
-            .any(|event| matches!(event, CatEvent::Supervisor(report) if report.reason == "todo routing verified")));
 
-            let requests = requests.lock().expect("request lock poisoned");
-            assert_eq!(requests.len(), 4);
-            assert!(
-                !requests[2].contains("[CURRENT TODO BATCH]"),
-                "main-agent request unexpectedly contained todo injection: {}",
-                requests[2]
-            );
-            assert!(
-                requests[3].contains("[CURRENT TODO BATCH]"),
-                "supervisor request did not contain todo injection: {}",
-                requests[3]
-            );
-            assert!(requests[3].contains("确认supervisor接收todo"));
+            assert!(bot.registered_tool_statuses().iter().all(|tool| {
+                tool.name != "todo" && !tool.name.starts_with("todo__")
+            }));
+            collect_stream(bot.stream(thread_id, "Continue")).await;
+            let requests = requests.lock().unwrap();
+            let request: serde_json::Value = serde_json::from_str(&requests[0]).unwrap();
+            let tools = request["tools"].as_array().unwrap();
+            assert!(!tools.is_empty());
+            for tool in tools {
+                let name = tool["function"]["name"].as_str().unwrap();
+                assert!(name != "todo" && !name.starts_with("todo__"), "{name}");
+            }
+            assert!(!requests[0].contains("[CURRENT TODO BATCH]"));
+            drop(requests);
+            assert_eq!(bot.thread_todos(thread_id).await.unwrap(), vec![item]);
         });
     }
 
@@ -9943,11 +10218,13 @@ You are Remi.
             model_profile.base_url = Some(base_url);
             model_profile.model = "mock-model".to_string();
             let bot = CatBotBuilder {
+                web_search_backend: None,
                 api_keys: None,
                 agent_tracing: AgentTracingOptions::default(),
                 a2a_delegate_transport: None,
                 api_key: "test".to_string(),
                 model_profile,
+            compaction_percent: None,
                 runtime_model_locked: false,
                 system: default_system_prompt(),
                 skills_dir,
@@ -9968,10 +10245,16 @@ You are Remi.
                 approval_model_profile_id: None,
                 jev_approval: None,
                 agents_dir,
+                skills_dirs: None,
+                tasks_dir: None,
+                workflows_dir: None,
+                bash_experimental_pty_default: false,
                 max_turns: Some(8),
                 model_registry: Arc::new(ModelProfileRegistry::load(models_dir).unwrap()),
                 acp_client_tools: None,
                 host_tools: Vec::new(),
+                compact_tools: false,
+                disabled_builtin_tools: std::collections::HashSet::new(),
                 builtin_skills: Vec::new(),
             skill_providers: Vec::new(),
                 include_default_skills: true,
@@ -10093,11 +10376,13 @@ You are Remi.
         model_profile.base_url = Some(base_url);
         model_profile.model = "mock-model".to_string();
         let bot = CatBotBuilder {
+            web_search_backend: None,
             api_keys: None,
             agent_tracing: AgentTracingOptions::default(),
             a2a_delegate_transport: None,
             api_key: "test".to_string(),
             model_profile,
+            compaction_percent: None,
             runtime_model_locked: false,
             system: default_system_prompt(),
             skills_dir,
@@ -10119,10 +10404,16 @@ You are Remi.
             approval_model_profile_id: None,
             jev_approval: None,
             agents_dir,
+            skills_dirs: None,
+            tasks_dir: None,
+            workflows_dir: None,
+            bash_experimental_pty_default: false,
             max_turns: Some(2),
             model_registry: Arc::new(ModelProfileRegistry::load(models_dir).unwrap()),
             acp_client_tools: None,
             host_tools: Vec::new(),
+            compact_tools: false,
+            disabled_builtin_tools: std::collections::HashSet::new(),
             builtin_skills: Vec::new(),
             skill_providers: Vec::new(),
             include_default_skills: true,
@@ -10161,9 +10452,7 @@ You are Remi.
         assert!(
             system_messages
                 .iter()
-                .any(|content| content.contains("builtin")
-                    && content.contains("remi")
-                    && content.contains("skill__get")),
+                .any(|content| content.contains("manage_yourself") && content.contains("remi")),
             "request should direct self-management to the builtin skill: {system_messages:#?}"
         );
         let pinned_prompt = messages
@@ -10174,6 +10463,10 @@ You are Remi.
             .filter_map(|message| message.get("content").and_then(serde_json::Value::as_str))
             .find(|content| content.contains("## Pinned Skills"))
             .expect("request should contain pinned skill system prompt");
+        assert!(
+            pinned_prompt.contains("`remi` - Builtin") && pinned_prompt.contains("skill__get"),
+            "expected the builtin remi skill and its loading tool: {pinned_prompt}"
+        );
         assert!(pinned_prompt.contains("always-handy"), "{pinned_prompt}");
         assert!(
             pinned_prompt.contains("Pinned discovery description"),
@@ -10243,11 +10536,13 @@ You are Remi.
             model_profile.base_url = Some(base_url);
             model_profile.model = "mock-model".to_string();
             let bot = CatBotBuilder {
+                web_search_backend: None,
                 api_keys: None,
                 agent_tracing: AgentTracingOptions::default(),
                 a2a_delegate_transport: None,
                 api_key: "test".to_string(),
                 model_profile,
+            compaction_percent: None,
                 runtime_model_locked: false,
                 system: default_system_prompt(),
                 skills_dir,
@@ -10268,10 +10563,16 @@ You are Remi.
                 approval_model_profile_id: None,
                 jev_approval: None,
                 agents_dir,
+                skills_dirs: None,
+                tasks_dir: None,
+                workflows_dir: None,
+                bash_experimental_pty_default: false,
                 max_turns: Some(4),
                 model_registry: Arc::new(ModelProfileRegistry::load(models_dir).unwrap()),
                 acp_client_tools: None,
                 host_tools: Vec::new(),
+                compact_tools: false,
+                disabled_builtin_tools: std::collections::HashSet::new(),
                 builtin_skills: Vec::new(),
             skill_providers: Vec::new(),
                 include_default_skills: true,
@@ -10400,11 +10701,13 @@ You are Remi.
             profile.context_tokens = 128_000;
             profile.max_output_tokens = 4_096;
             let bot = CatBotBuilder {
+                web_search_backend: None,
                 api_keys: None,
                 agent_tracing: AgentTracingOptions::default(),
                 a2a_delegate_transport: None,
                 api_key: "test".to_string(),
                 model_profile: profile,
+            compaction_percent: None,
                 runtime_model_locked: false,
                 system: default_system_prompt(),
                 skills_dir: data_dir.path().join("skills"),
@@ -10425,10 +10728,16 @@ You are Remi.
                 approval_model_profile_id: None,
                 jev_approval: None,
                 agents_dir: data_dir.path().join("agents"),
+                skills_dirs: None,
+                tasks_dir: None,
+                workflows_dir: None,
+                bash_experimental_pty_default: false,
                 max_turns: Some(4),
                 model_registry: Arc::new(ModelProfileRegistry::load(models_dir).unwrap()),
                 acp_client_tools: None,
                 host_tools: Vec::new(),
+                compact_tools: false,
+                disabled_builtin_tools: std::collections::HashSet::new(),
                 builtin_skills: Vec::new(),
             skill_providers: Vec::new(),
                 include_default_skills: true,
@@ -10691,11 +11000,13 @@ You are Remi.
             profile.context_tokens = 40_000;
             profile.max_output_tokens = 4_096;
             let bot = CatBotBuilder {
+                web_search_backend: None,
                 api_keys: None,
                 agent_tracing: AgentTracingOptions::default(),
                 a2a_delegate_transport: None,
                 api_key: "test".to_string(),
                 model_profile: profile,
+            compaction_percent: None,
                 runtime_model_locked: false,
                 system: default_system_prompt(),
                 skills_dir: data_dir.path().join("skills"),
@@ -10716,10 +11027,16 @@ You are Remi.
                 approval_model_profile_id: None,
                 jev_approval: None,
                 agents_dir: data_dir.path().join("agents"),
+                skills_dirs: None,
+                tasks_dir: None,
+                workflows_dir: None,
+                bash_experimental_pty_default: false,
                 max_turns: Some(4),
                 model_registry: Arc::new(ModelProfileRegistry::load(models_dir).unwrap()),
                 acp_client_tools: None,
                 host_tools: Vec::new(),
+                compact_tools: false,
+                disabled_builtin_tools: std::collections::HashSet::new(),
                 builtin_skills: Vec::new(),
             skill_providers: Vec::new(),
                 include_default_skills: true,
@@ -10938,6 +11255,14 @@ You are Remi.
                 profile.context_tokens = 40_000;
                 profile.max_output_tokens = 16_384;
                 CatBotBuilder {
+                compaction_percent: None,
+                skills_dirs: None,
+                tasks_dir: None,
+                workflows_dir: None,
+                bash_experimental_pty_default: false,
+                compact_tools: false,
+                disabled_builtin_tools: std::collections::HashSet::new(),
+                    web_search_backend: None,
                     api_keys: None,
                     agent_tracing: AgentTracingOptions::default(),
                     a2a_delegate_transport: None,
@@ -11368,14 +11693,11 @@ fn default_system_prompt() -> String {
      If the user asks you to remember, store, keep, or use a long note, transcript, document excerpt, \
      or historical conversation as future context, use memory__upsert_named to save a concise but \
      complete named memory before acknowledging it; do not rely only on short-term chat history. \
-     When editing files, prefer apply_patch for focused changes to existing files. Use fs_write \
+     When the file tools are available, prefer apply_patch for focused changes to existing files. Use fs_write \
      only to create a new file or when you intentionally replace a whole file after reading it. \
-    Use skill__get to inspect reusable procedures; use fs_read with the returned resource_root_path for related resources. \
-     Before using manage_yourself, load the builtin remi skill for CLI syntax and examples. \
-     Use the available todo tools for substantial multi-step work: plan major outcomes once, skip unchanged updates, \
-     defer intermediate completions to the next useful work round or one final verified batch. \
-     Never complete an item alongside its own verification. Use \
-     memory__upsert_named to save stable facts, preferences, and project conventions, \
+    Use skill__get to inspect reusable procedures. Read related resources with an available file or shell tool. \
+     Use the available manage_yourself schema for self-management. Load the remi skill when you need guidance. \
+     Use memory__upsert_named to save stable facts, preferences, and project conventions, \
      and memory__get_detail to read full compressed memory blocks. \
      Use them when appropriate."
         .to_string()

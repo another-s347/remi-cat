@@ -353,7 +353,7 @@ impl Tool for RootedFsReadTool {
     ) -> impl std::future::Future<
         Output = Result<ToolResult<impl Stream<Item = ToolOutput> + 'static>, AgentError>,
     > {
-        let sandbox = Arc::clone(&self.sandbox);
+        let sandbox = crate::sandbox::for_execution(&self.sandbox, ctx.metadata().as_ref());
         let redactor = Arc::clone(&self.redactor);
         let tool_ctx = ctx.clone();
         async move {
@@ -580,11 +580,11 @@ impl Tool for RootedFsWriteTool {
         &self,
         arguments: serde_json::Value,
         _resume: Option<ResumePayload>,
-        _ctx: ToolContext,
+        ctx: ToolContext,
     ) -> impl std::future::Future<
         Output = Result<ToolResult<impl Stream<Item = ToolOutput> + 'static>, AgentError>,
     > {
-        let sandbox = Arc::clone(&self.sandbox);
+        let sandbox = crate::sandbox::for_execution(&self.sandbox, ctx.metadata().as_ref());
         async move {
             let path_str = arguments["path"]
                 .as_str()
@@ -696,11 +696,11 @@ impl Tool for RootedFsApplyPatchTool {
         &self,
         arguments: serde_json::Value,
         _resume: Option<ResumePayload>,
-        _ctx: ToolContext,
+        ctx: ToolContext,
     ) -> impl std::future::Future<
         Output = Result<ToolResult<impl Stream<Item = ToolOutput> + 'static>, AgentError>,
     > {
-        let sandbox = Arc::clone(&self.sandbox);
+        let sandbox = crate::sandbox::for_execution(&self.sandbox, ctx.metadata().as_ref());
         async move {
             let patch = arguments["patch"]
                 .as_str()
@@ -757,6 +757,7 @@ enum ParsedPatchOp {
 struct PatchHunk {
     old: String,
     new: String,
+    at_eof: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -843,6 +844,23 @@ async fn apply_patch_to_sandbox(
                 for hunk in hunks {
                     if hunk.old.is_empty() {
                         anyhow::bail!("update hunk for {path} has no old content");
+                    }
+                    if hunk.at_eof {
+                        let prefix = content
+                            .strip_suffix(&hunk.old)
+                            .filter(|prefix| prefix.is_empty() || prefix.ends_with('\n'))
+                            .with_context(|| format!("update hunk did not match EOF in {path}"))?;
+                        content.replace_range(prefix.len().., &hunk.new);
+                        continue;
+                    }
+                    // Generated diffs sometimes omit both EOF markers. Only tolerate
+                    // this for an exact whole-file replacement, preserving the missing LF.
+                    if !content.ends_with('\n')
+                        && !content.is_empty()
+                        && hunk.old.strip_suffix('\n') == Some(content.as_str())
+                    {
+                        content = hunk.new.strip_suffix('\n').unwrap_or(&hunk.new).to_owned();
+                        continue;
                     }
                     let count = content.matches(&hunk.old).count();
                     if count == 0 {
@@ -991,6 +1009,8 @@ fn parse_unified_patch(patch: &str) -> Result<Vec<ParsedPatchOp>, String> {
             index += 1;
             let mut old = String::new();
             let mut new = String::new();
+            let mut old_eof = false;
+            let mut new_eof = false;
             let mut saw_line = false;
             while index < lines.len() {
                 let next = trim_line(lines[index]);
@@ -1000,7 +1020,19 @@ fn parse_unified_patch(patch: &str) -> Result<Vec<ParsedPatchOp>, String> {
                 {
                     break;
                 }
-                let line = lines[index];
+                let mut line = lines[index];
+                let eof = lines
+                    .get(index + 1)
+                    .is_some_and(|marker| trim_line(marker) == r"\ No newline at end of file");
+                if eof {
+                    line = trim_line(line);
+                    index += 1;
+                }
+                if (old_eof && !line.starts_with('+')) || (new_eof && !line.starts_with('-')) {
+                    return Err(format!("file {path} has content after EOF marker"));
+                }
+                old_eof |= eof && !line.starts_with('+');
+                new_eof |= eof && !line.starts_with('-');
                 if let Some(rest) = line.strip_prefix(' ') {
                     old.push_str(rest);
                     new.push_str(rest);
@@ -1008,8 +1040,6 @@ fn parse_unified_patch(patch: &str) -> Result<Vec<ParsedPatchOp>, String> {
                     old.push_str(rest);
                 } else if let Some(rest) = line.strip_prefix('+') {
                     new.push_str(rest);
-                } else if next == r"\ No newline at end of file" {
-                    // Informational marker emitted by unified diff.
                 } else if next.is_empty()
                     && lines.get(index + 1).is_some_and(|following| {
                         following.starts_with([' ', '-', '+'])
@@ -1033,7 +1063,11 @@ fn parse_unified_patch(patch: &str) -> Result<Vec<ParsedPatchOp>, String> {
             if !saw_line {
                 return Err(format!("file {path} has an empty hunk"));
             }
-            hunks.push(PatchHunk { old, new });
+            hunks.push(PatchHunk {
+                old,
+                new,
+                at_eof: old_eof || new_eof,
+            });
         }
 
         if hunks.is_empty() {
@@ -1118,11 +1152,11 @@ impl Tool for RootedFsCreateTool {
         &self,
         arguments: serde_json::Value,
         _resume: Option<ResumePayload>,
-        _ctx: ToolContext,
+        ctx: ToolContext,
     ) -> impl std::future::Future<
         Output = Result<ToolResult<impl Stream<Item = ToolOutput> + 'static>, AgentError>,
     > {
-        let sandbox = Arc::clone(&self.sandbox);
+        let sandbox = crate::sandbox::for_execution(&self.sandbox, ctx.metadata().as_ref());
         async move {
             let path_str = arguments["path"]
                 .as_str()
@@ -1193,11 +1227,11 @@ impl Tool for RootedFsRemoveTool {
         &self,
         arguments: serde_json::Value,
         _resume: Option<ResumePayload>,
-        _ctx: ToolContext,
+        ctx: ToolContext,
     ) -> impl std::future::Future<
         Output = Result<ToolResult<impl Stream<Item = ToolOutput> + 'static>, AgentError>,
     > {
-        let sandbox = Arc::clone(&self.sandbox);
+        let sandbox = crate::sandbox::for_execution(&self.sandbox, ctx.metadata().as_ref());
         async move {
             let path_str = arguments["path"]
                 .as_str()
@@ -1270,11 +1304,11 @@ impl Tool for RootedFsLsTool {
         &self,
         arguments: serde_json::Value,
         _resume: Option<ResumePayload>,
-        _ctx: ToolContext,
+        ctx: ToolContext,
     ) -> impl std::future::Future<
         Output = Result<ToolResult<impl Stream<Item = ToolOutput> + 'static>, AgentError>,
     > {
-        let sandbox = Arc::clone(&self.sandbox);
+        let sandbox = crate::sandbox::for_execution(&self.sandbox, ctx.metadata().as_ref());
         let redactor = Arc::clone(&self.redactor);
         async move {
             let path_str = arguments["path"].as_str().unwrap_or(".").to_string();
@@ -1357,7 +1391,7 @@ impl Tool for RipgrepTool {
     ) -> impl std::future::Future<
         Output = Result<ToolResult<impl Stream<Item = ToolOutput> + 'static>, AgentError>,
     > {
-        let sandbox = Arc::clone(&self.sandbox);
+        let sandbox = crate::sandbox::for_execution(&self.sandbox, ctx.metadata().as_ref());
         let redactor = Arc::clone(&self.redactor);
         let cancel = Some(ctx.runtime().cancellation());
         async move {
@@ -1495,13 +1529,13 @@ fn format_rg_output(
 
 #[cfg(test)]
 mod tests {
+    use super::{apply_patch_to_sandbox, set_fs_read_output_budget, RootedFsWriteTool, Sandbox};
     use super::{
         format_command_output, format_utc_offset, parse_apply_patch, parse_manage_yourself_command,
         parse_ssh_target, parse_timezone_spec, rg_args_from_arguments, ssh_command_args,
         validate_ssh_named, NowTool, ParsedPatchOp, PatchHunk, RipgrepTool, RootedFsApplyPatchTool,
         RootedFsReadTool, SecretRedactor, SshTarget, WorkspaceBashTool, WorkspaceSshTool,
     };
-    use super::{set_fs_read_output_budget, RootedFsWriteTool, Sandbox};
     use crate::sandbox::{DockerSandbox, DockerSandboxConfig, NoSandbox};
     use bot_runtime_core::ToolContext;
     use futures::StreamExt;
@@ -2674,6 +2708,46 @@ deleted file mode 100644
         let _ = tokio::fs::remove_dir_all(root).await;
     }
 
+    #[tokio::test]
+    async fn apply_patch_respects_missing_final_newline() {
+        let root = test_root();
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        let file = root.join("app.html");
+        let sandbox = NoSandbox::new(root.clone());
+        let header = "--- a/app.html\n+++ b/app.html\n@@ -1 +1 @@\n";
+        let marker = "\\ No newline at end of file\n";
+        let plain = format!("{header}-old\n+new\n");
+        let marked = format!("{header}-old\n{marker}+new\n{marker}");
+        for (before, patch, after) in [
+            ("old", &plain, "new"),
+            ("first\nold", &marked, "first\nnew"),
+            ("old", &format!("{header}-old\n{marker}+new\n"), "new\n"),
+            ("old\n", &format!("{header}-old\n+new\n{marker}"), "new"),
+        ] {
+            tokio::fs::write(&file, before).await.unwrap();
+            apply_patch_to_sandbox(&sandbox, patch, None).await.unwrap();
+            assert_eq!(tokio::fs::read_to_string(&file).await.unwrap(), after);
+        }
+        tokio::fs::write(&file, "old\nunchanged").await.unwrap();
+        let stale = format!("{header}-old\n+new\n{marker}");
+        assert!(apply_patch_to_sandbox(&sandbox, &stale, None)
+            .await
+            .is_err());
+        assert_eq!(
+            tokio::fs::read_to_string(&file).await.unwrap(),
+            "old\nunchanged"
+        );
+        for patch in [&plain, &marked] {
+            tokio::fs::write(&file, "prefix-old").await.unwrap();
+            assert!(apply_patch_to_sandbox(&sandbox, patch, None).await.is_err());
+            assert_eq!(
+                tokio::fs::read_to_string(&file).await.unwrap(),
+                "prefix-old"
+            );
+        }
+        let _ = tokio::fs::remove_dir_all(root).await;
+    }
+
     #[test]
     fn apply_patch_accepts_unprefixed_blank_context_lines() {
         let patch = r#"--- a/note.txt
@@ -2694,6 +2768,7 @@ deleted file mode 100644
                 hunks: vec![PatchHunk {
                     old: "alpha\n\nomega\n".to_string(),
                     new: "ALPHA\n\nomega\n".to_string(),
+                    at_eof: false,
                 }],
             }]
         );

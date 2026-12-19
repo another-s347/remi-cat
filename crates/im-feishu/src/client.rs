@@ -18,6 +18,9 @@ use tracing::{debug, info, warn};
 
 use crate::parse_feishu_document_url;
 
+mod outbound;
+pub use outbound::{card_mentions_for_text, MessageTarget};
+
 /// Feishu error code for expired / invalid access token.
 const TOKEN_EXPIRED: i64 = 99991663;
 const COT_MAX_ATTEMPTS: usize = 5;
@@ -214,6 +217,7 @@ pub struct FeishuClient {
     token: Arc<RwLock<String>>,
     /// Bot's own `open_id`, fetched once via `/open-apis/bot/v3/info`.
     bot_open_id: Arc<RwLock<Option<String>>>,
+    bot_name: Arc<RwLock<Option<String>>>,
 }
 
 impl FeishuClient {
@@ -227,6 +231,7 @@ impl FeishuClient {
                 .expect("valid Feishu HTTP client configuration"),
             token: Arc::new(RwLock::new(String::new())),
             bot_open_id: Arc::new(RwLock::new(None)),
+            bot_name: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -275,7 +280,7 @@ impl FeishuClient {
                 ("page_token", page_token.clone()),
             ];
             let page = self
-                .history_api_request(reqwest::Method::GET, "/im/v1/messages", &query, None)
+                .im_api_request(reqwest::Method::GET, "/im/v1/messages", &query, None)
                 .await?;
             let data = page.get("data").context("missing history data")?;
             let items = data["items"]
@@ -319,7 +324,7 @@ impl FeishuClient {
     ) -> Result<()> {
         let (query, body) = native_forward_parameters(target_type, body)?;
         let response = self
-            .history_api_request(reqwest::Method::POST, path, &query, Some(body))
+            .im_api_request(reqwest::Method::POST, path, &query, Some(body))
             .await?;
         anyhow::ensure!(
             response["data"]["message_id"]
@@ -330,7 +335,7 @@ impl FeishuClient {
         Ok(())
     }
 
-    async fn history_api_request(
+    pub(crate) async fn im_api_request(
         &self,
         method: reqwest::Method,
         path: &str,
@@ -363,7 +368,7 @@ impl FeishuClient {
             ensure_ok(
                 code,
                 response["msg"].as_str().unwrap_or(""),
-                "forward fork history",
+                path,
             )?;
             return Ok(response);
         }
@@ -589,6 +594,7 @@ impl FeishuClient {
         #[derive(Deserialize)]
         struct BotData {
             open_id: String,
+            app_name: Option<String>,
         }
 
         let token = self.token().await;
@@ -606,13 +612,17 @@ impl FeishuClient {
         if resp.code != 0 {
             return Err(anyhow!("bot info error {}: {}", resp.code, resp.msg));
         }
-        let open_id = resp
+        let BotData { open_id, app_name } = resp
             .bot
-            .ok_or_else(|| anyhow!("missing bot field in bot info response"))?
-            .open_id;
+            .ok_or_else(|| anyhow!("missing bot field in bot info response"))?;
+        *self.bot_name.write().await = app_name;
         info!(open_id = %open_id, "bot info fetched");
         *self.bot_open_id.write().await = Some(open_id);
         Ok(())
+    }
+
+    pub(crate) async fn bot_name(&self) -> Option<String> {
+        self.bot_name.read().await.clone()
     }
 
     /// Return the bot's own `open_id`, or `None` if not yet initialised.
@@ -2121,16 +2131,31 @@ impl FeishuClient {
 
     /// Fetch the raw `(msg_type, content_str)` of a message by ID.
     pub async fn get_message_raw(&self, message_id: &str) -> Result<Option<(String, String)>> {
-        let res = self.get_message_raw_once(message_id).await;
+        let items = self.get_message_items(message_id).await?;
+        let Some(item) = crate::context::root_item(message_id, &items) else {
+            return Ok(None);
+        };
+        Ok(item["msg_type"]
+            .as_str()
+            .zip(crate::context::body_content(item))
+            .map(|(kind, content)| (kind.to_owned(), content.to_owned())))
+    }
+
+    pub(crate) async fn get_message_items(&self, message_id: &str) -> Result<Vec<serde_json::Value>> {
+        anyhow::ensure!(
+            crate::context::valid_id(message_id),
+            "invalid Feishu message ID"
+        );
+        let res = self.get_message_items_once(message_id).await;
         if res
             .as_ref()
             .err()
             .map(is_token_expired_err)
             .unwrap_or(false)
         {
-            warn!("get_message_raw: token expired, refreshing and retrying");
+            warn!("get_message_items: token expired, refreshing and retrying");
             self.refresh_token().await?;
-            return self.get_message_raw_once(message_id).await;
+            return self.get_message_items_once(message_id).await;
         }
         res
     }
@@ -2187,7 +2212,7 @@ impl FeishuClient {
             .filter(|value| !value.is_empty()))
     }
 
-    async fn get_message_raw_once(&self, message_id: &str) -> Result<Option<(String, String)>> {
+    async fn get_message_items_once(&self, message_id: &str) -> Result<Vec<serde_json::Value>> {
         #[derive(Deserialize)]
         struct GetResp {
             code: i64,
@@ -2196,18 +2221,8 @@ impl FeishuClient {
         }
         #[derive(Deserialize)]
         struct GetData {
-            items: Vec<GetItem>,
-        }
-        #[derive(Deserialize)]
-        struct GetItem {
-            msg_type: String,
-            body: GetBody,
-        }
-        #[derive(Deserialize)]
-        struct GetBody {
-            content: String,
-            #[serde(default)]
-            content_v2: Option<String>,
+            // Deleted and unsupported children may have no body.
+            items: Vec<serde_json::Value>,
         }
 
         let token = self.token().await;
@@ -2224,18 +2239,7 @@ impl FeishuClient {
             .context("parse get_message response")?;
 
         ensure_ok(resp.code, &resp.msg, "get_message")?;
-        let Some(data) = resp.data else {
-            return Ok(None);
-        };
-        let Some(item) = data.items.into_iter().next() else {
-            return Ok(None);
-        };
-        let content = item
-            .body
-            .content_v2
-            .filter(|text| !text.trim().is_empty())
-            .unwrap_or(item.body.content);
-        Ok(Some((item.msg_type, content)))
+        Ok(resp.data.map(|data| data.items).unwrap_or_default())
     }
 
     /// Delete (withdraw) a message sent by the bot.
@@ -2892,6 +2896,7 @@ mod tests {
             "high",
             r#"{"cmd":"cargo test"}"#,
             Some("review text"),
+            true,
         );
         let encoded = serde_json::to_string(&card).unwrap();
 
@@ -2899,29 +2904,17 @@ mod tests {
         assert!(encoded.contains(r#""approval_id":"approval-123""#));
         for decision in [
             "allow_once",
-            "allow_same_command_session",
-            "allow_risk_level_session",
+            "allow_similar_session",
             "deny",
         ] {
             assert!(encoded.contains(&format!(r#""decision":"{decision}""#)));
         }
-        let rows = &card["body"]["elements"];
-        assert_eq!(
-            rows[rows.as_array().unwrap().len() - 2]["tag"],
-            "column_set"
-        );
-        assert_eq!(
-            rows[rows.as_array().unwrap().len() - 1]["tag"],
-            "column_set"
-        );
-        for row in rows.as_array().unwrap().iter().rev().take(2) {
-            assert_eq!(row["columns"].as_array().unwrap().len(), 2);
-            assert!(row["columns"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|column| column["elements"][0]["tag"] == "button"));
-        }
+        let columns = card["body"]["elements"].as_array().unwrap().last().unwrap()["columns"].as_array().unwrap();
+        assert_eq!(columns.len(), 3);
+        assert!(columns.iter().all(|c| c["elements"][0]["tag"] == "button"));
+        let strict = build_tool_approval_card("id","bash","risky","{}",None,false);
+        assert!(!strict.to_string().contains("allow_similar_session"));
+        assert!(strict.to_string().contains("有风险"));
     }
 
     #[test]
@@ -2929,8 +2922,7 @@ mod tests {
         for decision in [
             "deny",
             "allow_once",
-            "allow_same_command_session",
-            "allow_risk_level_session",
+            "allow_similar_session",
         ] {
             let card = build_tool_approval_resolved_card(decision, "medium");
             assert!(card.get("header").is_none());
@@ -2938,15 +2930,10 @@ mod tests {
             let elements = card["body"]["elements"].as_array().unwrap();
             assert_eq!(elements.len(), 1);
             let sentence = elements[0]["content"].as_str().unwrap();
-            assert!(sentence.ends_with('.'));
+            assert!(sentence.ends_with('。'));
             assert!(!sentence.contains('\n'));
             assert!(!serde_json::to_string(&card).unwrap().contains("button"));
         }
-        let high_risk = build_tool_approval_resolved_card("allow_risk_level_session", "high");
-        assert!(high_risk["body"]["elements"][0]["content"]
-            .as_str()
-            .unwrap()
-            .contains("approved once"));
     }
 
     #[test]
@@ -3136,55 +3123,48 @@ pub fn build_tool_approval_card(
     risk: &str,
     args_summary: &str,
     review_text: Option<&str>,
+    allow_similar: bool,
 ) -> serde_json::Value {
-    let template = match risk {
-        "high" => "red",
-        "medium" => "yellow",
-        _ => "blue",
+    let (template, label) = match risk {
+        "safe" | "low" => ("blue", "无风险"),
+        _ => ("red", "有风险"),
     };
     let mut elements = vec![
         serde_json::json!({
             "tag": "markdown",
-            "content": format!("**Tool:** `{}`\n\n**Risk:** `{}`", tool_name, risk)
+            "content": format!("**{label}** · `{tool_name}`")
         }),
         serde_json::json!({
             "tag": "markdown",
-            "content": format!("**Arguments**\n```json\n{}\n```", args_summary)
+            "content": format!("**参数**\n```json\n{}\n```", args_summary)
         }),
     ];
     if let Some(review_text) = review_text.filter(|text| !text.trim().is_empty()) {
         elements.push(serde_json::json!({
             "tag": "markdown",
-            "content": format!("**Review**\n{}", review_text)
+            "content": format!("**审查说明**\n{}", review_text)
         }));
     }
     elements.push(serde_json::json!({
         "tag": "hr"
     }));
-    elements.push(approval_button_row(
-        approval_button(approval_id, "Allow once", "primary", "allow_once"),
-        approval_button(
-            approval_id,
-            "Allow same command",
-            "default",
-            "allow_same_command_session",
-        ),
-    ));
-    elements.push(approval_button_row(
-        approval_button(
-            approval_id,
-            "Allow level (low/medium)",
-            "default",
-            "allow_risk_level_session",
-        ),
-        approval_button(approval_id, "Deny", "danger", "deny"),
-    ));
+    let column = |button: serde_json::Value, weight: i32| serde_json::json!({
+        "tag":"column", "width":"weighted", "weight":weight, "elements":[button]
+    });
+    let mut columns = vec![
+        column(approval_button(approval_id, "拒绝", "danger", "deny"), 1),
+        column(approval_button(approval_id, "同意", "primary", "allow_once"), 1),
+    ];
+    if allow_similar {
+        columns.push(column(approval_button(approval_id, "同意相似命令", "default", "allow_similar_session"), 2));
+    }
+    elements.push(serde_json::json!({"tag":"column_set","flex_mode":"stretch","columns":columns}));
 
     serde_json::json!({
         "schema": "2.0",
         "body": { "elements": elements },
         "header": {
-            "title": { "tag": "plain_text", "content": "Tool approval required" },
+            "title": { "tag": "plain_text", "content": "等待你的批准" },
             "template": template
         }
     })
@@ -3211,31 +3191,12 @@ fn approval_button(
     })
 }
 
-fn approval_button_row(left: serde_json::Value, right: serde_json::Value) -> serde_json::Value {
-    serde_json::json!({
-        "tag": "column_set",
-        "flex_mode": "stretch",
-        "columns": [
-            {"tag": "column", "width": "weighted", "weight": 1, "elements": [left]},
-            {"tag": "column", "width": "weighted", "weight": 1, "elements": [right]}
-        ]
-    })
-}
-
-pub fn build_tool_approval_resolved_card(decision: &str, risk: &str) -> serde_json::Value {
-    let sentence = match (decision, risk) {
-        ("deny", _) => "Tool request denied.",
-        ("allow_once", _) => "Tool request approved once.",
-        ("allow_same_command_session", _) => {
-            "Tool request approved for this command in this session."
-        }
-        ("allow_risk_level_session", "high") => {
-            "Tool request approved once (high-risk session access was not granted)."
-        }
-        ("allow_risk_level_session", _) => {
-            "Tool request approved for this risk level in this session."
-        }
-        _ => "Tool approval resolved.",
+pub fn build_tool_approval_resolved_card(decision: &str, _risk: &str) -> serde_json::Value {
+    let sentence = match decision {
+        "deny" => "已拒绝。",
+        "allow_once" => "已同意本次操作。",
+        "allow_similar_session" => "已同意本次操作及当前会话中的相似命令。",
+        _ => "审批已结束。",
     };
     serde_json::json!({
         "schema": "2.0",

@@ -39,6 +39,14 @@ pub struct SkillSummary {
     pub pin: bool,
 }
 
+/// An on-demand search result from a host provider that cannot be loaded as a Skill.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SkillSearchNotice {
+    pub source: &'static str,
+    pub name: String,
+    pub status: &'static str,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SkillLoadDiagnosticSeverity {
     Warning,
@@ -112,6 +120,7 @@ pub trait SkillStore: Send + Sync + 'static {
     async fn search(&self, query: &str) -> Result<Vec<SkillSummary>, AgentError>;
     async fn get_for(&self, name: &str, _ctx: ToolContext) -> Result<Option<SkillDocument>, AgentError> { self.get(name).await }
     async fn search_for(&self, query: &str, _ctx: ToolContext) -> Result<Vec<SkillSummary>, AgentError> { self.search(query).await }
+    async fn search_notices(&self, _query: &str, _ctx: ToolContext) -> Result<Vec<SkillSearchNotice>, AgentError> { Ok(Vec::new()) }
     async fn read_resource(&self, skill: &str, path: &str) -> Result<SkillResource, AgentError>;
     fn featured_summaries(&self) -> Vec<SkillSummary>;
     fn all_summaries(&self) -> Vec<SkillSummary>;
@@ -128,6 +137,7 @@ pub trait SkillProvider: Send + Sync + 'static {
     async fn get(&self, name: &str) -> Result<Option<SkillDocument>, AgentError>;
     async fn get_for(&self, name: &str, _ctx: ToolContext) -> Result<Option<SkillDocument>, AgentError> { self.get(name).await }
     async fn search_for(&self, query: &str, _ctx: ToolContext) -> Result<Vec<SkillSummary>, AgentError> { self.search(query).await }
+    async fn search_notices(&self, _query: &str, _ctx: ToolContext) -> Result<Vec<SkillSearchNotice>, AgentError> { Ok(Vec::new()) }
     async fn read_resource(&self, _skill: &str, _path: &str) -> Result<SkillResource, AgentError> {
         Err(AgentError::tool("skill_resource", "this Skill has no external resources"))
     }
@@ -243,6 +253,14 @@ impl<S: SkillStore> SkillStore for BuiltinSkillStore<S> {
     async fn get_for(&self, name: &str, ctx: ToolContext) -> Result<Option<SkillDocument>, AgentError> { self.get_scoped(name, Some(ctx)).await }
     async fn search_for(&self, query: &str, ctx: ToolContext) -> Result<Vec<SkillSummary>, AgentError> { self.search_scoped(query, Some(ctx)).await }
 
+    async fn search_notices(&self, query: &str, ctx: ToolContext) -> Result<Vec<SkillSearchNotice>, AgentError> {
+        let mut notices = self.inner.search_notices(query, ctx.clone()).await?;
+        for provider in &self.providers {
+            notices.extend(provider.search_notices(query, ctx.clone()).await?);
+        }
+        Ok(notices)
+    }
+
     async fn read_resource(&self, skill: &str, path: &str) -> Result<SkillResource, AgentError> {
         if let Some(provider) = self.provider(skill) {
             return provider.read_resource(skill, path).await;
@@ -298,6 +316,7 @@ impl<S: SkillStore> SkillStore for BuiltinSkillStore<S> {
 
 #[derive(Debug, Clone)]
 struct SkillEntry {
+    size: crate::usage::Size,
     summary: SkillSummary,
     path: PathBuf,
     root: PathBuf,
@@ -323,6 +342,25 @@ struct SkillRoot {
     dir: PathBuf,
     source: String,
     workspace_root: Option<PathBuf>,
+}
+
+impl BuiltinSkillStore<FileSkillStore> {
+    // Use the same indexed documents as skill__get. Dynamic providers are
+    // discovered on demand and are recorded only after a successful read.
+    pub(crate) fn usage_catalog(&self) -> crate::usage::Catalog {
+        let mut catalog = crate::usage::Catalog::new();
+        for entry in self.inner.entries.read().unwrap().values() {
+            if self.provider(&entry.summary.id).is_none() {
+                catalog.insert(entry.summary.id.clone(), entry.size);
+            }
+        }
+        for skill in self.builtins.values() {
+            if self.provider(skill.name).is_none() {
+                catalog.insert(skill.name.into(), crate::usage::skill_size(&skill.content));
+            }
+        }
+        catalog
+    }
 }
 
 impl FileSkillStore {
@@ -530,6 +568,7 @@ impl SkillStore for FileSkillStore {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedSkill {
+    size: crate::usage::Size,
     name: String,
     description: String,
     pin: bool,
@@ -684,6 +723,7 @@ fn scan_container(
                     });
                 }
                 let candidate = SkillEntry {
+                    size: parsed.size,
                     summary: SkillSummary {
                         association: None,
                         id: id.clone(),
@@ -857,6 +897,7 @@ fn parse_skill_markdown(dir_name: &str, content: &str) -> Result<ParsedSkill, Ag
     }
 
     Ok(ParsedSkill {
+        size: crate::usage::skill_size(content),
         name,
         description,
         pin,

@@ -1,7 +1,8 @@
 mod deepseek;
 mod exa;
 
-use std::sync::OnceLock;
+use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use reqwest::{Client, RequestBuilder};
@@ -77,16 +78,53 @@ pub(super) fn configured_backend() -> Result<WebSearchBackend, String> {
     }
 }
 
-pub(crate) fn web_search_setup_error() -> Option<String> {
-    configured_backend()
-        .and_then(WebSearchBackend::api_key)
-        .err()
+/// Runtime-owned search configuration. Embedded Profiles can share a process
+/// without changing each other's backend or exporting stored secrets.
+#[derive(Clone, Default)]
+pub struct WebSearch {
+    backend: Option<WebSearchBackend>,
+    credentials: Option<Arc<BTreeMap<String, String>>>,
 }
 
-pub(super) async fn search_web(query: &str, limit: usize) -> Result<Vec<WebSearchResult>, String> {
-    let backend = configured_backend()?;
-    let api_key = backend.api_key()?;
-    backend.search(&api_key, query, limit).await
+impl WebSearch {
+    pub(crate) fn new(
+        backend: Option<WebSearchBackend>,
+        credentials: Option<Arc<BTreeMap<String, String>>>,
+    ) -> Self {
+        Self {
+            backend,
+            credentials,
+        }
+    }
+
+    pub(crate) fn setup_error(&self) -> Option<String> {
+        self.connection().err()
+    }
+
+    pub(super) fn connection(&self) -> Result<(WebSearchBackend, String), String> {
+        let backend = self.backend.map(Ok).unwrap_or_else(configured_backend)?;
+        let name = backend.provider().key_env();
+        let key = self
+            .credentials
+            .as_ref()
+            .and_then(|entries| entries.get(name))
+            .filter(|key| !key.trim().is_empty())
+            .cloned();
+        let key = match key {
+            Some(key) => key,
+            None => backend.api_key()?,
+        };
+        Ok((backend, key))
+    }
+
+    pub(super) async fn search(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<WebSearchResult>, String> {
+        let (backend, key) = self.connection()?;
+        backend.search(&key, query, limit).await
+    }
 }
 
 impl WebSearchBackend {

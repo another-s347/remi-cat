@@ -678,7 +678,7 @@ async fn terminate_process(pid: u32) {
     }
     #[cfg(windows)]
     {
-        let _ = Command::new("taskkill")
+        let _ = crate::background_process::tokio_command("taskkill")
             .args(["/F", "/T", "/PID", &pid.to_string()])
             .output()
             .await;
@@ -702,6 +702,7 @@ async fn cancel_task(task: &Arc<Mutex<BashTaskState>>) {
 }
 
 fn configure_child_process(cmd: &mut Command) {
+    crate::background_process::suppress_console(cmd.as_std_mut());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -739,4 +740,23 @@ fn parse_marker_line(line: &str, marker: &str) -> Option<i32> {
     let trimmed = line.trim_end_matches(['\r', '\n']);
     let rest = trimmed.strip_prefix(marker)?.strip_prefix(':')?;
     rest.parse().ok()
+}
+
+#[cfg(all(test, windows))]
+mod windows_background_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn configured_shell_preserves_pipes_without_console() {
+        use crate::background_process::tests::{verify, CONSOLE_PROBE};
+        let mut command = Command::new("powershell.exe");
+        configure_child_process(&mut command);
+        verify(
+            command
+                .args(["-NoProfile", "-NonInteractive", "-Command", CONSOLE_PROBE])
+                .output()
+                .await
+                .unwrap(),
+        );
+    }
 }

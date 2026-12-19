@@ -1000,6 +1000,9 @@ fn append_supervisor_history(
     let arguments = serde_json::json!({ "events": events }).to_string();
     history.push(ThreadHistoryMessage {
         id: assistant_id,
+        source_message_id: None,
+        source_platform: None,
+        sender_username: None,
         role: "assistant".to_string(),
         text: String::new(),
         timestamp: timestamp.clone(),
@@ -1013,15 +1016,22 @@ fn append_supervisor_history(
             }
         }])),
         pretty: None,
+        forkable: false,
+        fork_block_reason: Some("supervisor_output".to_string()),
     });
     history.push(ThreadHistoryMessage {
         id: tool_id,
+        source_message_id: None,
+        source_platform: None,
+        sender_username: None,
         role: "tool".to_string(),
         text: serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_string()),
         timestamp,
         tool_call_id: Some(call_id),
         tool_calls: None,
         pretty: None,
+        forkable: false,
+        fork_block_reason: Some("tool_output".to_string()),
     });
 }
 
@@ -1542,6 +1552,7 @@ impl WebCoreEventMapper {
                 result,
                 success,
                 elapsed_ms,
+                ..
             } => WebEventMap::Emit(
                 "tool_call_result",
                 serde_json::json!({
@@ -1551,6 +1562,22 @@ impl WebCoreEventMapper {
                     "result": result,
                     "success": success,
                     "elapsed_ms": elapsed_ms,
+                }),
+            ),
+            CatEvent::ToolCallOutputSnapshot {
+                id,
+                name,
+                screen,
+                rows,
+                cols,
+            } => WebEventMap::Emit(
+                "tool_call_output_snapshot",
+                serde_json::json!({
+                    "call_id": id,
+                    "tool_name": name,
+                    "screen": screen,
+                    "rows": rows,
+                    "cols": cols,
                 }),
             ),
             CatEvent::ToolApprovalRequested(request) => WebEventMap::Emit(

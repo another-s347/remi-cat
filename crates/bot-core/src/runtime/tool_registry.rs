@@ -26,10 +26,11 @@ pub(super) fn register_runtime_tools(
 ) {
     macro_rules! register_builtin {
         ($name:literal, $tool:expr) => {
-            if !deps
-                .host_tools
-                .iter()
-                .any(|tool| tool.name() == $name && tool.allows_builtin_override())
+            if !deps.disabled_builtin_tools.contains($name)
+                && !deps
+                    .host_tools
+                    .iter()
+                    .any(|tool| tool.name() == $name && tool.allows_builtin_override())
             {
                 local_tools.register($tool);
             }
@@ -61,59 +62,89 @@ pub(super) fn register_runtime_tools(
     register_builtin!(
         "search",
         SearchTool {
+            web_search: deps.web_search.clone(),
             skill_store: Arc::clone(&deps.skill_store),
             memory_store: Arc::clone(&deps.memory),
             agent_id: agent_id.to_string(),
         }
     );
-    local_tools.register(ToolTasksTool::new(Arc::clone(&deps.tool_tasks)));
+    register_builtin!(
+        "tool_tasks",
+        ToolTasksTool::new(Arc::clone(&deps.tool_tasks))
+    );
     let acp_support = deps
         .acp_client_tools
         .as_ref()
         .map(|(provider, support)| {
-            provider.register_tools(local_tools, *support);
-            *support
+            let mut support = *support;
+            support.fs_read &= !deps.disabled_builtin_tools.contains("fs_read");
+            support.fs_write &= !deps.disabled_builtin_tools.contains("fs_write");
+            provider.register_tools(local_tools, support);
+            support
         })
         .unwrap_or_default();
     if deps.bash_enabled && !acp_support.terminal {
-        local_tools.register(WorkspaceBashTool::new(
-            Arc::clone(&deps.sandbox),
-            Arc::clone(&deps.redactor),
-        ));
+        register_builtin!(
+            "bash",
+            WorkspaceBashTool::new(Arc::clone(&deps.sandbox), Arc::clone(&deps.redactor),)
+                .experimental_pty_by_default(deps.bash_experimental_pty_default)
+        );
     }
-    local_tools.register(WorkspaceSshTool::new(Arc::clone(&deps.redactor)));
+    register_builtin!("ssh", WorkspaceSshTool::new(Arc::clone(&deps.redactor)));
     if !acp_support.fs_read {
-        local_tools.register(RootedFsReadTool {
-            sandbox: Arc::clone(&deps.sandbox),
-            redactor: Arc::clone(&deps.redactor),
-        });
+        register_builtin!(
+            "fs_read",
+            RootedFsReadTool {
+                sandbox: Arc::clone(&deps.sandbox),
+                redactor: Arc::clone(&deps.redactor),
+            }
+        );
     }
     if !acp_support.fs_write {
-        local_tools.register(RootedFsWriteTool {
-            sandbox: Arc::clone(&deps.sandbox),
-        });
+        register_builtin!(
+            "fs_write",
+            RootedFsWriteTool {
+                sandbox: Arc::clone(&deps.sandbox),
+            }
+        );
     }
-    local_tools.register(RootedFsApplyPatchTool {
-        sandbox: Arc::clone(&deps.sandbox),
-    });
-    local_tools.register(RootedFsCreateTool {
-        sandbox: Arc::clone(&deps.sandbox),
-    });
-    local_tools.register(RootedFsRemoveTool {
-        sandbox: Arc::clone(&deps.sandbox),
-    });
-    local_tools.register(RootedFsLsTool {
-        sandbox: Arc::clone(&deps.sandbox),
-        redactor: Arc::clone(&deps.redactor),
-    });
-    local_tools.register(RipgrepTool {
-        sandbox: Arc::clone(&deps.sandbox),
-        redactor: Arc::clone(&deps.redactor),
-    });
-    if !deps
-        .host_tools
-        .iter()
-        .any(|tool| tool.name() == "fetch" && tool.allows_builtin_override())
+    register_builtin!(
+        "apply_patch",
+        RootedFsApplyPatchTool {
+            sandbox: Arc::clone(&deps.sandbox),
+        }
+    );
+    register_builtin!(
+        "fs_mkdir",
+        RootedFsCreateTool {
+            sandbox: Arc::clone(&deps.sandbox),
+        }
+    );
+    register_builtin!(
+        "fs_remove",
+        RootedFsRemoveTool {
+            sandbox: Arc::clone(&deps.sandbox),
+        }
+    );
+    register_builtin!(
+        "fs_ls",
+        RootedFsLsTool {
+            sandbox: Arc::clone(&deps.sandbox),
+            redactor: Arc::clone(&deps.redactor),
+        }
+    );
+    register_builtin!(
+        "rg",
+        RipgrepTool {
+            sandbox: Arc::clone(&deps.sandbox),
+            redactor: Arc::clone(&deps.redactor),
+        }
+    );
+    if !deps.disabled_builtin_tools.contains("fetch")
+        && !deps
+            .host_tools
+            .iter()
+            .any(|tool| tool.name() == "fetch" && tool.allows_builtin_override())
     {
         register_fetch_tool(
             local_tools,
@@ -123,11 +154,11 @@ pub(super) fn register_runtime_tools(
             deps.im_bridge.clone(),
         );
     }
-    local_tools.register(WebSearchTool::new());
-    local_tools.register(NowTool);
-    local_tools.register(SleepTool);
-    local_tools.register(ManageYourselfTool);
-    if include_user_question {
+    register_builtin!("web_search", WebSearchTool { search: deps.web_search.clone() });
+    register_builtin!("now", NowTool);
+    register_builtin!("sleep", SleepTool);
+    register_builtin!("manage_yourself", ManageYourselfTool);
+    if include_user_question && !deps.disabled_builtin_tools.contains("ask_user_question") {
         local_tools.register(AskUserQuestionTool::new(Arc::clone(
             &deps.user_question_manager,
         )));

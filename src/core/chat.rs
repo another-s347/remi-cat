@@ -51,6 +51,7 @@ pub(crate) struct ChatRequest {
     pub(crate) im_documents: Vec<ImDocument>,
     pub(crate) cancel: Option<CancellationToken>,
     pub(crate) command_preprocess: bool,
+    pub(crate) steer_existing_turn: bool,
     pub(crate) sub_session_routing: bool,
     pub(crate) async_agent: bool,
     pub(crate) model_profile_id: Option<String>,
@@ -80,6 +81,7 @@ impl ChatRequest {
             im_documents: Vec::new(),
             cancel: None,
             command_preprocess: true,
+            steer_existing_turn: true,
             sub_session_routing: true,
             async_agent: false,
             model_profile_id: None,
@@ -247,7 +249,7 @@ impl Runtime {
     fn chat_inner(self: Rc<Self>, request: ChatRequest) -> impl Stream<Item = CoreChatEvent> {
         async_stream::stream! {
             let user_text = request.content.text_content();
-            if !user_text.trim_start().starts_with('/') {
+            if request.steer_existing_turn && !user_text.trim_start().starts_with('/') {
                 match self.submit_steer(request.clone()) {
                     SteerSubmitResult::Queued(event) => {
                         yield CoreChatEvent::Bot(CatEvent::SteerQueued(event.clone()));
@@ -483,9 +485,8 @@ impl FinalResponseTracker {
                 self.failed = false;
                 self.text.push_str(delta);
             }
-            CoreChatEvent::Bot(CatEvent::BackgroundTasksWaiting { .. }) | CoreChatEvent::Done => {
-                return self.complete()
-            }
+            CoreChatEvent::Bot(CatEvent::BackgroundTasksWaiting { .. })
+            | CoreChatEvent::Done => return self.complete(),
             CoreChatEvent::Bot(CatEvent::Error(_) | CatEvent::Cancelled) => {
                 self.text.clear();
                 self.failed = true;
@@ -518,11 +519,13 @@ fn breaks_final_response(event: &CatEvent) -> bool {
             | CatEvent::ToolCallArgumentsDelta { .. }
             | CatEvent::ToolCall { .. }
             | CatEvent::ToolCallResult { .. }
+            | CatEvent::SubSession(_)
             | CatEvent::ToolTaskCompleted(_)
             | CatEvent::SteerInjected(_)
-            | CatEvent::SubSession(_)
             | CatEvent::Supervisor(_)
             | CatEvent::SupervisorProgress(_)
+            | CatEvent::Cancelled
+            | CatEvent::Error(_)
     )
 }
 

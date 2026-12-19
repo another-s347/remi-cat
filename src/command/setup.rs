@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use futures::StreamExt;
+use remi_agentloop::prelude::CancellationToken;
 use tokio::sync::Mutex;
 
 use crate::config::{
@@ -303,7 +304,11 @@ async fn run_setup_smoke(
     let bot = Rc::new(CatBotBuilder::from_env()?.build()?);
     let session_id = "setup-smoke";
     let mut output = String::new();
-    let opts = StreamOptions::default();
+    let cancel = CancellationToken::new();
+    let opts = StreamOptions {
+        cancel: Some(cancel.clone()),
+        ..StreamOptions::default()
+    };
     let mut stream = std::pin::pin!(bot.stream_with_options(
         session_id,
         Content::text(format!(
@@ -315,6 +320,11 @@ async fn run_setup_smoke(
     while let Some(event) = stream.next().await {
         match event {
             CatEvent::Text(delta) => output.push_str(&delta),
+            CatEvent::ToolApprovalRequested(request) => {
+                cancel.cancel();
+                bot.approval_manager().cancel_request(&request.id).await;
+                return Err(bot_core::approval::ToolApprovalRequired(request.tool_name).into());
+            }
             CatEvent::Error(err) => anyhow::bail!(err.to_string()),
             CatEvent::Done => break,
             _ => {}

@@ -40,6 +40,10 @@ pub struct ContextCompactionEvent {
 #[serde(rename_all = "snake_case")]
 pub enum ModelInputSegmentCategory {
     SystemPrompt,
+    Environment,
+    Memory,
+    Hook,
+    OutputProtocol,
     SkillInjection,
     History,
     ToolInput,
@@ -237,14 +241,24 @@ pub enum CatEvent {
         name: String,
         delta: String,
     },
-    /// A tool returned its final result.
+    /// A tool returned its foreground result.
     ToolCallResult {
         id: String,
+        /// Set on promotion. The eventual ToolTaskCompleted carries the same ID.
+        background_task_id: Option<String>,
         name: String,
         args: serde_json::Value,
         result: String,
         success: bool,
         elapsed_ms: u64,
+    },
+    /// A terminal-like tool replaced its current rendered screen.
+    ToolCallOutputSnapshot {
+        id: String,
+        name: String,
+        screen: String,
+        rows: u16,
+        cols: u16,
     },
     /// A background tool task completed after the foreground tool call timed out.
     ToolTaskCompleted(crate::tool_tasks::ToolTaskRecord),

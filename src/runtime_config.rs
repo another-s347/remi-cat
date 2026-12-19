@@ -19,6 +19,8 @@ const fn default_true() -> bool {
 pub struct RuntimeConfig {
     pub data_dir: String,
     pub root_agent_id: String,
+    #[serde(default = "default_true")]
+    pub compact_tools: bool,
     pub model_profile: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_compress_context_percent: Option<u8>,
@@ -313,6 +315,7 @@ impl RuntimeConfig {
             model_profile: "default".to_string(),
             auto_compress_context_percent: None,
             experimental_jev_approval: ExperimentalJevApprovalConfig::default(),
+            compact_tools: true,
             tool_output: ToolOutputConfig::default(),
             search: SearchConfig::default(),
             sandbox: RuntimeSandboxConfig::default_for(data_dir),
@@ -328,6 +331,7 @@ impl RuntimeConfig {
     pub fn apply_env_defaults(&self) {
         set_env_if_absent("REMI_DATA_DIR", &self.data_dir);
         set_env_if_absent("REMI_AGENT_ID", &self.root_agent_id);
+        set_env_if_absent("REMI_COMPACT_TOOLS", if self.compact_tools { "true" } else { "false" });
         set_env_if_absent("REMI_MODEL_PROFILE", &self.model_profile);
         if let Some(percent) = self.auto_compress_context_percent {
             set_env_if_absent("REMI_AUTO_COMPRESS_CONTEXT_PERCENT", &percent.to_string());
@@ -461,6 +465,7 @@ impl RuntimeConfig {
         self.apply_env_defaults();
         set_env("REMI_DATA_DIR", &self.data_dir);
         set_env("REMI_AGENT_ID", &self.root_agent_id);
+        set_env("REMI_COMPACT_TOOLS", if self.compact_tools { "true" } else { "false" });
         set_env("REMI_MODEL_PROFILE", &self.model_profile);
         if let Some(percent) = self.auto_compress_context_percent {
             set_env("REMI_AUTO_COMPRESS_CONTEXT_PERCENT", &percent.to_string());
@@ -1325,6 +1330,7 @@ experimental_jev_approval:
             root_agent_id: "default".into(),
             model_profile: "deepseek-v4-flash".into(),
             auto_compress_context_percent: Some(75),
+            compact_tools: false,
             tool_output: super::ToolOutputConfig {
                 overflow_bytes: Some(32_768),
                 foreground_timeout_ms: Some(15_000),
@@ -1390,6 +1396,7 @@ model_profile: default
 "#;
         let cfg: RuntimeConfig = serde_yaml::from_str(raw).unwrap();
 
+        assert!(cfg.compact_tools);
         assert_eq!(cfg.tool_output.overflow_bytes, None);
         assert_eq!(cfg.tool_output.foreground_timeout_ms, None);
         assert!(cfg.telemetry.enabled);

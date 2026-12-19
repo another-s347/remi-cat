@@ -38,6 +38,6 @@ pub(super) fn hook_context_message(event: &str, content: String) -> Message {
         tool_call_id: None,
         name: None,
         reasoning_content: None,
-        metadata: None,
+        metadata: Some(serde_json::json!({"trace_prompt_origin":"hook"})),
     }
 }

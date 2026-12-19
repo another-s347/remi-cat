@@ -100,14 +100,12 @@ pub(super) async fn process_feishu_card_action(
         let decision_value = match decision {
             ToolApprovalDecision::Deny => "deny",
             ToolApprovalDecision::AllowOnce => "allow_once",
-            ToolApprovalDecision::AllowSameCommandSession => "allow_same_command_session",
-            ToolApprovalDecision::AllowRiskLevelSession => "allow_risk_level_session",
-        ToolApprovalDecision::AlwaysAllowSameCommand => "always_allow_same_command",
+            ToolApprovalDecision::AllowSimilarSession => "allow_similar_session",
         };
         if let Err(err) = gateway
             .update_card_raw(
                 &card_message_id,
-                build_tool_approval_resolved_card(decision_value, tool_risk_value(request.risk)),
+                build_tool_approval_resolved_card(decision_value, request.risk.label()),
             )
             .await
         {
@@ -127,23 +125,12 @@ fn parse_tool_approval_decision(value: &str) -> Option<ToolApprovalDecision> {
     match value {
         "deny" => Some(ToolApprovalDecision::Deny),
         "allow_once" => Some(ToolApprovalDecision::AllowOnce),
-        "allow_same_command_session" | "allow_session" => {
-            Some(ToolApprovalDecision::AllowSameCommandSession)
-        }
-        "allow_risk_level_session" | "allow_session_model_auto" => {
-            Some(ToolApprovalDecision::AllowRiskLevelSession)
-        }
+        "allow_similar_session" => Some(ToolApprovalDecision::AllowSimilarSession),
         _ => None,
     }
 }
 
-fn tool_risk_value(risk: bot_core::approval::ToolRiskLevel) -> &'static str {
-    match risk {
-        bot_core::approval::ToolRiskLevel::Low => "low",
-        bot_core::approval::ToolRiskLevel::Medium => "medium",
-        bot_core::approval::ToolRiskLevel::High => "high",
-    }
-}
+
 
 fn build_user_question_answer_text(
     selected_option_ids: &[String],

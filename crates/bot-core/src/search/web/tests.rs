@@ -1,7 +1,7 @@
 use reqwest::Client;
 use serde_json::{json, Value};
 
-use super::{parse_response, preview, require_api_key, WebSearchBackend};
+use super::{parse_response, preview, require_api_key, Arc, BTreeMap, WebSearch, WebSearchBackend};
 
 #[test]
 fn backend_selection_uses_provider_specific_credentials() {
@@ -154,4 +154,30 @@ fn preview_truncates_on_utf8_boundary() {
     let value = preview(&text);
     assert!(value.ends_with("..."));
     assert!(!value.contains("tail"));
+}
+
+#[test]
+fn embedded_profiles_use_their_own_backend_and_saved_search_credential() {
+    let deepseek = WebSearch::new(
+        Some(WebSearchBackend::DeepSeek),
+        Some(Arc::new(BTreeMap::from([(
+            "DEEPSEEK_API_KEY".into(),
+            "fixture-deepseek".into(),
+        )]))),
+    );
+    let exa = WebSearch::new(
+        Some(WebSearchBackend::Exa),
+        Some(Arc::new(BTreeMap::from([(
+            "EXA_API_KEY".into(),
+            "fixture-exa".into(),
+        )]))),
+    );
+    assert_eq!(
+        deepseek.clone().connection().unwrap(),
+        (WebSearchBackend::DeepSeek, "fixture-deepseek".into())
+    );
+    assert_eq!(
+        exa.connection().unwrap(),
+        (WebSearchBackend::Exa, "fixture-exa".into())
+    );
 }

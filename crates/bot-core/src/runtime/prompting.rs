@@ -1,7 +1,7 @@
 use remi_agentloop::prelude::{Content, ContentPart, LoopInput, Message, Role};
 
 use crate::{
-    context_budget_tokens, estimate_model_input_tokens, skill, todo, ModelInputSegment,
+    context_budget_tokens, estimate_model_input_tokens, skill, ModelInputSegment,
     ModelInputSegmentCategory, ModelInputSnapshot, ModelInputTotals, SkillDocument, SkillSummary,
 };
 
@@ -19,6 +19,7 @@ pub(crate) struct SkillPromptToolAvailability {
     pub(crate) skill_search: bool,
     pub(crate) skill_get: bool,
     pub(crate) fs_read: bool,
+    collaboration: bool,
 }
 
 impl SkillPromptToolAvailability {
@@ -28,6 +29,7 @@ impl SkillPromptToolAvailability {
             skill_search,
             skill_get,
             fs_read,
+            collaboration: false,
         }
     }
 
@@ -36,12 +38,17 @@ impl SkillPromptToolAvailability {
         self
     }
 
+    pub(crate) const fn with_collaboration(mut self, available: bool) -> Self {
+        self.collaboration = available;
+        self
+    }
+
     const fn without_skill_discovery(self) -> Self {
         Self {
             search: false,
             skill_search: false,
             skill_get: false,
-            fs_read: self.fs_read,
+            ..self
         }
     }
 
@@ -67,7 +74,7 @@ pub(crate) fn insert_single_chat_sender_system_prompt(
     let Some(prompt) = prompt else {
         return;
     };
-    history.insert(insertion_index.min(history.len()), Message::system(prompt));
+    history.insert(insertion_index.min(history.len()), crate::local_trace::tag_prompt(Message::system(prompt), "system_prompt"));
 }
 
 pub(crate) fn insert_skill_injection_prompts(
@@ -91,7 +98,7 @@ pub(crate) fn insert_skill_injection_prompts(
         );
         history.insert(
             (insertion_index + offset).min(history.len()),
-            Message::system(prompt),
+            crate::local_trace::tag_prompt(Message::system(prompt), "skill_injection"),
         );
         offset += 1;
     }
@@ -103,11 +110,12 @@ pub(crate) fn insert_pinned_skill_prompt(
     skills: &[SkillSummary],
     context_tokens: u32,
     tool_availability: SkillPromptToolAvailability,
-) {
+) -> bool {
     let Some(prompt) = pinned_skill_prompt(skills, context_tokens, tool_availability) else {
-        return;
+        return false;
     };
-    history.insert(insertion_index.min(history.len()), Message::system(prompt));
+    history.insert(insertion_index.min(history.len()), crate::local_trace::tag_prompt(Message::system(prompt), "skill_injection"));
+    true
 }
 
 pub(crate) fn pinned_skill_prompt(
@@ -118,6 +126,11 @@ pub(crate) fn pinned_skill_prompt(
     let mut pinned = skills
         .iter()
         .filter(|skill| skill.pin)
+        .filter(|skill| {
+            tool_availability.collaboration
+                || skill.source != "builtin"
+                || skill.name != super::native_agents::SKILL_NAME
+        })
         .cloned()
         .collect::<Vec<_>>();
     if pinned.is_empty() {
@@ -406,8 +419,19 @@ fn append_message_model_input_segments(
         }
     }
 
+    let origin = message.metadata.as_ref().and_then(|value| value.get("trace_prompt_origin")).and_then(serde_json::Value::as_str);
     let category = if message.tool_call_id.is_some() {
         ModelInputSegmentCategory::ToolOutput
+    } else if origin == Some("environment") {
+        ModelInputSegmentCategory::Environment
+    } else if origin == Some("memory") {
+        ModelInputSegmentCategory::Memory
+    } else if origin == Some("hook") {
+        ModelInputSegmentCategory::Hook
+    } else if origin == Some("output_protocol") {
+        ModelInputSegmentCategory::OutputProtocol
+    } else if origin == Some("skill_injection") {
+        ModelInputSegmentCategory::SkillInjection
     } else if message.role == Role::System {
         let text = content_to_model_input_text(&message.content);
         if text.starts_with("Skill `") && text.contains(" loaded for this turn from ") {
@@ -518,28 +542,6 @@ fn append_content_segment(
 
 fn content_to_model_input_text(content: &Content) -> String {
     crate::token_usage::content_accounting_text(content)
-}
-
-pub(crate) fn append_thread_todo_system_prompt(
-    history: &mut Vec<Message>,
-    user_state: &serde_json::Value,
-) {
-    if let Some(prompt) = todo::latest_unfinished_batch_system_prompt(user_state) {
-        history.push(Message::system(prompt));
-    }
-}
-
-pub(crate) fn route_thread_todo_prompt(
-    history: &mut Vec<Message>,
-    user_state: &serde_json::Value,
-    supervisor_active: bool,
-) -> Option<String> {
-    if supervisor_active {
-        todo::latest_unfinished_batch_system_prompt(user_state)
-    } else {
-        append_thread_todo_system_prompt(history, user_state);
-        None
-    }
 }
 
 pub(crate) fn single_chat_sender_system_prompt(
@@ -675,6 +677,22 @@ mod tests {
             parent_id: None,
             children: Vec::new(),
         }
+    }
+
+    #[test]
+    fn collaboration_summary_requires_tools_but_not_skill_get() {
+        let builtin = super::super::native_agents::skill();
+        let mut summary = skill(builtin.name, builtin.description, true);
+        summary.source = "builtin".into();
+        let skills = [summary];
+        let tools = SkillPromptToolAvailability::new(false, false, false);
+        assert!(pinned_skill_prompt(&skills, 128_000, tools).is_none());
+        let prompt = pinned_skill_prompt(&skills, 128_000, tools.with_collaboration(true)).unwrap();
+        for name in ["agent__discover", "agent__inspect", "agent__chat", "scope=recent",
+                     "new session", "follow-ups", "in parallel", "without polling", "verify and combine"] {
+            assert!(prompt.contains(name));
+        }
+        assert!(!prompt.contains("skill__get"));
     }
 
     #[test]

@@ -26,11 +26,16 @@ pub enum DynamicToolRisk {
     High,
 }
 
+type RiskResolver = Arc<
+    dyn Fn(&serde_json::Value, Option<&serde_json::Value>) -> DynamicToolRisk + Send + Sync,
+>;
+
 #[derive(Clone)]
 pub struct DynamicTool {
     definition: ToolDefinition,
     handler: DynamicToolHandler,
     risk: Option<DynamicToolRisk>,
+    risk_resolver: Option<RiskResolver>,
     override_builtin: bool,
 }
 
@@ -50,6 +55,7 @@ impl DynamicTool {
             definition,
             handler,
             risk: None,
+            risk_resolver: None,
             override_builtin: false,
         }
     }
@@ -83,11 +89,37 @@ impl DynamicTool {
     /// Undeclared tools continue through the runtime's normal risk classifier.
     pub fn risk(mut self, risk: DynamicToolRisk) -> Self {
         self.risk = Some(risk);
+        self.risk_resolver = None;
         self
     }
 
     pub fn declared_risk(&self) -> Option<DynamicToolRisk> {
         self.risk
+    }
+
+    /// Resolve risk from tool arguments and trusted run metadata at approval time.
+    pub fn risk_by(
+        mut self,
+        resolve: impl Fn(&serde_json::Value, Option<&serde_json::Value>) -> DynamicToolRisk
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
+        self.risk = None;
+        self.risk_resolver = Some(Arc::new(resolve));
+        self
+    }
+
+    pub fn has_risk_resolver(&self) -> bool {
+        self.risk_resolver.is_some()
+    }
+
+    pub fn resolve_risk(
+        &self,
+        arguments: &serde_json::Value,
+        metadata: Option<&serde_json::Value>,
+    ) -> Option<DynamicToolRisk> {
+        self.risk_resolver.as_ref().map(|resolve| resolve(arguments, metadata)).or(self.risk)
     }
 
     /// Explicitly allow this host tool to replace a built-in tool with the
@@ -99,6 +131,12 @@ impl DynamicTool {
 
     pub fn allows_builtin_override(&self) -> bool {
         self.override_builtin
+    }
+}
+
+impl std::fmt::Debug for DynamicTool {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("DynamicTool").field("name", &self.name()).finish_non_exhaustive()
     }
 }
 

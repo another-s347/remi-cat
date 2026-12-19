@@ -51,7 +51,7 @@ use format::{fenced_block, format_feishu_sub_session_line};
 pub(crate) use format::{format_context_compaction_line, format_feishu_tool_line};
 use reply_stream::{FeishuReplyKind, FeishuReplyStream};
 pub(crate) use routing::{
-    feishu_session_channel_id, feishu_topic_channel_id, should_ignore_unaddressed_topic_start,
+    feishu_session_channel_id, feishu_topic_channel_id, should_ignore_group_message,
 };
 use settings::feishu_hook_config;
 use sub_session::record_sub_session_event;
@@ -227,29 +227,18 @@ async fn process_feishu_message(
 ) -> anyhow::Result<()> {
     let channel_id = feishu_session_channel_id(&msg);
     let run_key = (platform.clone(), channel_id.clone());
-    let is_stop = msg.text.trim() == "/stop";
-    let stopped = if is_stop {
-        active_runs.stop(&run_key)
-    } else {
-        0
-    };
     let session_exists = runtime
         .sessions
         .lock()
         .await
         .channel_session_id(&platform, &channel_id)
         .is_some();
-    if should_ignore_unaddressed_topic_start(&msg, session_exists) && stopped == 0 {
-        info!(
-            chat_id = %msg.chat_id,
-            thread_id = msg.thread_id.as_deref().unwrap_or(""),
-            message_id = %msg.message_id,
-            "ignored topic message because the topic session has not been started by an @mention"
-        );
+    if should_ignore_group_message(&msg, session_exists) {
         return Ok(());
     }
 
-    if is_stop {
+    if msg.text.trim() == "/stop" {
+        let stopped = active_runs.stop(&run_key);
         let reply = if stopped == 0 {
             "当前会话没有正在运行的回复。"
         } else {
@@ -271,16 +260,8 @@ async fn process_feishu_message(
     )
     .await;
     let reaction_id = gateway.add_reaction(&msg.message_id, "THINKING").await.ok();
-    info!(
-        chat_id = %msg.chat_id,
-        message_id = %msg.message_id,
-        chat_type = %msg.chat_type,
-        thread_id = msg.thread_id.as_deref().unwrap_or(""),
-        "created Feishu COT turn"
-    );
     let mut replies =
         FeishuReplyStream::new(gateway.clone(), msg.chat_id.clone(), msg.message_id.clone());
-    replies.start().await;
     let result = collect_bot_reply(
         runtime,
         &platform,
@@ -327,52 +308,20 @@ struct PreparedFeishuInput {
     image_urls: Vec<String>,
     had_images: bool,
     attachments: Vec<ImAttachment>,
+    documents: Vec<im_feishu::FeishuDocument>,
 }
 
 async fn prepare_feishu_input(
     gateway: Option<&FeishuGateway>,
     msg: &FeishuMessage,
 ) -> PreparedFeishuInput {
-    let mut text = mentions::incoming_mention_text(&msg.text, &msg.mentions);
-    let mut image_refs = msg
-        .images
-        .iter()
-        .map(|key| (msg.message_id.clone(), key.clone()))
-        .collect::<Vec<_>>();
-    let mut attachments = msg
+    let context = msg.resolve_input(gateway).await;
+    let image_refs = context.images;
+    let attachments = context
         .files
         .iter()
-        .map(|file| im_attachment(&msg.message_id, file))
-        .collect::<Vec<_>>();
-
-    if let (Some(gateway), Some(parent_id)) = (gateway, msg.parent_id.as_deref()) {
-        match gateway.fetch_parent_content(parent_id).await {
-            Ok(Some(parent)) => {
-                if let Some(quoted_text) = parent.text.as_deref() {
-                    text = quoted_reply_text(quoted_text, &text);
-                }
-                image_refs.splice(
-                    0..0,
-                    parent
-                        .images
-                        .into_iter()
-                        .map(|key| (parent_id.to_string(), key)),
-                );
-                attachments.extend(
-                    parent
-                        .files
-                        .iter()
-                        .map(|file| im_attachment(parent_id, file)),
-                );
-            }
-            Ok(None) => {}
-            Err(err) => warn!(
-                parent_message_id = parent_id,
-                "failed to load quoted Feishu message: {err:#}"
-            ),
-        }
-    }
-
+        .map(|(owner, file)| im_attachment(owner, file))
+        .collect();
     let had_images = !image_refs.is_empty();
     let image_urls = if let Some(gateway) = gateway {
         download_feishu_images(gateway, image_refs).await
@@ -380,7 +329,8 @@ async fn prepare_feishu_input(
         Vec::new()
     };
     PreparedFeishuInput {
-        text,
+        text: context.text,
+        documents: context.documents,
         image_urls,
         had_images,
         attachments,
@@ -394,16 +344,6 @@ fn im_attachment(owner_message_id: &str, file: &im_feishu::FeishuFile) -> ImAtta
         mime_type: file.mime_type.clone(),
         size_bytes: file.size_bytes,
         file_type: file.file_type.clone(),
-    }
-}
-
-fn quoted_reply_text(quoted: &str, reply: &str) -> String {
-    let quoted = quoted.trim();
-    let reply = reply.trim();
-    match (quoted.is_empty(), reply.is_empty()) {
-        (true, _) => reply.to_string(),
-        (false, true) => format!("[Quoted message]\n{quoted}"),
-        (false, false) => format!("[Quoted message]\n{quoted}\n\n[Reply]\n{reply}"),
     }
 }
 
@@ -494,7 +434,7 @@ async fn collect_bot_reply(
     }
     let prepared = prepare_feishu_input(gateway, &msg).await;
     let im_attachments = prepared.attachments;
-    let im_documents = msg
+    let im_documents = prepared
         .documents
         .iter()
         .map(|d| ImDocument {
@@ -509,7 +449,7 @@ async fn collect_bot_reply(
         &prepared.image_urls,
         prepared.had_images,
         im_attachments.len(),
-        msg.documents.len(),
+        prepared.documents.len(),
     );
     let channel = if is_feishu_platform(platform) {
         ChatChannel::Feishu
@@ -530,6 +470,7 @@ async fn collect_bot_reply(
         system_prompt.push_str("\n\n");
         system_prompt.push_str(&feishu_channel_context_prompt(platform, &session_id, &msg));
     }
+    let cancel = cancel.unwrap_or_default();
     let mut request = ChatRequest::text(session_id.clone(), channel, prepared.text)
         .with_content(content)
         .with_sender(msg.sender_user_id.clone(), sender_username)
@@ -538,9 +479,23 @@ async fn collect_bot_reply(
         .with_async_agent(async_agent_enabled())
         .with_output_protocol_prompt(Some(system_prompt))
         .enable_sdk_todo()
-        .with_im_context(im_attachments, im_documents);
-    if let Some(cancel) = cancel {
-        request = request.with_cancel(cancel);
+        .with_im_context(im_attachments, im_documents)
+        .with_cancel(cancel.clone());
+    // Reserve the turn before the first COT network call, just as the
+    // Application worker does. Follow-ups belong to the existing stream.
+    let _reservation = if replies.is_some()
+        && !request.content.text_content().trim_start().starts_with('/')
+    {
+        if let bot_core::SteerSubmitResult::Queued(_) = runtime.submit_steer(request.clone()) {
+            return Ok(String::new());
+        }
+        request.steer_existing_turn = false;
+        Some(runtime.bot.reserve_turn_queue(&session_id))
+    } else {
+        None
+    };
+    if let Some(replies) = replies.as_deref_mut() {
+        replies.start().await;
     }
     let debug_enabled = runtime
         .sessions
@@ -571,6 +526,15 @@ async fn collect_bot_reply(
             }
         }
         for event in batch {
+            if let CoreChatEvent::Bot(CatEvent::ToolApprovalRequested(request)) = &event {
+                if forwarder.replies.is_none() {
+                    cancel.cancel();
+                    runtime.bot.approval_manager().cancel_request(&request.id).await;
+                    return Err(
+                        bot_core::approval::ToolApprovalRequired(request.tool_name.clone()).into()
+                    );
+                }
+            }
             if forwarder.forward_core_event(event).await {
                 break 'output;
             }
@@ -761,7 +725,8 @@ struct FeishuOutputParticipant {
 impl FeishuOutputProtocol {
     fn render(&self, text: &str) -> String {
         // Only valid structured mentions are nodes; other text passes through.
-        parse_output(text, &self.context).render_mentions(
+        let safe = mentions::inert_mentions(text);
+        parse_output(&safe, &self.context).render_mentions(
             |reference, kind, label| match kind {
                 OutputEntityKind::User => self
                     .platform_user_ids
@@ -1233,6 +1198,7 @@ impl FeishuEventForwarder<'_, '_> {
             message.message_id = anchor.clone();
             message.chat_id = chat_id.clone();
             message.text = input;
+            message.is_merge_forward = false;
             message.images.clear();
             message.files.clear();
             message.documents.clear();
@@ -1432,6 +1398,7 @@ impl FeishuEventForwarder<'_, '_> {
                 result,
                 success,
                 elapsed_ms,
+                ..
             } => {
                 self.state.streaming_tool_output.remove(&id);
                 self.state.streaming_tool_names.remove(&id);
@@ -1541,8 +1508,6 @@ impl FeishuEventForwarder<'_, '_> {
                 self.state.supervisor_execution_started = false;
             }
             CatEvent::SteerQueued(event) => {
-                // The queued message gets a short ordinary reply. Its COT is
-                // created only when the original run actually injects it.
                 tracing::debug!(steer_id = %event.steer_id, "Feishu steer queued");
             }
             CatEvent::SteerInjected(event) => {
@@ -1552,17 +1517,16 @@ impl FeishuEventForwarder<'_, '_> {
                     .filter(|id| id.starts_with("om_"))
                 {
                     if let Some(replies) = self.replies.as_deref_mut() {
-                        replies.switch_to_steer(message_id).await;
+                        replies.switch_to_steer(message_id, event.next_turn).await;
                     }
                     self.state.active_reply_message_id = message_id.to_string();
+                    let line = if event.next_turn {
+                        "正在处理下一条消息"
+                    } else {
+                        "已收到补充，正在调整当前任务"
+                    };
+                    self.update_status(&format!("steer-{message_id}"), line).await;
                 }
-                let preview = compact_preview(&event.preview, 120);
-                let line = if preview.is_empty() {
-                    format!("✅ 已将 {} 条新消息注入当前运行", event.count)
-                } else {
-                    format!("✅ 已注入当前运行：{preview}")
-                };
-                self.update_status("steer", &line).await;
             }
             CatEvent::Stats {
                 prompt_tokens,
@@ -2010,7 +1974,7 @@ mod tests {
 
     use super::{
         build_message_content, compact_preview, feishu_channel_context_prompt,
-        format_feishu_todo_state, format_narrative_delta, quoted_reply_text,
+        format_feishu_todo_state, format_narrative_delta,
         should_emit_empty_fallback, FeishuActiveRuns, FeishuOutputProtocol, FeishuReplyKind,
     };
     use crate::{
@@ -2078,6 +2042,7 @@ mod tests {
             documents: Vec::new(),
             parent_id: None,
             thread_id: thread_id.map(str::to_string),
+            is_merge_forward: false,
             at_bot: true,
             mentions: Vec::new(),
         }
@@ -2149,6 +2114,10 @@ mod tests {
             protocol.render("@[Alice](remi-mention:u0) @[所有人](remi-mention:all)"),
             "<at id=ou_alice></at> <at id=all></at>"
         );
+        assert_eq!(
+            protocol.render("<at id=all></at> <AT\tuser_id=ou_x></AT> @[Alice](remi-mention:u0)"),
+            "&lt;at id=all></at> &lt;AT\tuser_id=ou_x></AT> <at id=ou_alice></at>"
+        );
         for source in [
             "请 @Alice 查收。",
             "@Unknown",
@@ -2207,18 +2176,6 @@ mod tests {
         let chunk = format_narrative_delta(None, FeishuReplyKind::Thinking, "resume")
             .expect("thinking after activity");
         assert_eq!(chunk, "resume");
-    }
-
-    #[test]
-    fn quoted_message_is_added_to_the_model_input() {
-        assert_eq!(
-            quoted_reply_text("original", "answer"),
-            "[Quoted message]\noriginal\n\n[Reply]\nanswer"
-        );
-        assert_eq!(
-            quoted_reply_text("image caption", ""),
-            "[Quoted message]\nimage caption"
-        );
     }
 
     #[test]

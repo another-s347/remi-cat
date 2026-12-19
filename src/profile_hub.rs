@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 use http::{header, Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::OnceCell;
 use weaver_core::{AppAddr, ClientAddr, DeviceId};
@@ -135,6 +135,35 @@ impl ProfileHubClient {
                 config.token_env
             );
         }
+        let network = networks.get(&config.weaver_network).with_context(|| {
+            format!(
+                "Profile Hub `{}` references missing Weaver network `{}`",
+                config.id, config.weaver_network
+            )
+        })?;
+        Ok(Some(Self {
+            transport: ProfileHubTransport::Weaver(network.clone()),
+            id: config.id.clone(),
+            base_url: config.url.trim_end_matches('/').to_string(),
+            token,
+            timeout: Duration::from_millis(config.request_timeout_ms),
+        }))
+    }
+
+    fn from_config_with_token(
+        config: &ProfileHubConfig,
+        networks: &HashMap<String, Arc<WeaverNetworkRuntime>>,
+        token: String,
+    ) -> Result<Option<Self>> {
+        config.validate()?;
+        if !config.enabled {
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            !token.trim().is_empty(),
+            "Profile Hub `{}` token is empty",
+            config.id
+        );
         let network = networks.get(&config.weaver_network).with_context(|| {
             format!(
                 "Profile Hub `{}` references missing Weaver network `{}`",
@@ -321,6 +350,182 @@ impl ProfileHubClient {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubProfileRegistration {
+    pub profile_id: String,
+    pub name: String,
+    pub alias: Option<String>,
+    pub description: Option<String>,
+    pub version: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub intents: Vec<String>,
+    pub endpoint_url: String,
+    pub upstream_bearer: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubDeviceSnapshot {
+    pub device_id: String,
+    pub name: String,
+    pub hostname: Option<String>,
+    #[serde(default)]
+    pub addresses: Vec<String>,
+    #[serde(default)]
+    pub metadata: Value,
+    #[serde(default)]
+    pub profiles: Vec<HubProfileRegistration>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HubPublishResult {
+    pub hub_id: String,
+    pub success: bool,
+    pub error: Option<String>,
+}
+
+pub struct ProfileHubPublisher {
+    clients: Vec<ProfileHubClient>,
+}
+
+impl ProfileHubPublisher {
+    pub fn new(
+        networks: Vec<WeaverNetworkConfig>,
+        hubs: Vec<ProfileHubConfig>,
+        config_dir: &Path,
+        credentials: &std::collections::BTreeMap<String, String>,
+    ) -> Result<Self> {
+        let networks = networks
+            .into_iter()
+            .map(|network| {
+                network.validate()?;
+                let id = network.id.clone();
+                Ok((
+                    id,
+                    Arc::new(WeaverNetworkRuntime::new(network, config_dir.to_path_buf())),
+                ))
+            })
+            .collect::<Result<HashMap<_, _>>>()?;
+        let clients = hubs
+            .iter()
+            .map(|hub| {
+                let token = credentials.get(&hub.token_env).cloned().with_context(|| {
+                    format!(
+                        "Profile Hub `{}` secret `{}` is unavailable",
+                        hub.id, hub.token_env
+                    )
+                })?;
+                ProfileHubClient::from_config_with_token(hub, &networks, token)
+            })
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect();
+        Ok(Self { clients })
+    }
+    /// Publish through a Weaver handle that already owns the node's store and client binding.
+    pub fn with_weaver_network(
+        config: WeaverNetworkConfig,
+        hub: ProfileHubConfig,
+        network: Arc<NetworkHandle>,
+        credentials: &std::collections::BTreeMap<String, String>,
+    ) -> Result<Self> {
+        config.validate()?;
+        let source = ClientAddr::new(config.app_addr.parse()?, config.device_id.parse()?);
+        let client = http1_client(WeaverHttpConnector::new(network, source));
+        let id = config.id.clone();
+        let runtime = Arc::new(WeaverNetworkRuntime {
+            config,
+            config_dir: PathBuf::new(),
+            client: OnceCell::from(client),
+        });
+        let token = credentials.get(&hub.token_env).cloned().with_context(|| {
+            format!("Profile Hub `{}` secret `{}` is unavailable", hub.id, hub.token_env)
+        })?;
+        let clients = ProfileHubClient::from_config_with_token(&hub, &HashMap::from([(id, runtime)]), token)?
+            .into_iter()
+            .collect();
+        Ok(Self { clients })
+    }
+
+    pub async fn publish(&self, snapshot: &HubDeviceSnapshot) -> Vec<HubPublishResult> {
+        if !snapshot
+            .device_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+        {
+            return self
+                .clients
+                .iter()
+                .map(|client| HubPublishResult {
+                    hub_id: client.id.clone(),
+                    success: false,
+                    error: Some("invalid device id".into()),
+                })
+                .collect();
+        }
+        let path = format!("/api/v1/devices/{}", snapshot.device_id);
+        let body = match serde_json::to_vec(
+            &serde_json::json!({"name":&snapshot.name,"hostname":&snapshot.hostname,"addresses":&snapshot.addresses,"metadata":&snapshot.metadata,"profiles":&snapshot.profiles}),
+        ) {
+            Ok(body) => Bytes::from(body),
+            Err(error) => {
+                return self
+                    .clients
+                    .iter()
+                    .map(|client| HubPublishResult {
+                        hub_id: client.id.clone(),
+                        success: false,
+                        error: Some(error.to_string()),
+                    })
+                    .collect()
+            }
+        };
+        let mut rows = Vec::new();
+        for client in &self.clients {
+            let result = client
+                .request(Method::PUT, &path, body.clone(), Some("application/json"))
+                .await
+                .and_then(|(status, bytes)| {
+                    if status.is_success() {
+                        Ok(())
+                    } else {
+                        anyhow::bail!("HTTP {status}: {}", String::from_utf8_lossy(&bytes))
+                    }
+                });
+            rows.push(HubPublishResult {
+                hub_id: client.id.clone(),
+                success: result.is_ok(),
+                error: result.err().map(|error| format!("{error:#}")),
+            });
+        }
+        rows
+    }
+    pub async fn heartbeat(&self, device_id: &str) -> Vec<HubPublishResult> {
+        let path = format!("/api/v1/devices/{device_id}/heartbeat");
+        let mut rows = Vec::new();
+        for client in &self.clients {
+            let result = client
+                .request(Method::POST, &path, Bytes::new(), None)
+                .await
+                .and_then(|(status, bytes)| {
+                    if status.is_success() {
+                        Ok(())
+                    } else {
+                        anyhow::bail!("HTTP {status}: {}", String::from_utf8_lossy(&bytes))
+                    }
+                });
+            rows.push(HubPublishResult {
+                hub_id: client.id.clone(),
+                success: result.is_ok(),
+                error: result.err().map(|error| format!("{error:#}")),
+            });
+        }
+        rows
+    }
+}
+
 fn ensure_success(status: StatusCode, body: &[u8], phase: &str) -> Result<()> {
     if status.is_success() {
         return Ok(());
@@ -360,6 +565,14 @@ pub(crate) fn clients_from_runtime(
     config: &RuntimeConfig,
     config_path: &Path,
 ) -> Result<Vec<ProfileHubClient>> {
+    clients_from_runtime_with_tokens(config, config_path, &std::collections::BTreeMap::new())
+}
+
+pub(crate) fn clients_from_runtime_with_tokens(
+    config: &RuntimeConfig,
+    config_path: &Path,
+    tokens: &std::collections::BTreeMap<String, String>,
+) -> Result<Vec<ProfileHubClient>> {
     let config_dir = config_path
         .parent()
         .unwrap_or_else(|| Path::new("."))
@@ -379,7 +592,13 @@ pub(crate) fn clients_from_runtime(
     config
         .profile_hubs
         .iter()
-        .map(|hub| ProfileHubClient::from_config(hub, &networks))
+        .map(|hub| {
+            if let Some(token) = tokens.get(&hub.token_env) {
+                ProfileHubClient::from_config_with_token(hub, &networks, token.clone())
+            } else {
+                ProfileHubClient::from_config(hub, &networks)
+            }
+        })
         .collect::<Result<Vec<_>>>()
         .map(|clients| clients.into_iter().flatten().collect())
 }
@@ -420,9 +639,9 @@ impl RemoteProfile {
 
 #[cfg(test)]
 mod tests {
-    use axum::extract::Query;
+    use axum::extract::{Path as AxumPath, Query, State};
     use axum::http::{header, HeaderMap, StatusCode};
-    use axum::routing::get;
+    use axum::routing::{get, post, put};
     use axum::{Json, Router};
     use serde_json::{json, Value};
 
@@ -500,5 +719,71 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("HTTP 401"));
+    }
+
+    #[tokio::test]
+    async fn publisher_sends_full_snapshot_and_heartbeat() {
+        type Calls = Arc<tokio::sync::Mutex<Vec<Value>>>;
+        async fn publish(
+            State(calls): State<Calls>,
+            AxumPath(device): AxumPath<String>,
+            headers: HeaderMap,
+            Json(body): Json<Value>,
+        ) -> StatusCode {
+            assert_eq!(headers[header::AUTHORIZATION], "Bearer hub-token");
+            calls
+                .lock()
+                .await
+                .push(json!({"device":device,"body":body}));
+            StatusCode::OK
+        }
+        async fn heartbeat(
+            State(calls): State<Calls>,
+            AxumPath(device): AxumPath<String>,
+        ) -> StatusCode {
+            calls.lock().await.push(json!({"heartbeat":device}));
+            StatusCode::OK
+        }
+        let calls: Calls = Default::default();
+        let app = Router::new()
+            .route("/api/v1/devices/{device}", put(publish))
+            .route("/api/v1/devices/{device}/heartbeat", post(heartbeat))
+            .with_state(calls.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let publisher = ProfileHubPublisher {
+            clients: vec![ProfileHubClient::for_test(
+                "office",
+                format!("http://{address}"),
+                "hub-token",
+            )],
+        };
+        let snapshot = HubDeviceSnapshot {
+            device_id: "desktop-1".into(),
+            name: "Desktop".into(),
+            hostname: None,
+            addresses: vec![],
+            metadata: json!({}),
+            profiles: vec![HubProfileRegistration {
+                profile_id: "workspace.one".into(),
+                name: "One".into(),
+                alias: Some("one".into()),
+                description: None,
+                version: None,
+                tags: vec!["code".into()],
+                intents: vec!["build".into()],
+                endpoint_url: "http://one.virtual".into(),
+                upstream_bearer: Some("secret".into()),
+            }],
+        };
+        assert!(publisher.publish(&snapshot).await[0].success);
+        assert!(publisher.heartbeat("desktop-1").await[0].success);
+        let calls = calls.lock().await;
+        assert_eq!(
+            calls[0]["body"]["profiles"][0]["endpoint_url"],
+            "http://one.virtual"
+        );
+        assert_eq!(calls[1]["heartbeat"], "desktop-1");
     }
 }

@@ -233,25 +233,48 @@ impl bot_core::A2aDelegateTransport for ApplicationMemoryA2aTransport {
         question_id: &str,
         response: bot_core::UserQuestionResponse,
     ) -> Result<(), String> {
-        if !self.executor.active.read().await.contains_key(task_id) {
+        self.executor.answer_question(task_id, question_id, response).await
+    }
+}
+
+impl ApplicationA2aExecutor {
+    pub(crate) async fn answer_question(
+        &self,
+        task_id: &str,
+        question_id: &str,
+        response: bot_core::UserQuestionResponse,
+    ) -> Result<(), String> {
+        if !self.active.read().await.contains_key(task_id) {
             return Err("A2A task is not active".to_string());
         }
-        self.executor
-            .channel
+        self.channel
             .answer_user_question(question_id, response)
             .await
             .map_err(|error| error.to_string())?
             .map(|_| ())
             .ok_or_else(|| "question is not pending".to_string())
     }
-}
 
-impl ApplicationA2aExecutor {
     pub(crate) fn new(application: ApplicationHandle) -> Self {
         Self {
             channel: application.channel(ChannelConfig::new(A2A_CHANNEL)),
             active: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    pub(crate) async fn decide_approval(
+        &self,
+        task_id: &str,
+        approval_id: &str,
+        decision: bot_core::ToolApprovalDecision,
+    ) -> Result<(), String> {
+        if !self.active.read().await.contains_key(task_id) {
+            return Err("A2A task is not active".into());
+        }
+        self.channel.decide_approval(approval_id, decision).await
+            .map_err(|error| error.to_string())?
+            .map(|_| ())
+            .ok_or_else(|| "approval is not pending".into())
     }
 }
 
@@ -267,12 +290,21 @@ impl AgentExecutor for ApplicationA2aExecutor {
             let text = message_text(message)?;
             let input_message = message.clone();
             let agent_id = target_agent_id(message);
+            let model_profile_id = target_model_profile_id(message);
+            tracing::info!(
+                agent = agent_id.as_deref().unwrap_or(""),
+                model_profile_id = model_profile_id.as_deref().unwrap_or(""),
+                "A2A invocation model received"
+            );
             let output_context = a2a_output_context(message);
             let session = channel
                 .resolve_session(ctx.context_id.clone())
                 .await
                 .map_err(|error| A2AError::internal(error.to_string()))?;
-            let options = agent_id.map_or_else(RunOptions::default, |agent| RunOptions::default().agent(agent));
+            let mut options = agent_id.map_or_else(RunOptions::default, |agent| RunOptions::default().agent(agent));
+            if let Some(model_profile_id) = model_profile_id {
+                options = options.model_profile(model_profile_id);
+            }
             let mut run = channel
                 .run(
                     RunRequest::text(session.id.clone(), text)
@@ -357,6 +389,17 @@ fn a2a_output_context(message: &Message) -> Option<crate::OutputProtocolContext>
         .and_then(|value| value.get("outputContext"))
         .cloned()
         .and_then(|value| serde_json::from_value(value).ok())
+}
+
+fn target_model_profile_id(message: &Message) -> Option<String> {
+    message
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get(INVOCATION_EXTENSION))
+        .and_then(|value| value.get("modelProfileId"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_string)
 }
 
 fn activity_value(kind: &str, data: serde_json::Value) -> serde_json::Value {
@@ -459,6 +502,12 @@ impl AgentExecutor for RemiA2aExecutor {
             let text = message_text(&message)?;
             let input_message = message.clone();
             let target_agent_id = target_agent_id(message);
+            let target_model_profile_id = target_model_profile_id(message);
+            tracing::info!(
+                agent = target_agent_id.as_deref().unwrap_or(""),
+                model_profile_id = target_model_profile_id.as_deref().unwrap_or(""),
+                "A2A invocation model received"
+            );
             let output_context = a2a_output_context(message);
             let session_id = sessions
                 .lock()
@@ -478,6 +527,7 @@ impl AgentExecutor for RemiA2aExecutor {
                     ctx.task_id.clone(),
                     bot_core::Content::text(text),
                     WebRuntimeOptions {
+                        model_profile_id: target_model_profile_id,
                         agent_id: target_agent_id,
                         platform: Some(A2A_CHANNEL.to_string()),
                         output_context,
@@ -1288,6 +1338,20 @@ fn application_router(
         .merge(control)
 }
 
+pub fn application_http_router(
+    application: ApplicationHandle,
+    data_dir: PathBuf,
+    public_url: &str,
+    token: Option<&str>,
+) -> anyhow::Result<Router> {
+    Ok(application_router(
+        application,
+        JsonTaskStore::load(data_dir.join("a2a").join("tasks.json"))?,
+        public_url,
+        token,
+    ))
+}
+
 pub(crate) async fn maybe_start(
     web_chat: WebChatHandle,
     sessions: Arc<Mutex<SessionRuntime>>,
@@ -1737,7 +1801,7 @@ mod tests {
                     run_id: run_id.clone(),
                     tool_call_id: "call-1".to_string(),
                     tool_name: "bash".to_string(),
-                    risk: bot_core::ToolRiskLevel::High,
+                    risk: bot_core::ToolRiskLevel::Risky,
                     args_summary: "test".to_string(),
                     command_key: None,
                     model_review_reason: None,

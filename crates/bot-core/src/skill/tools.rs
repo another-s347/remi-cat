@@ -177,6 +177,7 @@ impl<S: SkillStore + 'static> Tool for SkillGetTool<S> {
         let result = match self.store.get_for(&name, ctx.clone()).await? {
             Some(doc) => {
                 self.store.loaded(&doc, ctx.clone()).await;
+                crate::usage::loaded_skill(&doc);
                 mark_skill_read(ctx, &doc.id);
                 let diagnostics =
                     diagnostics_for_skill_name(&self.store.load_diagnostics(), &doc.name);
@@ -426,17 +427,39 @@ mod tests {
                 content: "---\nname: researcher\ndescription: Research workflow\n---\n\nUse primary sources.".to_string(),
             }],
         ));
-        let tool = SkillGetTool { store };
+        use crate::usage::{self, Activity, RoundScope, ToolMeter};
+        let tool = SkillGetTool { store: store.clone() };
         let ctx = test_tool_context();
-
-        let result = tool
-            .execute(
-                serde_json::json!({ "name": "researcher" }),
-                None,
-                ctx.clone(),
-            )
-            .await
-            .expect("skill__get should succeed");
+        let profile = usage::test_profile();
+        let (send, mut records) = tokio::sync::mpsc::unbounded_channel();
+        let result = usage::scope(
+            Some(Arc::new(move |r| send.send(r).unwrap())), "s1".into(), "chat", async {
+                let round = RoundScope::start(&profile, None, &[], || store.usage_catalog(), "chat");
+                round.run(async {
+                    let mut meter = ToolMeter::start("skill__get");
+                    let result = tool.execute(
+                        serde_json::json!({ "name": "researcher" }), None, ctx.clone(),
+                    ).await.expect("skill__get should succeed");
+                    meter.finish("success");
+                    drop(ToolMeter::start("cancelled_tool"));
+                    result
+                }).await
+            },
+        ).await;
+        let round = records.try_recv().unwrap();
+        let Some(Activity::Round { catalog, .. }) = round.activity else { panic!() };
+        let skill = records.try_recv().unwrap();
+        assert_eq!(skill.provider, "deepseek");
+        assert_eq!(skill.message, round.message);
+        let Some(Activity::Skill { name, injected: false, size }) = skill.activity else { panic!() };
+        assert_eq!(name, "researcher");
+        assert_eq!(catalog[&name], size);
+        for expected in ["success", "cancelled"] {
+            let record = records.try_recv().unwrap();
+            assert_eq!(record.message, round.message);
+            assert!(matches!(record.activity, Some(Activity::Tool { status, .. }) if status == expected));
+        }
+        assert!(records.try_recv().is_err());
         let ToolResult::Output(stream) = result else {
             panic!("expected tool output");
         };

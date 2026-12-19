@@ -123,17 +123,19 @@ impl Agent for ChatGptResponsesClient {
                 // Bind opaque continuation state to the same locked authorization snapshot as the token.
                 if let Err(e) = restore_reasoning(&mut request_body, &dir) { yield ChatResponseChunk::Error(agent_error(e)); return; }
                 state_dir = Some(dir);
+                let meter = crate::usage::Attempt::new("chatgpt", &model, req.metadata.as_ref());
                 let result = tokio::select! {
                     _ = cancellation.cancelled() => { yield ChatResponseChunk::Error(AgentError::other("ChatGPT request cancelled")); return; },
                     v = tokio::time::timeout(Duration::from_secs(60), self.client.post(self.endpoint()).bearer_auth(token).json(&request_body).send()) => v,
                 };
                 match result {
-                    Ok(Ok(r)) if r.status().is_success() => { response = Some(r); break; }
+                    Ok(Ok(r)) if r.status().is_success() => { response = Some((r, meter)); break; }
                     Ok(Ok(r)) => {
                         let status = r.status();
                         let delay = retry_delay(attempt, r.headers());
                         let request_id = r.headers().get("x-request-id").and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
                         let value = match tokio::time::timeout(Duration::from_secs(15), r.json::<Value>()).await { Ok(Ok(v)) => v, _ => Value::Null };
+                        drop(meter);
                         let error = api_error(status.as_u16(), &value, &request_id);
                         if attempt < 2 && matches!(status.as_u16(), 500 | 502 | 503 | 504 | 520) && !is_terminal_code(error_code(&value)) {
                             if let Some(delay) = delay {
@@ -147,6 +149,7 @@ impl Agent for ChatGptResponsesClient {
                         yield ChatResponseChunk::Error(error); return;
                     }
                     _ if attempt < 2 => {
+                        drop(meter);
                         tokio::select! {
                             _ = cancellation.cancelled() => { yield ChatResponseChunk::Error(AgentError::other("ChatGPT request cancelled")); return; },
                             _ = tokio::time::sleep(Duration::from_secs(1 << attempt)) => {},
@@ -155,7 +158,7 @@ impl Agent for ChatGptResponsesClient {
                     _ => { yield ChatResponseChunk::Error(AgentError::other("ChatGPT request transport failed before stream opened")); return; }
                 }
             }
-            let Some(response) = response else { return; };
+            let Some((response, mut meter)) = response else { return; };
             let Some(state_dir) = state_dir else { return; };
             let mut bytes = response.bytes_stream();
             let mut decoder = SseDecoder::default();
@@ -173,7 +176,11 @@ impl Agent for ChatGptResponsesClient {
                 };
                 let frames = match decoder.push(&chunk) { Ok(v) => v, Err(e) => { yield ChatResponseChunk::Error(agent_error(e)); return; } };
                 for frame in frames {
-                    let chunks = match events.accept(&frame) { Ok(v) => v, Err(e) => { yield ChatResponseChunk::Error(agent_error(e)); return; } };
+                    let chunks = events.accept(&frame);
+                    if let Some(counts) = events.usage {
+                        meter.counts = counts;
+                    }
+                    let chunks = match chunks { Ok(v) => v, Err(e) => { yield ChatResponseChunk::Error(agent_error(e)); return; } };
                     for chunk in chunks {
                         if matches!(chunk, ChatResponseChunk::Done) {
                             if ctx.is_cancelled() { yield ChatResponseChunk::Error(AgentError::other("ChatGPT stream cancelled")); return; }
@@ -379,6 +386,7 @@ struct Call {
     arguments: String,
 }
 struct ResponseEvents {
+    usage: Option<crate::usage::Counts>,
     names: HashMap<String, String>,
     calls: HashMap<usize, Call>,
     reasoning: Vec<Value>,
@@ -389,6 +397,7 @@ impl ResponseEvents {
     fn new(names: HashMap<String, String>) -> Self {
         Self {
             names,
+            usage: None,
             calls: HashMap::new(),
             reasoning: vec![],
             call_ids: vec![],
@@ -402,6 +411,9 @@ impl ResponseEvents {
         );
         let v: Value = serde_json::from_str(frame).context("invalid ChatGPT SSE JSON")?;
         let mut chunks = Vec::new();
+        if v["response"]["usage"].is_object() {
+            self.usage.get_or_insert_with(Default::default).update(&v["response"]["usage"]);
+        }
         match v["type"].as_str().context("missing Responses event type")? {
             "response.output_text.delta" | "response.refusal.delta" => {
                 chunks.push(ChatResponseChunk::Delta {
@@ -760,7 +772,7 @@ mod tests {
         }
     }
     fn terminal() -> Value {
-        json!({"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":10,"output_tokens":3,"total_tokens":13},"output":[]}})
+        json!({"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":10,"output_tokens":3,"total_tokens":13,"input_tokens_details":{"cached_tokens":7},"output_tokens_details":{"reasoning_tokens":2}},"output":[]}})
     }
     #[test]
     fn request_contract_preserves_roles_calls_images_and_rejects_options() {
@@ -979,13 +991,23 @@ mod tests {
     async fn http_520_retries_before_stream_and_recovers() {
         let (_dir, client, state, h) = server().await;
         state.mode.store(4, Ordering::SeqCst);
-        assert_eq!(
-            client
-                .complete_text("test", "system", "hello", Default::default())
-                .await
-                .unwrap(),
-            "hello"
-        );
+        let (send, mut records) = tokio::sync::mpsc::unbounded_channel();
+        let result = crate::usage::scope(
+            Some(Arc::new(move |r| send.send(r).unwrap())),
+            "test-session".into(),
+            "chat",
+            client.complete_text("test", "system", "hello", Default::default()),
+        ).await.unwrap();
+        assert_eq!(result, "hello");
+        for total in [None, None, Some(13)] {
+            let record = records.try_recv().unwrap();
+            assert_eq!(record.counts.total, total);
+            assert_eq!(record.provider, "chatgpt");
+            assert_eq!(record.counts.details.cached, total.map(|_| 7));
+            assert_eq!(record.counts.details.reasoning, total.map(|_| 2));
+            assert_eq!(record.session, "test-session");
+        }
+        assert!(records.try_recv().is_err());
         let requests = state.requests.lock().await;
         assert_eq!(requests.len(), 3);
         assert!(requests.iter().all(|request| request == &requests[0]));
@@ -1260,6 +1282,7 @@ mod tests {
         let model = crate::runtime::model_provider::ProviderClient::ChatGpt {
             client: client.clone(),
             supports_multimodal: true,
+            trace: None,
         };
         let agent = AgentBuilder::new()
             .model(model)

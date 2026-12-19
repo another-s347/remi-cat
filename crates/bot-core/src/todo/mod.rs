@@ -21,19 +21,6 @@ pub(crate) const LEGACY_TOOLS: &[&str] = &[
     "todo__remove",
 ];
 
-/// Register the compact entry point and legacy handlers for saved sessions.
-pub fn register_todo_tools(
-    registry: &mut remi_agentloop::tool::registry::DefaultToolRegistry,
-    backend: std::sync::Arc<HybridTodoBackend>,
-) {
-    registry.register(TodoTool::new(backend.clone()));
-    registry.register(TodoAddTool::new(backend.clone()));
-    registry.register(TodoListTool::new(backend.clone()));
-    registry.register(TodoCompleteTool::new(backend.clone()));
-    registry.register(TodoUpdateTool::new(backend.clone()));
-    registry.register(TodoRemoveTool::new(backend));
-}
-
 #[derive(Debug, Deserialize)]
 struct TodoAddResult {
     items: Vec<TodoAddResultItem>,

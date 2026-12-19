@@ -83,13 +83,16 @@ impl LlmCompressor {
                 dir,
             )
         } else {
-            let mut oai = OpenAIClient::new(self.api_key.clone()).with_model(self.model.clone());
+            let mut oai = OpenAIClient::new(self.api_key.clone())
+                .with_usage_observer("compatible".into(), crate::usage::observe_openai)
+                .with_model(self.model.clone());
             if let Some(url) = self.base_url.clone() {
                 oai = oai.with_base_url(url);
             }
             crate::runtime::model_provider::ProviderClient::OpenAI {
                 client: oai,
                 supports_multimodal: false,
+                trace: None,
             }
         };
         let agent_config = AgentConfig::default()
@@ -232,7 +235,7 @@ impl LlmCompressor {
         let stream = inner
             .chat(bot_runtime_core::chat_ctx_from_input(&input, None), input)
             .await?;
-        collect_compression_output(stream).await
+        crate::usage::purpose("compression", collect_compression_output(stream)).await
     }
 }
 

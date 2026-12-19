@@ -267,6 +267,8 @@ pub(crate) async fn open_browser(url: &str, windows: bool) -> bool {
         command.arg(url);
         command
     };
+    #[cfg(windows)]
+    command.creation_flags(0x08000000);
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())

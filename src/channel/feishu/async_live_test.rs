@@ -89,6 +89,7 @@ async fn run_live_async_acceptance() -> anyhow::Result<()> {
                 documents: vec![],
                 parent_id: Some(anchor.clone()),
                 thread_id: Some(thread.clone()),
+                is_merge_forward: false,
                 at_bot: true,
                 mentions: vec![],
             }
@@ -120,7 +121,7 @@ async fn run_live_async_acceptance() -> anyhow::Result<()> {
             .approval_manager()
             .set_session_policy(
                 &session_id,
-                bot_core::approval::ApprovalSessionPolicy::Medium,
+                bot_core::approval::ApprovalSessionPolicy::Smart,
             )
             .await;
         std::fs::write(

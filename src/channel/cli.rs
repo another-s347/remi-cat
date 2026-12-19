@@ -4,9 +4,10 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::time::Duration;
 
-use bot_core::CatEvent;
+use bot_core::{approval::ToolApprovalRequired, CatEvent};
 use futures::StreamExt;
 use im_feishu::FeishuMessage;
+use remi_agentloop::prelude::CancellationToken;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 use crate::app::CliConfig;
@@ -45,7 +46,13 @@ pub(crate) async fn run_cli(runtime: Rc<Runtime>, cli: CliConfig) -> anyhow::Res
         if matches!(text.as_str(), "quit" | "exit") {
             break;
         }
-        process_cli_message(Rc::clone(&runtime), &cli, text).await?;
+        if let Err(error) = process_cli_message(Rc::clone(&runtime), &cli, text).await {
+            if error.is::<ToolApprovalRequired>() {
+                eprintln!("{error}");
+                continue;
+            }
+            return Err(error);
+        }
     }
     Ok(())
 }
@@ -66,6 +73,7 @@ pub(crate) async fn process_cli_message(
         documents: Vec::new(),
         parent_id: None,
         thread_id: None,
+        is_merge_forward: false,
         at_bot: true,
         mentions: Vec::new(),
     };
@@ -86,8 +94,8 @@ pub(crate) async fn process_prompt_message(
     )?;
     if let Some(policy) = cli.permissions.as_deref() {
         let policy = match policy {
-            "low" => bot_core::approval::ApprovalSessionPolicy::Low,
-            "medium" => bot_core::approval::ApprovalSessionPolicy::Medium,
+            "smart" => bot_core::approval::ApprovalSessionPolicy::Smart,
+            "strict" => bot_core::approval::ApprovalSessionPolicy::Strict,
             _ => anyhow::bail!("unsupported permission policy `{policy}`"),
         };
         runtime
@@ -96,7 +104,9 @@ pub(crate) async fn process_prompt_message(
             .set_session_policy(&session_id, policy)
             .await;
     }
+    let cancel = CancellationToken::new();
     let request = ChatRequest::text(session_id, ChatChannel::Cli, text)
+        .with_cancel(cancel.clone())
         .with_async_agent(cli.async_agent || cli.wait_background_tasks || async_agent_enabled());
     let mut stream = std::pin::pin!(Rc::clone(&runtime).chat(request));
     let mut output = String::new();
@@ -131,6 +141,11 @@ pub(crate) async fn process_prompt_message(
                         crate::telemetry::capture_agent_error(&err, "cli.chat");
                         anyhow::bail!(err.to_string())
                     }
+                    CoreChatEvent::Bot(CatEvent::ToolApprovalRequested(request)) => {
+                        cancel.cancel();
+                        runtime.bot.approval_manager().cancel_request(&request.id).await;
+                        return Err(ToolApprovalRequired(request.tool_name).into());
+                    }
                     CoreChatEvent::Bot(CatEvent::ToolApprovalResolved { request, decision })
                         if decision == bot_core::ToolApprovalDecision::Deny => {
                             denied_tool = Some(request.tool_name);
@@ -144,6 +159,7 @@ pub(crate) async fn process_prompt_message(
                 }
             }
             _ = &mut timeout, if !cli.wait_background_tasks => {
+                cancel.cancel();
                 anyhow::bail!("prompt timed out");
             }
         }

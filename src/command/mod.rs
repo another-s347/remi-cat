@@ -1,7 +1,7 @@
 use anyhow::Context;
 
 pub(crate) mod chatgpt;
-mod chatgpt_login;
+pub(crate) mod chatgpt_login;
 mod doctor;
 mod feedback;
 mod feishu;
@@ -700,39 +700,31 @@ async fn handle_permissions_command(
     let manager = runtime.bot.approval_manager();
 
     let policy = match rest {
-        "" | "status" => None,
-        "low" | "ask" | "default" | "prompt" | "reset" => Some(ApprovalSessionPolicy::Low),
-        "medium" | "auto" | "model-auto" | "model_auto" => Some(ApprovalSessionPolicy::Medium),
-        "allow" | "allow-session" | "allow_session" | "bypass" | "trusted" => {
-            Some(ApprovalSessionPolicy::Medium)
-        }
-        _ => {
-            return Ok(format!(
-                "用法：/permissions status | low | medium\n\n{}",
-                format_permissions_status(session_id, manager.session_policy(session_id).await)
-            ));
-        }
+        "" | "status" => restore_approval_mode(runtime, session_id).await,
+        "smart" | "智能审批" => ApprovalSessionPolicy::Smart,
+        "strict" | "严格审批" => ApprovalSessionPolicy::Strict,
+        _ => return Ok("用法：/permissions smart | strict | status".into()),
     };
-
-    if let Some(policy) = policy {
+    if !matches!(rest, "" | "status") {
+        anyhow::ensure!(runtime.sessions.lock().await.set_metadata_string(
+            session_id, ApprovalSessionPolicy::METADATA_KEY, policy.label(),
+        )?, "session not found: {session_id}");
         manager.set_session_policy(session_id, policy).await;
     }
-
-    Ok(format_permissions_status(
-        session_id,
-        manager.session_policy(session_id).await,
-    ))
+    Ok(format!("当前会话使用{}\n切换模式：/permissions smart 或 /permissions strict", policy.description()))
 }
 
-fn format_permissions_status(
-    session_id: &str,
-    policy: bot_core::approval::ApprovalSessionPolicy,
-) -> String {
-    format!(
-        "**permissions**\n\nsession_id: `{session_id}`\nmode: `{}`\n{}\n\nmodes:\n- `low`: low 自动通过；medium/high 请求审批\n- `medium`: low/medium 自动通过；high 请求审批",
-        policy.label(),
-        policy.description()
-    )
+pub(crate) async fn restore_approval_mode(runtime: &Runtime, session_id: &str) -> bot_core::approval::ApprovalSessionPolicy {
+    use bot_core::approval::ApprovalSessionPolicy;
+    let manager = runtime.bot.approval_manager();
+    let stored = runtime.sessions.lock().await.metadata_string(session_id, ApprovalSessionPolicy::METADATA_KEY);
+    let mode = match stored.as_deref() {
+        Some("smart") => ApprovalSessionPolicy::Smart,
+        Some(_) => ApprovalSessionPolicy::Strict,
+        None => return manager.session_policy(session_id).await,
+    };
+    manager.set_session_policy(session_id, mode).await;
+    mode
 }
 
 async fn handle_model_command(

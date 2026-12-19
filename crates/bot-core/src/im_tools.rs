@@ -514,10 +514,18 @@ impl Tool for FetchTool {
     ) -> impl std::future::Future<
         Output = Result<ToolResult<impl Stream<Item = ToolOutput> + 'static>, AgentError>,
     > {
-        let root = self.root.clone();
-        let path_rules = self.path_rules.clone();
-        let bridge = self.bridge.clone();
         let metadata = ctx.metadata();
+        let mut root = self.root.clone();
+        let mut path_rules = self.path_rules.clone();
+        if path_rules.allow_host_absolute {
+            if let Some(workspace) = crate::sandbox::execution_metadata(metadata.as_ref())
+                .and_then(|scope| scope["workspace"].as_str())
+            {
+                root = workspace.into();
+                path_rules.workspace_root_label = workspace.into();
+            }
+        }
+        let bridge = self.bridge.clone();
         let tasks = self.tasks.clone();
         async move {
             Ok(ToolResult::Output(stream! {
@@ -706,10 +714,18 @@ impl Tool for ImUploadTool {
     ) -> impl std::future::Future<
         Output = Result<ToolResult<impl Stream<Item = ToolOutput> + 'static>, AgentError>,
     > {
-        let root = self.root.clone();
-        let path_rules = self.path_rules.clone();
-        let bridge = Arc::clone(&self.bridge);
         let metadata = ctx.metadata();
+        let mut root = self.root.clone();
+        let mut path_rules = self.path_rules.clone();
+        if path_rules.allow_host_absolute {
+            if let Some(workspace) = crate::sandbox::execution_metadata(metadata.as_ref())
+                .and_then(|scope| scope["workspace"].as_str())
+            {
+                root = workspace.into();
+                path_rules.workspace_root_label = workspace.into();
+            }
+        }
+        let bridge = Arc::clone(&self.bridge);
         async move {
             Ok(ToolResult::Output(stream! {
                 let Some(meta) = metadata.as_ref() else {

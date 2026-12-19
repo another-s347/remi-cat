@@ -5001,7 +5001,6 @@ dependencies = [
 [[package]]
 name = "remi-agentloop-model"
 version = "0.1.0"
-source = "git+https://github.com/another-s347/remi-agentloop.git?rev=eb2f30f5ff07845ee9e44427f32e8b8cec582ffa#eb2f30f5ff07845ee9e44427f32e8b8cec582ffa"
 dependencies = [
  "async-stream",
  "futures",

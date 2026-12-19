@@ -55,7 +55,7 @@ pub async fn query_account_usage(
     })
 }
 
-fn infer_provider(profile: &ModelProfileConfig) -> String {
+pub(crate) fn infer_provider(profile: &ModelProfileConfig) -> String {
     if let Some(provider) = profile
         .provider
         .as_deref()

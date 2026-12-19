@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::process::Command as StdCommand;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -1218,7 +1217,7 @@ fn local_acp_binary_from_env() -> Option<String> {
 }
 
 fn local_acp_binary_available(bin: &str) -> bool {
-    StdCommand::new(bin)
+    crate::background_process::std_command(bin)
         .arg("--version")
         .output()
         .map(|output| output.status.success())
@@ -1492,7 +1491,7 @@ fn acp_permission_approval(request: &RequestPermissionRequest, id: String) -> To
         "command": input["command"],
         "acp_session_id": request.session_id.to_string(),
     }));
-    let risk = operation.as_ref().map_or(ToolRiskLevel::High, |args| {
+    let risk = operation.as_ref().map_or(ToolRiskLevel::Risky, |args| {
         crate::approval::classify_tool_risk("acp_bash", args)
     });
     ToolApprovalRequest {
@@ -1518,9 +1517,7 @@ fn acp_permission_outcome(
     let desired = match decision {
         Some(
             ToolApprovalDecision::AllowOnce
-            | ToolApprovalDecision::AllowSameCommandSession
-            | ToolApprovalDecision::AllowRiskLevelSession
-            | ToolApprovalDecision::AlwaysAllowSameCommand,
+            | ToolApprovalDecision::AllowSimilarSession,
         ) => PermissionOptionKind::AllowOnce,
         Some(ToolApprovalDecision::Deny) => PermissionOptionKind::RejectOnce,
         None => return RequestPermissionOutcome::Cancelled,
@@ -2369,12 +2366,12 @@ for raw in sys.stdin:
             super::acp_permission_approval(&request, "approval".into())
         };
         let request = classify(&envelope);
-        assert_eq!(request.risk, ToolRiskLevel::Low);
+        assert_eq!(request.risk, ToolRiskLevel::Safe);
         assert!(request.verified_args().is_some());
 
         envelope["options"][0]["kind"] = serde_json::json!("allow_always");
         let request = classify(&envelope);
-        assert_eq!(request.risk, ToolRiskLevel::High);
+        assert_eq!(request.risk, ToolRiskLevel::Risky);
         assert!(request.verified_args().is_none());
     }
 
@@ -2457,7 +2454,7 @@ for raw in sys.stdin:
             other => panic!("expected approval request, got {other:?}"),
         };
         assert_eq!(approval.tool_call_id, "tool-1");
-        assert_eq!(approval.risk, ToolRiskLevel::High);
+        assert_eq!(approval.risk, ToolRiskLevel::Risky);
         assert_eq!(approval.args_summary, "Run test command");
         decision_tx
             .send(AcpApprovalDecision {

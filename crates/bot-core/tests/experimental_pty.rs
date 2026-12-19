@@ -17,8 +17,22 @@ fn feature_exposes_explicit_pty_arguments() {
     let schema = tool.parameters_schema();
 
     assert_eq!(schema["properties"]["experimental_pty"]["type"], "boolean");
+    assert_eq!(schema["properties"]["experimental_pty"]["default"], false);
     assert_eq!(schema["properties"]["pty_rows"]["default"], 24);
     assert_eq!(schema["properties"]["pty_cols"]["default"], 80);
+}
+
+#[test]
+fn instance_can_enable_pty_by_default() {
+    let root = tempfile::tempdir().unwrap();
+    let tool = WorkspaceBashTool::new(
+        Arc::new(NoSandbox::new(root.path().to_path_buf())),
+        Arc::new(RwLock::new(SecretRedactor::empty())),
+    )
+    .experimental_pty_by_default(true);
+    let schema = tool.parameters_schema();
+
+    assert_eq!(schema["properties"]["experimental_pty"]["default"], true);
 }
 
 #[tokio::test]
