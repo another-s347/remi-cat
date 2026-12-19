@@ -147,7 +147,7 @@ impl<S: SkillStore + 'static> Tool for SearchTool<S> {
 
         if scope.includes_memory() {
             let thread_id =
-                memory_thread_id_from_args_or_context(&arguments, ctx, &self.agent_id, "search")?;
+                memory_thread_id_from_args_or_context(&arguments, ctx.clone(), &self.agent_id, "search")?;
             let memory_agent_id = memory_agent_from_args(&arguments, &self.agent_id, "search")?;
 
             for item in self
@@ -171,7 +171,7 @@ impl<S: SkillStore + 'static> Tool for SearchTool<S> {
         if scope.includes_skills() {
             for skill in self
                 .skill_store
-                .search(&query)
+                .search_for(&query, ctx.clone())
                 .await?
                 .into_iter()
                 .take(limit)
@@ -183,6 +183,7 @@ impl<S: SkillStore + 'static> Tool for SearchTool<S> {
                     "description": skill.description,
                     "parent_id": skill.parent_id,
                     "source": skill.source,
+                    "association": skill.association,
                     "skill_file_path": skill.skill_file_path,
                     "resource_root_path": skill.resource_root_path,
                 }));
@@ -365,6 +366,70 @@ mod tests {
                     .to_string(),
             }],
         ))
+    }
+
+    use super::AgentError;
+
+    struct ScopedProvider;
+
+    #[async_trait::async_trait]
+    impl crate::skill::store::SkillProvider for ScopedProvider {
+        fn namespace(&self) -> &str { "apps/" }
+        async fn search(&self, _: &str) -> Result<Vec<crate::skill::store::SkillSummary>, AgentError> {
+            panic!("Agent search lost its accepted context")
+        }
+        async fn get(&self, _: &str) -> Result<Option<crate::skill::store::SkillDocument>, AgentError> {
+            panic!("Agent Skill read lost its accepted context")
+        }
+        async fn get_for(&self, name: &str, ctx: ToolContext) -> Result<Option<crate::skill::store::SkillDocument>, AgentError> {
+            use crate::skill::store::{SkillAssociation, SkillDocument};
+            let metadata = ctx.metadata().unwrap();
+            let revision = metadata["host_context"]["revision"].as_str().unwrap();
+            if name != format!("apps/{revision}/timer") { return Ok(None); }
+            Ok(Some(SkillDocument {
+                association: Some(SkillAssociation { app_ref: revision.into(), version: revision.into() }),
+                id: name.into(), name: name.into(), description: "Timer".into(), pin: false,
+                content: format!("frozen timer revision {revision}"), source: "scoped-host".into(),
+                root: None, skill_file_path: None, resource_root_path: None, parent_id: None, children: vec![],
+            }))
+        }
+        async fn search_for(&self, _: &str, ctx: ToolContext) -> Result<Vec<crate::skill::store::SkillSummary>, AgentError> {
+            let revision = ctx.metadata().unwrap()["host_context"]["revision"].as_str().unwrap().to_owned();
+            let doc = self.get_for(&format!("apps/{revision}/timer"), ctx).await?.unwrap();
+            Ok(vec![crate::skill::store::SkillSummary {
+                association: doc.association, id: doc.id, name: doc.name, description: doc.description,
+                source: doc.source, parent_id: None, has_children: false, pin: false,
+                skill_file_path: None, resource_root_path: None,
+            }])
+        }
+    }
+
+    #[tokio::test]
+    async fn search_and_skill_get_preserve_the_same_accepted_host_scope() {
+        use crate::skill::tools::SkillGetTool;
+        let root = tempfile::tempdir().unwrap();
+        // Nest stores so wrappers must forward the context as well as providers.
+        let inner = BuiltinSkillStore::new(FileSkillStore::with_roots([]), [])
+            .with_providers(vec![Arc::new(ScopedProvider)]);
+        let store = Arc::new(BuiltinSkillStore::new(inner, []));
+        let search = SearchTool { skill_store: store.clone(),
+            memory_store: memory_store(root.path().into()), agent_id: "default".into() };
+        let get = SkillGetTool { store };
+        for revision in ["old", "new"] {
+            let ctx: ToolContext = serde_json::from_value(json!({
+                "thread_id":"scope-test", "run_id":"scope-run", "user_state":{},
+                "metadata":{"host_context":{"revision":revision}}
+            })).unwrap();
+            let result = collect_text(search.execute(json!({"query":"timer","scope":"skills"}), None, ctx.clone()).await.unwrap()).await;
+            let name = format!("apps/{revision}/timer");
+            assert!(result.contains(&name));
+            let other = if revision == "old" { "new" } else { "old" };
+            assert!(!result.contains(&format!("apps/{other}/timer")));
+            let document = collect_text(get.execute(json!({"name":name}), None, ctx.clone()).await.unwrap()).await;
+            assert!(document.contains(&format!("frozen timer revision {revision}")));
+            let missing = collect_text(get.execute(json!({"name":format!("apps/{other}/timer")}), None, ctx).await.unwrap()).await;
+            assert!(!missing.contains("frozen timer revision"));
+        }
     }
 
     #[tokio::test]

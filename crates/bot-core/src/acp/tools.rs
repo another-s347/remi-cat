@@ -545,7 +545,7 @@ async fn finish_acp_approval_request(
         ApprovalWait::Pending(rx) => {
             let should_wait = matches!(
                 current_request.platform.as_deref(),
-                Some("web" | "tui" | "feishu")
+                Some("web" | "tui" | "feishu" | "a2a")
             );
             if should_wait {
                 rx.await.unwrap_or(ToolApprovalDecision::Deny)
@@ -605,12 +605,6 @@ fn normalize_acp_approval_request(
             .filter(|value| !value.is_empty())
             .map(ToOwned::to_owned)
             .or_else(|| Some("cli".to_string()));
-    }
-    if request.command_key.is_none() {
-        request.command_key = Some(crate::approval::command_key(
-            &request.tool_name,
-            &serde_json::json!({ "summary": request.args_summary }),
-        ));
     }
     request
 }

@@ -244,6 +244,8 @@ pub struct RunRequest {
     pub content: Content,
     pub options: RunOptions,
     pub output_context: Option<crate::OutputProtocolContext>,
+    /// Trusted embedding-host context, supplied separately from model arguments and user text.
+    pub host_context: Option<serde_json::Value>,
 }
 
 impl RunRequest {
@@ -253,6 +255,7 @@ impl RunRequest {
             content,
             options: RunOptions::default(),
             output_context: None,
+            host_context: None,
         }
     }
     pub fn text(session_id: impl Into<String>, text: impl Into<String>) -> Self {
@@ -264,6 +267,10 @@ impl RunRequest {
     }
     pub fn output_context(mut self, context: crate::OutputProtocolContext) -> Self {
         self.output_context = Some(context);
+        self
+    }
+    pub fn host_context(mut self, context: serde_json::Value) -> Self {
+        self.host_context = Some(context);
         self
     }
     pub(crate) fn with_optional_output_context(
@@ -362,6 +369,7 @@ pub struct ApplicationBuilder {
     model_source: Option<PathBuf>,
     tools: Vec<DynamicTool>,
     builtin_skills: Vec<BuiltinSkill>,
+    skill_providers: Vec<Arc<dyn bot_core::skill::store::SkillProvider>>,
     include_default_skills: bool,
     file_skills: bool,
     discover_hooks: bool,
@@ -389,6 +397,7 @@ impl ApplicationBuilder {
             model_source: None,
             tools: Vec::new(),
             builtin_skills: Vec::new(),
+            skill_providers: Vec::new(),
             include_default_skills: true,
             file_skills: true,
             discover_hooks: true,
@@ -481,6 +490,11 @@ impl ApplicationBuilder {
         self.tools.push(tool);
         self
     }
+    pub fn skill_provider(mut self, provider: Arc<dyn bot_core::skill::store::SkillProvider>) -> Self {
+        self.skill_providers.push(provider);
+        self
+    }
+
     pub fn builtin_skill(mut self, skill: BuiltinSkill) -> Self {
         self.builtin_skills.push(skill);
         self
@@ -603,6 +617,7 @@ impl ApplicationBuilder {
             ));
         }
         let builtin_skills = self.builtin_skills;
+        let skill_providers = self.skill_providers;
         let include_default_skills = self.include_default_skills;
         let file_skills = self.file_skills;
         let discover_hooks = self.discover_hooks;
@@ -662,6 +677,7 @@ impl ApplicationBuilder {
                             model_source,
                             tools,
                             builtin_skills,
+                            skill_providers,
                             include_default_skills,
                             file_skills,
                             discover_hooks,
@@ -1495,6 +1511,7 @@ async fn build_runtime(
     model_source: Option<PathBuf>,
     tools: Vec<DynamicTool>,
     builtin_skills: Vec<BuiltinSkill>,
+    skill_providers: Vec<Arc<dyn bot_core::skill::store::SkillProvider>>,
     include_default_skills: bool,
     file_skills: bool,
     discover_hooks: bool,
@@ -1585,6 +1602,9 @@ async fn build_runtime(
     for tool in tools {
         builder = builder.enabled_tool(tool);
     }
+    for provider in skill_providers {
+        builder = builder.skill_provider(provider);
+    }
     for skill in builtin_skills {
         builder = builder.builtin_skill(skill);
     }
@@ -1620,6 +1640,7 @@ fn chat_request(
         .with_content(request.content)
         .with_platform(Some(config.id))
         .with_app_id(app_id)
+        .with_host_context(request.host_context)
         .with_output_protocol_prompt(request.output_context.map(|context| context.prompt()));
     if let Some(user_id) = config.sender_user_id {
         result = result.with_sender(user_id, config.sender_username);
@@ -1931,6 +1952,7 @@ async fn dispatch(
                     chat_type: config.chat_type,
                     platform: Some(config.id),
                     app_id: Some(app_id.to_string()),
+                    host_context: None,
                     im_attachments: Vec::new(),
                     im_documents: Vec::new(),
                 };
@@ -2523,6 +2545,8 @@ mod tests {
         });
         format!("data: {chunk}\n\ndata: [DONE]\n\n")
     }
+    include!("application/portable_apps_test.rs");
+
     fn assert_send_sync<T: Send + Sync>() {}
     #[test]
     fn handles_are_send_sync() {

@@ -1630,7 +1630,8 @@ where
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-const STEER_CONTEXT_KEYS: [&str; 8] = [
+const STEER_CONTEXT_KEYS: [&str; 9] = [
+    "host_context",
     "sender_user_id",
     "sender_username",
     "message_id",
@@ -3242,12 +3243,14 @@ mod tests {
             "message_id": "old-message",
             "sender_user_id": "old-sender",
             "im_attachments": "old-attachment",
+            "host_context": {"scope":"old"},
         }));
         let mut batch = test_steer_batch("read new attachment");
         batch.message_metadata = Some(serde_json::json!({
             "message_id": "new-message",
             "sender_user_id": "new-sender",
             "im_attachments": [{"key": "new-file", "name": "new.txt"}],
+            "host_context": {"scope":"new"},
         }));
         batch.user_name = Some("New Sender".into());
 
@@ -3262,6 +3265,7 @@ mod tests {
                 assert_eq!(metadata["sender_user_id"], "new-sender");
                 assert_eq!(metadata["sender_username"], "New Sender");
                 assert_eq!(metadata["im_attachments"][0]["key"], "new-file");
+                assert_eq!(metadata["host_context"]["scope"], "new");
                 assert_eq!(message.name.as_deref(), Some("New Sender"));
             }
             other => panic!("expected start input, got {other:?}"),
@@ -3275,6 +3279,7 @@ mod tests {
             "thread_id": "session",
             "platform": "feishu",
             "app_id": "app",
+            "host_context": {"scope":"accepted"},
             "sender_user_id": "old-sender",
             "im_attachments": "old-attachment",
         }));
@@ -3286,6 +3291,7 @@ mod tests {
                 let metadata = metadata.expect("runtime metadata");
                 assert_eq!(metadata["platform"], "feishu");
                 assert_eq!(metadata["app_id"], "app");
+                assert_eq!(metadata["host_context"]["scope"], "accepted");
                 assert!(metadata.get("sender_user_id").is_none());
                 assert!(metadata.get("im_attachments").is_none());
             }

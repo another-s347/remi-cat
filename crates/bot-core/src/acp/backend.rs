@@ -12,7 +12,7 @@ use agent_client_protocol::schema::v1::{
     PermissionOptionKind, RequestPermissionOutcome, RequestPermissionRequest,
     RequestPermissionResponse, SelectedPermissionOutcome, SessionNotification,
     SessionUpdate as AcpSessionUpdate, ToolCall as AcpToolCall,
-    ToolCallContent as AcpToolCallContent, ToolCallStatus as AcpToolCallStatus,
+    ToolCallContent as AcpToolCallContent, ToolCallStatus as AcpToolCallStatus, ToolKind,
 };
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::util::MatchDispatch;
@@ -1483,15 +1483,27 @@ fn acp_permission_approval(request: &RequestPermissionRequest, id: String) -> To
         .title
         .as_deref()
         .unwrap_or("Codex tool call");
+    let operation = request.tool_call.fields.raw_input.as_ref().filter(|input| {
+        request.tool_call.fields.kind == Some(ToolKind::Execute)
+            && request.options.iter().any(|option| option.kind == PermissionOptionKind::AllowOnce)
+            && input.as_object().is_some_and(|args| args.len() == 1)
+            && input.get("command").and_then(Value::as_str).is_some()
+    }).map(|input| serde_json::json!({
+        "command": input["command"],
+        "acp_session_id": request.session_id.to_string(),
+    }));
+    let risk = operation.as_ref().map_or(ToolRiskLevel::High, |args| {
+        crate::approval::classify_tool_risk("acp_bash", args)
+    });
     ToolApprovalRequest {
         id,
         session_id: request.session_id.to_string(),
         run_id: String::new(),
         tool_call_id: request.tool_call.tool_call_id.to_string(),
-        tool_name: "codex_acp".to_string(),
-        risk: ToolRiskLevel::High,
-        args_summary: title.to_string(),
-        command_key: None,
+        tool_name: if operation.is_some() { "acp_bash" } else { "codex_acp" }.into(),
+        risk,
+        args_summary: operation.as_ref().map(crate::approval::summarize_tool_args).unwrap_or_else(|| title.into()),
+        command_key: operation.as_ref().map(|args| crate::approval::command_key("acp_bash", args)),
         model_review_reason: None,
         platform: None,
         app_id: None,
@@ -1507,7 +1519,8 @@ fn acp_permission_outcome(
         Some(
             ToolApprovalDecision::AllowOnce
             | ToolApprovalDecision::AllowSameCommandSession
-            | ToolApprovalDecision::AllowRiskLevelSession,
+            | ToolApprovalDecision::AllowRiskLevelSession
+            | ToolApprovalDecision::AlwaysAllowSameCommand,
         ) => PermissionOptionKind::AllowOnce,
         Some(ToolApprovalDecision::Deny) => PermissionOptionKind::RejectOnce,
         None => return RequestPermissionOutcome::Cancelled,
@@ -2337,6 +2350,32 @@ for raw in sys.stdin:
         assert!(
             matches!(rx.recv().await.unwrap(), AcpToolTaskEvent::Delta(text) if text == "external saw: hello stdio")
         );
+    }
+
+    #[test]
+    fn approval_acp_exec_requires_structured_operation_and_once_capability() {
+        let mut envelope = serde_json::json!({
+            "sessionId": "acp-test",
+            "toolCall": {
+                "toolCallId": "tool",
+                "kind": "execute",
+                "title": "ignored",
+                "rawInput": { "command": "remi-cat profile agent --help" },
+            },
+            "options": [{ "optionId": "once", "name": "Allow once", "kind": "allow_once" }],
+        });
+        let classify = |value: &serde_json::Value| {
+            let request = serde_json::from_value(value.clone()).unwrap();
+            super::acp_permission_approval(&request, "approval".into())
+        };
+        let request = classify(&envelope);
+        assert_eq!(request.risk, ToolRiskLevel::Low);
+        assert!(request.verified_args().is_some());
+
+        envelope["options"][0]["kind"] = serde_json::json!("allow_always");
+        let request = classify(&envelope);
+        assert_eq!(request.risk, ToolRiskLevel::High);
+        assert!(request.verified_args().is_none());
     }
 
     #[cfg(unix)]

@@ -1,8 +1,9 @@
 use remi_agentloop::prelude::AgentError;
+pub use bot_runtime_core::ToolContext;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use std::time::SystemTime;
 
 use crate::search_query::tokenize_search_query;
@@ -14,8 +15,18 @@ const MAX_SKILL_DEPTH: usize = 6;
 const MAX_SCANNED_DIRS: usize = 2000;
 const MAX_SKILL_FILE_SIZE: u64 = 256 * 1024;
 
+/// Host-supplied association. Never populated from SKILL.md frontmatter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillAssociation {
+    pub app_ref: String,
+    pub version: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub association: Option<SkillAssociation>,
     pub id: String,
     pub name: String,
     pub description: String,
@@ -45,6 +56,7 @@ pub struct SkillLoadDiagnostic {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillDocument {
+    pub association: Option<SkillAssociation>,
     pub id: String,
     pub name: String,
     pub description: String,
@@ -78,6 +90,7 @@ impl BuiltinSkill {
     fn document(&self) -> Result<SkillDocument, AgentError> {
         let parsed = parse_skill_markdown(self.name, &self.content)?;
         Ok(SkillDocument {
+            association: None,
             id: parsed.name.clone(),
             name: parsed.name,
             description: parsed.description,
@@ -97,15 +110,34 @@ impl BuiltinSkill {
 pub trait SkillStore: Send + Sync + 'static {
     async fn get(&self, name: &str) -> Result<Option<SkillDocument>, AgentError>;
     async fn search(&self, query: &str) -> Result<Vec<SkillSummary>, AgentError>;
+    async fn get_for(&self, name: &str, _ctx: ToolContext) -> Result<Option<SkillDocument>, AgentError> { self.get(name).await }
+    async fn search_for(&self, query: &str, _ctx: ToolContext) -> Result<Vec<SkillSummary>, AgentError> { self.search(query).await }
     async fn read_resource(&self, skill: &str, path: &str) -> Result<SkillResource, AgentError>;
     fn featured_summaries(&self) -> Vec<SkillSummary>;
     fn all_summaries(&self) -> Vec<SkillSummary>;
     fn load_diagnostics(&self) -> Vec<SkillLoadDiagnostic>;
+    async fn loaded(&self, _document: &SkillDocument, _ctx: bot_runtime_core::ToolContext) {}
+}
+
+/// Live, Host-owned Skills. Each provider owns an exclusive name prefix.
+/// Providers are searched on demand and do not inflate the pinned prompt.
+#[async_trait::async_trait]
+pub trait SkillProvider: Send + Sync + 'static {
+    fn namespace(&self) -> &str;
+    async fn search(&self, query: &str) -> Result<Vec<SkillSummary>, AgentError>;
+    async fn get(&self, name: &str) -> Result<Option<SkillDocument>, AgentError>;
+    async fn get_for(&self, name: &str, _ctx: ToolContext) -> Result<Option<SkillDocument>, AgentError> { self.get(name).await }
+    async fn search_for(&self, query: &str, _ctx: ToolContext) -> Result<Vec<SkillSummary>, AgentError> { self.search(query).await }
+    async fn read_resource(&self, _skill: &str, _path: &str) -> Result<SkillResource, AgentError> {
+        Err(AgentError::tool("skill_resource", "this Skill has no external resources"))
+    }
+    async fn loaded(&self, _document: &SkillDocument, _ctx: bot_runtime_core::ToolContext) {}
 }
 
 pub struct BuiltinSkillStore<S> {
     inner: S,
     builtins: BTreeMap<String, BuiltinSkill>,
+    providers: Vec<Arc<dyn SkillProvider>>,
 }
 
 impl<S> BuiltinSkillStore<S> {
@@ -114,7 +146,22 @@ impl<S> BuiltinSkillStore<S> {
             .into_iter()
             .map(|skill| (canonical_name(skill.name), skill))
             .collect();
-        Self { inner, builtins }
+        Self { inner, builtins, providers: Vec::new() }
+    }
+
+    pub fn with_providers(mut self, providers: Vec<Arc<dyn SkillProvider>>) -> Self {
+        for (index, provider) in providers.iter().enumerate() {
+            let namespace = provider.namespace();
+            assert!(!namespace.is_empty() && namespace.ends_with('/'), "Skill provider namespace must end in /");
+            assert!(providers[..index].iter().all(|other| !namespace.starts_with(other.namespace())
+                && !other.namespace().starts_with(namespace)), "Skill provider namespaces must not overlap");
+        }
+        self.providers = providers;
+        self
+    }
+
+    fn provider(&self, name: &str) -> Option<&Arc<dyn SkillProvider>> {
+        self.providers.iter().find(|provider| name.starts_with(provider.namespace()))
     }
 
     fn builtin(&self, name: &str) -> Option<&BuiltinSkill> {
@@ -125,6 +172,7 @@ impl<S> BuiltinSkillStore<S> {
         self.builtins
             .values()
             .map(|skill| SkillSummary {
+                association: None,
                 id: skill.name.to_string(),
                 name: skill.name.to_string(),
                 description: skill.description.to_string(),
@@ -142,32 +190,63 @@ impl<S> BuiltinSkillStore<S> {
     }
 }
 
-impl<S: SkillStore> SkillStore for BuiltinSkillStore<S> {
-    async fn get(&self, name: &str) -> Result<Option<SkillDocument>, AgentError> {
+impl<S: SkillStore> BuiltinSkillStore<S> {
+    async fn get_scoped(&self, name: &str, ctx: Option<ToolContext>) -> Result<Option<SkillDocument>, AgentError> {
+        // Never fall back to a file with the same name as a missing provider Skill.
+        if let Some(provider) = self.provider(name) {
+            let document = match ctx { Some(ctx) => provider.get_for(name, ctx).await?, None => provider.get(name).await? };
+            if document.as_ref().is_some_and(|doc| doc.id != name || doc.name != name) {
+                return Err(AgentError::tool("skill__get", "Skill provider returned an invalid identity"));
+            }
+            return Ok(document);
+        }
         if let Some(skill) = self.builtin(name) {
             return skill.document().map(Some);
         }
-        self.inner.get(name).await
+        match ctx { Some(ctx) => self.inner.get_for(name, ctx).await, None => self.inner.get(name).await }
     }
 
-    async fn search(&self, query: &str) -> Result<Vec<SkillSummary>, AgentError> {
+    async fn search_scoped(&self, query: &str, ctx: Option<ToolContext>) -> Result<Vec<SkillSummary>, AgentError> {
         let keywords = parse_keywords(query);
-        let mut results = rank_summaries(self.builtin_summaries(), &keywords);
+        let mut results = rank_summaries(self.builtin_summaries().into_iter()
+            .filter(|skill| self.provider(&skill.id).is_none()).collect(), &keywords);
         let mut seen: HashSet<String> = results
             .iter()
             .map(|entry| canonical_name(&entry.id))
             .collect();
 
-        for entry in self.inner.search(query).await? {
-            if seen.insert(canonical_name(&entry.id)) {
+        let inner = match &ctx { Some(ctx) => self.inner.search_for(query, ctx.clone()).await?, None => self.inner.search(query).await? };
+        for entry in inner {
+            if self.provider(&entry.id).is_none() && seen.insert(canonical_name(&entry.id)) {
                 results.push(entry);
+            }
+        }
+
+        for provider in &self.providers {
+            let found = match &ctx { Some(ctx) => provider.search_for(query, ctx.clone()).await?, None => provider.search(query).await? };
+            for entry in found {
+                if !entry.id.starts_with(provider.namespace()) || entry.name != entry.id {
+                    return Err(AgentError::tool("search", "Skill provider returned an invalid identity"));
+                }
+                if seen.insert(canonical_name(&entry.id)) { results.push(entry); }
             }
         }
 
         Ok(results)
     }
 
+}
+
+impl<S: SkillStore> SkillStore for BuiltinSkillStore<S> {
+    async fn get(&self, name: &str) -> Result<Option<SkillDocument>, AgentError> { self.get_scoped(name, None).await }
+    async fn search(&self, query: &str) -> Result<Vec<SkillSummary>, AgentError> { self.search_scoped(query, None).await }
+    async fn get_for(&self, name: &str, ctx: ToolContext) -> Result<Option<SkillDocument>, AgentError> { self.get_scoped(name, Some(ctx)).await }
+    async fn search_for(&self, query: &str, ctx: ToolContext) -> Result<Vec<SkillSummary>, AgentError> { self.search_scoped(query, Some(ctx)).await }
+
     async fn read_resource(&self, skill: &str, path: &str) -> Result<SkillResource, AgentError> {
+        if let Some(provider) = self.provider(skill) {
+            return provider.read_resource(skill, path).await;
+        }
         if self.builtin(skill).is_some() {
             return Err(AgentError::tool(
                 "skill_resource",
@@ -178,14 +257,15 @@ impl<S: SkillStore> SkillStore for BuiltinSkillStore<S> {
     }
 
     fn featured_summaries(&self) -> Vec<SkillSummary> {
-        let mut featured = self.builtin_summaries();
+        let mut featured = self.builtin_summaries().into_iter()
+            .filter(|skill| self.provider(&skill.id).is_none()).collect::<Vec<_>>();
         let mut seen: HashSet<String> = featured
             .iter()
             .map(|entry| canonical_name(&entry.id))
             .collect();
 
         for summary in self.inner.featured_summaries() {
-            if seen.insert(canonical_name(&summary.id)) {
+            if self.provider(&summary.id).is_none() && seen.insert(canonical_name(&summary.id)) {
                 featured.push(summary);
             }
         }
@@ -194,10 +274,11 @@ impl<S: SkillStore> SkillStore for BuiltinSkillStore<S> {
     }
 
     fn all_summaries(&self) -> Vec<SkillSummary> {
-        let mut all = self.builtin_summaries();
+        let mut all = self.builtin_summaries().into_iter()
+            .filter(|skill| self.provider(&skill.id).is_none()).collect::<Vec<_>>();
         let mut seen: HashSet<String> = all.iter().map(|entry| canonical_id(&entry.id)).collect();
         for summary in self.inner.all_summaries() {
-            if seen.insert(canonical_id(&summary.id)) {
+            if self.provider(&summary.id).is_none() && seen.insert(canonical_id(&summary.id)) {
                 all.push(summary);
             }
         }
@@ -206,6 +287,12 @@ impl<S: SkillStore> SkillStore for BuiltinSkillStore<S> {
 
     fn load_diagnostics(&self) -> Vec<SkillLoadDiagnostic> {
         self.inner.load_diagnostics()
+    }
+
+    async fn loaded(&self, document: &SkillDocument, ctx: bot_runtime_core::ToolContext) {
+        if let Some(provider) = self.provider(&document.id) {
+            provider.loaded(document, ctx).await;
+        }
     }
 }
 
@@ -341,6 +428,7 @@ impl SkillStore for FileSkillStore {
             &content,
         )?;
         Ok(Some(SkillDocument {
+            association: None,
             id: entry.summary.id.clone(),
             name: parsed.name,
             description: parsed.description,
@@ -597,6 +685,7 @@ fn scan_container(
                 }
                 let candidate = SkillEntry {
                     summary: SkillSummary {
+                        association: None,
                         id: id.clone(),
                         name: parsed.name,
                         description: parsed.description,

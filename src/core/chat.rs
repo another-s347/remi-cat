@@ -57,6 +57,7 @@ pub(crate) struct ChatRequest {
     pub(crate) reasoning_effort: Option<bot_core::ReasoningEffort>,
     pub(crate) agent_id: Option<String>,
     pub(crate) output_protocol_prompt: Option<String>,
+    pub(crate) host_context: Option<serde_json::Value>,
 }
 
 impl ChatRequest {
@@ -85,6 +86,7 @@ impl ChatRequest {
             reasoning_effort: None,
             agent_id: None,
             output_protocol_prompt: None,
+            host_context: None,
         }
     }
 
@@ -153,6 +155,10 @@ impl ChatRequest {
         self.output_protocol_prompt = prompt;
         self
     }
+    pub(crate) fn with_host_context(mut self, context: Option<serde_json::Value>) -> Self {
+        self.host_context = context;
+        self
+    }
 
     pub(crate) fn enable_sdk_todo(self) -> Self {
         self
@@ -184,6 +190,7 @@ impl From<ChatRequest> for SteerInput {
             chat_type: request.chat_type,
             platform: request.platform.or_else(|| request.channel.as_platform()),
             app_id: request.app_id,
+            host_context: request.host_context,
             im_attachments: request.im_attachments,
             im_documents: request.im_documents,
         }
@@ -335,6 +342,7 @@ impl Runtime {
                                 )
                             };
                             let opts = StreamOptions {
+                                host_context: request.host_context.clone(),
                                 app_id: request.app_id.clone(),
                                 model_profile_id,
                                 reasoning_effort,
@@ -410,6 +418,7 @@ impl Runtime {
             let agent_id = request.agent_id.clone().or(sub_session_agent_id).or(stored_agent_id);
             let platform = request.platform();
             let opts = StreamOptions {
+                host_context: request.host_context.clone(),
                 app_id: request.app_id.clone(),
                 model_profile_id,
                 reasoning_effort,

@@ -300,20 +300,20 @@ pub(crate) fn model_input_snapshot_from_loop_input(
                 "Current user input".to_string(),
                 &message.content,
             );
-            if let Some(metadata) = metadata {
+            if let Some(metadata) = metadata.as_ref().and_then(super::model_provider::model_visible_metadata) {
                 append_json_segment(
                     &mut segments,
                     ModelInputSegmentCategory::Metadata,
                     "Request metadata",
-                    metadata,
+                    &metadata,
                 );
             }
-            if let Some(message_metadata) = &message.metadata {
+            if let Some(message_metadata) = message.metadata.as_ref().and_then(super::model_provider::model_visible_metadata) {
                 append_json_segment(
                     &mut segments,
                     ModelInputSegmentCategory::Metadata,
                     "Message metadata",
-                    message_metadata,
+                    &message_metadata,
                 );
             }
             user_state.as_ref()
@@ -435,12 +435,12 @@ fn append_message_model_input_segments(
             reasoning.clone(),
         );
     }
-    if let Some(metadata) = &message.metadata {
+    if let Some(metadata) = message.metadata.as_ref().and_then(super::model_provider::model_visible_metadata) {
         append_json_segment(
             segments,
             ModelInputSegmentCategory::Metadata,
             &format!("Message metadata {}", index + 1),
-            metadata,
+            &metadata,
         );
     }
 }
@@ -629,8 +629,25 @@ mod tests {
     use crate::{estimate_model_input_tokens, SkillDocument, SkillSummary};
     use remi_agentloop::prelude::Message;
 
+    #[test]
+    fn model_input_snapshot_excludes_host_scope_from_request_and_messages() {
+        use remi_agentloop::prelude::LoopInput;
+        let input = LoopInput::start("hello")
+            .metadata(serde_json::json!({"host_context":{"target":"PRIVATE_REQUEST"},"thread_id":"test"}))
+            .message_metadata(serde_json::json!({"host_context":{"target":"PRIVATE_MESSAGE"},"sender_user_id":"visible-sender"}));
+        let snapshot = super::model_input_snapshot_from_loop_input(&input, &[], "test", None, "model", "model").unwrap();
+        let text = serde_json::to_string(&snapshot).unwrap();
+        assert!(!text.contains("PRIVATE_REQUEST") && !text.contains("PRIVATE_MESSAGE"));
+        assert!(text.contains("visible-sender"));
+        if let LoopInput::Start { metadata, message, .. } = input {
+            assert_eq!(metadata.unwrap()["host_context"]["target"], "PRIVATE_REQUEST");
+            assert_eq!(message.metadata.unwrap()["host_context"]["target"], "PRIVATE_MESSAGE");
+        } else { panic!("unexpected input"); }
+    }
+
     fn skill(name: &str, description: &str, pin: bool) -> SkillSummary {
         SkillSummary {
+            association: None,
             id: name.to_string(),
             name: name.to_string(),
             description: description.to_string(),
@@ -645,6 +662,7 @@ mod tests {
 
     fn skill_document() -> SkillDocument {
         SkillDocument {
+            association: None,
             id: "docs".to_string(),
             name: "docs".to_string(),
             description: "Docs workflow".to_string(),

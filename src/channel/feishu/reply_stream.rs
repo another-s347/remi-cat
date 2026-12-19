@@ -839,6 +839,7 @@ fn tool_approval_decision_value(decision: ToolApprovalDecision) -> &'static str 
         ToolApprovalDecision::AllowOnce => "allow_once",
         ToolApprovalDecision::AllowSameCommandSession => "allow_same_command_session",
         ToolApprovalDecision::AllowRiskLevelSession => "allow_risk_level_session",
+        ToolApprovalDecision::AlwaysAllowSameCommand => "always_allow_same_command",
     }
 }
 

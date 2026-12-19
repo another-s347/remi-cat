@@ -40,6 +40,12 @@ impl Agent for ProviderClient {
     ) -> impl Future<Output = Result<Pin<Box<dyn Stream<Item = ChatResponseChunk> + '_>>, AgentError>> + '_
     {
         async move {
+            // Tool authority belongs to the Host. Agent-loop metadata also reaches
+            // provider requests, so remove private scope only from this owned copy.
+            req.metadata = req.metadata.as_ref().and_then(model_visible_metadata);
+            for message in &mut req.messages {
+                message.metadata = message.metadata.as_ref().and_then(model_visible_metadata);
+            }
             let supports_multimodal = match self {
                 Self::ChatGpt {
                     supports_multimodal,
@@ -91,6 +97,15 @@ impl Agent for ProviderClient {
             }
         }
     }
+}
+
+pub(super) fn model_visible_metadata(metadata: &serde_json::Value) -> Option<serde_json::Value> {
+    let mut value = metadata.clone();
+    if let Some(object) = value.as_object_mut() {
+        object.remove("host_context");
+        if object.is_empty() { return None; }
+    }
+    Some(value)
 }
 
 fn valid_tool_call_chunk(chunk: ChatResponseChunk) -> Option<ChatResponseChunk> {
@@ -362,6 +377,13 @@ pub(super) fn context_percent_tokens(profile: &ModelProfileConfig, percent: usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn host_context_is_not_provider_metadata() {
+        let private = serde_json::json!({"host_context":{"binding":"private"},"thread_id":"public-thread"});
+        assert_eq!(model_visible_metadata(&private), Some(serde_json::json!({"thread_id":"public-thread"})));
+        assert_eq!(private["host_context"]["binding"], "private");
+        assert_eq!(model_visible_metadata(&serde_json::json!({"host_context":{}})), None);
+    }
     use remi_agentloop::types::AudioDetail;
 
     fn profile(provider: Option<&str>) -> ModelProfileConfig {

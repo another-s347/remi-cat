@@ -295,6 +295,9 @@ fn steer_preview(content: &Content) -> String {
 
 fn steer_message_metadata(input: &SteerInput) -> Option<serde_json::Value> {
     let mut map = serde_json::Map::new();
+    if let Some(context) = &input.host_context {
+        map.insert("host_context".into(), context.clone());
+    }
     map.insert("steer".into(), serde_json::Value::Bool(true));
     if let Some(value) = input.message_id.as_deref() {
         map.insert(
@@ -354,6 +357,7 @@ fn apply_user_steer_context(
     opts.chat_type = metadata_string(metadata, "chat_type");
     opts.platform = metadata_string(metadata, "platform");
     opts.app_id = metadata_string(metadata, "app_id");
+    opts.host_context = metadata.get("host_context").cloned();
     opts.sender_user_id = metadata_string(metadata, "sender_user_id");
     opts.im_attachments = metadata
         .get("im_attachments")
@@ -545,6 +549,8 @@ fn async_agent_enabled_from_env() -> bool {
 /// Per-turn options for [`CatBot::stream_with_options`].
 #[derive(Debug, Default, Clone)]
 pub struct StreamOptions {
+    /// Trusted embedding-host data for tools; never inferred from model text or tool input.
+    pub host_context: Option<serde_json::Value>,
     /// Embedding application identifier. Internal context only; never sent as an HTTP header.
     pub app_id: Option<String>,
     /// Optional session-persisted model profile override.
@@ -599,6 +605,7 @@ type ActiveSteerQueues = Arc<StdMutex<HashMap<String, Arc<CoreSteerQueue>>>>;
 
 #[derive(Debug, Clone)]
 pub struct SteerInput {
+    pub host_context: Option<serde_json::Value>,
     pub session_id: String,
     pub content: Content,
     pub sender_user_id: Option<String>,
@@ -3114,6 +3121,9 @@ impl CatBot {
                 // 3. Build request-level metadata (thread_id for tools);
                 //    build per-message metadata (sender identity + message id).
                 let mut meta = serde_json::json!({ "thread_id": &thread_id_owned });
+                if let Some(context) = &round_opts.host_context {
+                    meta["host_context"] = context.clone();
+                }
                 if let Some(ref app_id) = round_opts.app_id {
                     meta["app_id"] = serde_json::Value::String(app_id.clone());
                 }
@@ -4727,6 +4737,7 @@ pub struct CatBotBuilder {
     acp_client_tools: Option<(acp::AcpClientToolProvider, acp::AcpClientToolSupport)>,
     host_tools: Vec<bot_runtime_core::DynamicTool>,
     builtin_skills: Vec<crate::skill::BuiltinSkill>,
+    skill_providers: Vec<Arc<dyn crate::skill::store::SkillProvider>>,
     include_default_skills: bool,
     file_skills: bool,
     include_default_agents: bool,
@@ -4820,6 +4831,7 @@ impl CatBotBuilder {
             acp_client_tools: None,
             host_tools: Vec::new(),
             builtin_skills: Vec::new(),
+            skill_providers: Vec::new(),
             include_default_skills: true,
             file_skills: true,
             include_default_agents: true,
@@ -4939,6 +4951,7 @@ impl CatBotBuilder {
             acp_client_tools: None,
             host_tools: Vec::new(),
             builtin_skills: Vec::new(),
+            skill_providers: Vec::new(),
             include_default_skills: true,
             file_skills: true,
             include_default_agents: true,
@@ -5040,6 +5053,11 @@ impl CatBotBuilder {
                 allowlist.push(name);
             }
         }
+        self
+    }
+
+    pub fn skill_provider(mut self, provider: Arc<dyn crate::skill::store::SkillProvider>) -> Self {
+        self.skill_providers.push(provider);
         self
     }
 
@@ -5282,7 +5300,7 @@ impl CatBotBuilder {
             builtin_skills.push(remi_skill::builtin_remi_skill());
             builtin_skills.push(desktop_html_skill::builtin_desktop_html_skill());
         }
-        let skill_store = Arc::new(BuiltinSkillStore::new(file_skill_store, builtin_skills));
+        let skill_store = Arc::new(BuiltinSkillStore::new(file_skill_store, builtin_skills).with_providers(self.skill_providers));
         let pinned_skill_summaries = skill_store
             .featured_summaries()
             .into_iter()
@@ -5296,7 +5314,9 @@ impl CatBotBuilder {
         }
         let active_agent_id = self.active_agent_id.clone();
         let todo_backend = Arc::new(todo::HybridTodoBackend::new(data_dir.clone()));
-        let approval_manager = ToolApprovalManager::new();
+        let approval_manager = ToolApprovalManager::with_grants_dir(data_dir.join("tool-approval-grants").join(
+            crate::approval::command_key("workspace", &serde_json::json!(workspace_root)),
+        ));
         let user_question_manager = UserQuestionManager::new();
         let hook_manager = self
             .hook_manager
@@ -6380,20 +6400,29 @@ async fn proxy_a2a_interactive_event(
             let Some(data) = value.get_mut("data") else {
                 return;
             };
-            let Ok(mut request) =
-                serde_json::from_value::<crate::ToolApprovalRequest>(data.clone())
-            else {
+            let Some(mut request) = crate::approval::forwarded_request(data) else {
                 return;
             };
             let remote_id = request.id.clone();
+            if approval_ids.contains_key(&remote_id) {
+                *value = serde_json::Value::Null;
+                return;
+            }
             let proxy_id = format!("a2a-{}", uuid::Uuid::new_v4());
             approval_ids.insert(remote_id.clone(), proxy_id.clone());
             request.id = proxy_id;
             request.session_id = sub_session_id.to_string();
+            let (wait, events) = approval_manager.start_request(request.clone()).await;
+            if let Some(crate::approval::ApprovalEvent::Requested(updated)) = events.first() {
+                request = updated.clone();
+            }
             *data = serde_json::to_value(&request).unwrap_or(serde_json::Value::Null);
-            let (wait, _) = approval_manager.start_request(request).await;
+            if matches!(wait, crate::approval::ApprovalWait::Immediate(_)) {
+                *value = serde_json::Value::Null;
+            }
             let client = client.clone();
             let task_id = task_id.to_string();
+            let approval_manager = approval_manager.clone();
             tokio::spawn(async move {
                 let decision = match wait {
                     crate::approval::ApprovalWait::Immediate(
@@ -6406,12 +6435,21 @@ async fn proxy_a2a_interactive_event(
                         receiver.await.unwrap_or(crate::ToolApprovalDecision::Deny)
                     }
                 };
-                if let Err(error) = client.decide_approval(&task_id, &remote_id, decision).await {
+                let forwarded = if decision == crate::ToolApprovalDecision::Deny {
+                    decision
+                } else {
+                    crate::ToolApprovalDecision::AllowOnce
+                };
+                if let Err(error) = client.decide_approval(&task_id, &remote_id, forwarded).await {
                     tracing::warn!(%task_id, %error, "A2A delegate approval forwarding failed");
+                } else {
+                    approval_manager.finish_request(&request, decision).await;
                 }
             });
         }
-        "approval_updated" => replace_interactive_id(value, approval_ids, false),
+        // The caller already reviewed the request. The executor's copy of
+        // this event must not replace the caller's risk and grant options.
+        "approval_updated" => *value = serde_json::Value::Null,
         "approval_resolved" => replace_interactive_id(value, approval_ids, true),
         "user_question_requested" => {
             let Some(data) = value.get_mut("data") else {
@@ -6834,6 +6872,7 @@ mod tests {
             token: "doc-new".into(),
         };
         let input = SteerInput {
+            host_context: Some(json!({"scope":"accepted"})),
             session_id: "session".into(),
             content: Content::text("new message"),
             sender_user_id: Some("sender-new".into()),
@@ -6857,6 +6896,7 @@ mod tests {
             ..Default::default()
         };
         apply_user_steer_context(&mut opts, &metadata, input.sender_username);
+        assert_eq!(opts.host_context, Some(json!({"scope":"accepted"})));
         assert_eq!(opts.sender_user_id.as_deref(), Some("sender-new"));
         assert_eq!(opts.sender_username.as_deref(), Some("New Sender"));
         assert_eq!(opts.message_id.as_deref(), Some("msg-new"));
@@ -6870,6 +6910,7 @@ mod tests {
         let bot = build_mock_bot(&data_dir, "http://127.0.0.1:1/v1".into(), true, 1);
         let (queue, _guard) = bot.register_steer_queue("closing-steer-thread");
         let input = || SteerInput {
+            host_context: None,
             session_id: "closing-steer-thread".into(),
             content: Content::text("follow-up"),
             sender_user_id: None,
@@ -6905,6 +6946,7 @@ mod tests {
         let (_queue, guard) = bot.register_steer_queue("dropped-steer-thread");
         assert!(matches!(
             bot.submit_steer(SteerInput {
+            host_context: None,
                 session_id: "dropped-steer-thread".into(),
                 content: Content::text("preserve this steer"),
                 sender_user_id: Some("sender".into()),
@@ -7219,6 +7261,7 @@ mod tests {
             acp_client_tools: None,
             host_tools,
             builtin_skills: Vec::new(),
+            skill_providers: Vec::new(),
             include_default_skills: true,
             file_skills: true,
             include_default_agents: true,
@@ -7422,6 +7465,7 @@ mod tests {
                 acp_client_tools: None,
                 host_tools: Vec::new(),
                 builtin_skills: Vec::new(),
+            skill_providers: Vec::new(),
                 include_default_skills: true,
                 file_skills: true,
                 include_default_agents: true,
@@ -7741,6 +7785,7 @@ mod tests {
                             acp_client_tools: None,
                             host_tools: Vec::new(),
                             builtin_skills: Vec::new(),
+            skill_providers: Vec::new(),
                             include_default_skills: true,
                             file_skills: true,
                             include_default_agents: true,
@@ -8138,6 +8183,7 @@ mod tests {
             acp_client_tools: None,
             host_tools: Vec::new(),
             builtin_skills: Vec::new(),
+            skill_providers: Vec::new(),
             include_default_skills: true,
             file_skills: true,
             include_default_agents: true,
@@ -8201,6 +8247,7 @@ mod tests {
                 acp_client_tools: None,
                 host_tools: Vec::new(),
                 builtin_skills: Vec::new(),
+            skill_providers: Vec::new(),
                 include_default_skills: true,
                 file_skills: true,
                 include_default_agents: true,
@@ -8312,6 +8359,7 @@ You are Remi.
             acp_client_tools: None,
             host_tools: Vec::new(),
             builtin_skills: Vec::new(),
+            skill_providers: Vec::new(),
             include_default_skills: true,
             file_skills: true,
             include_default_agents: true,
@@ -8765,6 +8813,7 @@ You are Remi.
                 }
             }
             let submitted = bot.submit_steer(SteerInput {
+            host_context: None,
                 session_id: "error-steer-thread".into(),
                 content: Content::text("queued follow-up"),
                 sender_user_id: Some("sender-2".into()),
@@ -8846,6 +8895,7 @@ You are Remi.
             acp_client_tools: None,
             host_tools: Vec::new(),
             builtin_skills: Vec::new(),
+            skill_providers: Vec::new(),
             include_default_skills: true,
             file_skills: true,
             include_default_agents: true,
@@ -8933,6 +8983,7 @@ You are Remi.
             acp_client_tools: None,
             host_tools: Vec::new(),
             builtin_skills: Vec::new(),
+            skill_providers: Vec::new(),
             include_default_skills: true,
             file_skills: true,
             include_default_agents: true,
@@ -9030,6 +9081,7 @@ You are Remi.
             acp_client_tools: None,
             host_tools: Vec::new(),
             builtin_skills: Vec::new(),
+            skill_providers: Vec::new(),
             include_default_skills: true,
             file_skills: true,
             include_default_agents: true,
@@ -9163,6 +9215,7 @@ You are Remi.
             acp_client_tools: None,
             host_tools: Vec::new(),
             builtin_skills: Vec::new(),
+            skill_providers: Vec::new(),
             include_default_skills: true,
             file_skills: true,
             include_default_agents: true,
@@ -9370,6 +9423,7 @@ You are Remi.
             acp_client_tools: None,
             host_tools: Vec::new(),
             builtin_skills: Vec::new(),
+            skill_providers: Vec::new(),
             include_default_skills: true,
             file_skills: true,
             include_default_agents: true,
@@ -9444,6 +9498,7 @@ You are Remi.
             acp_client_tools: None,
             host_tools: Vec::new(),
             builtin_skills: Vec::new(),
+            skill_providers: Vec::new(),
             include_default_skills: true,
             file_skills: true,
             include_default_agents: true,
@@ -9496,6 +9551,7 @@ You are Remi.
             acp_client_tools: None,
             host_tools: Vec::new(),
             builtin_skills: Vec::new(),
+            skill_providers: Vec::new(),
             include_default_skills: true,
             file_skills: true,
             include_default_agents: true,
@@ -9826,6 +9882,7 @@ You are Remi.
                 acp_client_tools: None,
                 host_tools: Vec::new(),
                 builtin_skills: Vec::new(),
+            skill_providers: Vec::new(),
                 include_default_skills: true,
                 file_skills: true,
                 include_default_agents: true,
@@ -9916,6 +9973,7 @@ You are Remi.
                 acp_client_tools: None,
                 host_tools: Vec::new(),
                 builtin_skills: Vec::new(),
+            skill_providers: Vec::new(),
                 include_default_skills: true,
                 file_skills: true,
                 include_default_agents: true,
@@ -10066,6 +10124,7 @@ You are Remi.
             acp_client_tools: None,
             host_tools: Vec::new(),
             builtin_skills: Vec::new(),
+            skill_providers: Vec::new(),
             include_default_skills: true,
             file_skills: true,
             include_default_agents: true,
@@ -10214,6 +10273,7 @@ You are Remi.
                 acp_client_tools: None,
                 host_tools: Vec::new(),
                 builtin_skills: Vec::new(),
+            skill_providers: Vec::new(),
                 include_default_skills: true,
                 file_skills: true,
                 include_default_agents: true,
@@ -10370,6 +10430,7 @@ You are Remi.
                 acp_client_tools: None,
                 host_tools: Vec::new(),
                 builtin_skills: Vec::new(),
+            skill_providers: Vec::new(),
                 include_default_skills: true,
                 file_skills: true,
                 include_default_agents: true,
@@ -10660,6 +10721,7 @@ You are Remi.
                 acp_client_tools: None,
                 host_tools: Vec::new(),
                 builtin_skills: Vec::new(),
+            skill_providers: Vec::new(),
                 include_default_skills: true,
                 file_skills: true,
                 include_default_agents: true,
@@ -10906,6 +10968,7 @@ You are Remi.
                     acp_client_tools: None,
                     host_tools: Vec::new(),
                     builtin_skills: Vec::new(),
+            skill_providers: Vec::new(),
                     include_default_skills: false,
                     file_skills: false,
                     include_default_agents: false,

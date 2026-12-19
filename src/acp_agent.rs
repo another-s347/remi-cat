@@ -47,6 +47,7 @@ const ACP_CHANNEL: &str = "acp";
 const ACP_CWD_METADATA_KEY: &str = "acp_cwd";
 const ACP_ADDITIONAL_DIRECTORIES_METADATA_KEY: &str = "acp_additional_directories";
 const PERMISSION_DENY: &str = "deny";
+const PERMISSION_ALWAYS_ALLOW_SAME_COMMAND: &str = "always_allow_same_command";
 const PERMISSION_ALLOW_ONCE: &str = "allow_once";
 const PERMISSION_ALLOW_SAME_COMMAND_SESSION: &str = "allow_same_command_session";
 const PERMISSION_ALLOW_RISK_LEVEL_SESSION: &str = "allow_risk_level_session";
@@ -1191,35 +1192,39 @@ async fn request_permission(
     session_id: agent_client_protocol::schema::v1::SessionId,
     request: &ToolApprovalRequest,
 ) -> ToolApprovalDecision {
+    let mut fields = ToolCallUpdateFields::new()
+        .title(request.tool_name.clone())
+        .status(ToolCallStatus::Pending)
+        .content(vec![ToolCallContent::from(ContentBlock::Text(
+            TextContent::new(approval_details(request)),
+        ))]);
+    if matches!(request.tool_name.as_str(), "bash" | "workspace_bash")
+        && request.risk != bot_core::ToolRiskLevel::High
+        && !request.review.as_ref().is_some_and(|review| review.requires_human_approval)
+    {
+        if let Some(args) = request.verified_args() {
+            fields = fields.kind(ToolKind::Execute).raw_input(args);
+        }
+    }
+    let options = request.supported_decisions().map(|decision| {
+        let (id, title, kind) = match decision {
+            ToolApprovalDecision::AllowOnce =>
+                (PERMISSION_ALLOW_ONCE, "Allow once", PermissionOptionKind::AllowOnce),
+            ToolApprovalDecision::AllowSameCommandSession =>
+                (PERMISSION_ALLOW_SAME_COMMAND_SESSION, "Allow same command this session", PermissionOptionKind::AllowAlways),
+            ToolApprovalDecision::AllowRiskLevelSession =>
+                (PERMISSION_ALLOW_RISK_LEVEL_SESSION, "Allow similar risk this session", PermissionOptionKind::AllowAlways),
+            ToolApprovalDecision::AlwaysAllowSameCommand =>
+                (PERMISSION_ALWAYS_ALLOW_SAME_COMMAND, "Always allow this exact command (saved for this session)", PermissionOptionKind::AllowAlways),
+            ToolApprovalDecision::Deny =>
+                (PERMISSION_DENY, "Deny", PermissionOptionKind::RejectOnce),
+        };
+        PermissionOption::new(id, title, kind)
+    }).collect();
     let permission = RequestPermissionRequest::new(
         session_id,
-        ToolCallUpdate::new(
-            request.tool_call_id.clone(),
-            ToolCallUpdateFields::new()
-                .title(request.tool_name.clone())
-                .status(ToolCallStatus::Pending)
-                .content(vec![ToolCallContent::from(ContentBlock::Text(
-                    TextContent::new(approval_details(request)),
-                ))]),
-        ),
-        vec![
-            PermissionOption::new(
-                PERMISSION_ALLOW_ONCE,
-                "Allow once",
-                PermissionOptionKind::AllowOnce,
-            ),
-            PermissionOption::new(
-                PERMISSION_ALLOW_SAME_COMMAND_SESSION,
-                "Allow same command this session",
-                PermissionOptionKind::AllowAlways,
-            ),
-            PermissionOption::new(
-                PERMISSION_ALLOW_RISK_LEVEL_SESSION,
-                "Allow similar risk this session",
-                PermissionOptionKind::AllowAlways,
-            ),
-            PermissionOption::new(PERMISSION_DENY, "Deny", PermissionOptionKind::RejectOnce),
-        ],
+        ToolCallUpdate::new(request.tool_call_id.clone(), fields),
+        options,
     );
     let response = cx.send_request(permission).block_task().await;
     match response.map(|response| response.outcome) {
@@ -1333,6 +1338,7 @@ fn approval_decision_from_option(option_id: &str) -> ToolApprovalDecision {
         PERMISSION_ALLOW_ONCE => ToolApprovalDecision::AllowOnce,
         PERMISSION_ALLOW_SAME_COMMAND_SESSION => ToolApprovalDecision::AllowSameCommandSession,
         PERMISSION_ALLOW_RISK_LEVEL_SESSION => ToolApprovalDecision::AllowRiskLevelSession,
+        PERMISSION_ALWAYS_ALLOW_SAME_COMMAND => ToolApprovalDecision::AlwaysAllowSameCommand,
         _ => ToolApprovalDecision::Deny,
     }
 }

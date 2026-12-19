@@ -1190,7 +1190,8 @@ impl TuiApp {
                     return Ok(false);
                 }
                 KeyCode::Enter => {
-                    let decision = approval_option(self.approval_selected)
+                    let decision = self.pending_approval.as_ref()
+                        .and_then(|request| approval_option(request, self.approval_selected))
                         .map(|option| option.decision)
                         .unwrap_or(ToolApprovalDecision::Deny);
                     self.decide_pending_approval(decision).await;
@@ -1233,6 +1234,11 @@ impl TuiApp {
                 }
                 KeyCode::Char('p') | KeyCode::Char('P') => {
                     self.decide_pending_approval(ToolApprovalDecision::AllowSameCommandSession)
+                        .await;
+                    return Ok(false);
+                }
+                KeyCode::Char('a') | KeyCode::Char('A') | KeyCode::Char('5') => {
+                    self.decide_pending_approval(ToolApprovalDecision::AlwaysAllowSameCommand)
                         .await;
                     return Ok(false);
                 }
@@ -2202,7 +2208,7 @@ impl TuiApp {
             }
             BotEvent::ApprovalUpdated(request) => {
                 self.pending_approval = Some(request.clone());
-                self.approval_selected = self.approval_selected.min(approval_options_len() - 1);
+                self.approval_selected = self.approval_selected.min(approval_options_len(&request) - 1);
                 self.approval_state = "reviewed";
                 self.upsert_approval_cell(approval_cell(
                     &request,
@@ -3007,6 +3013,10 @@ impl TuiApp {
         let Some(request) = self.pending_approval.take() else {
             return;
         };
+        if !request.supports_decision(decision) {
+            self.pending_approval = Some(request);
+            return;
+        }
         let decided = self
             .channel
             .decide_approval(&request.id, decision)
@@ -3047,7 +3057,7 @@ impl TuiApp {
     }
 
     fn move_approval_selection(&mut self, direction: isize) {
-        let len = approval_options_len();
+        let len = self.pending_approval.as_ref().map_or(0, approval_options_len);
         if len == 0 {
             return;
         }

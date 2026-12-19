@@ -102,6 +102,7 @@ pub(super) async fn process_feishu_card_action(
             ToolApprovalDecision::AllowOnce => "allow_once",
             ToolApprovalDecision::AllowSameCommandSession => "allow_same_command_session",
             ToolApprovalDecision::AllowRiskLevelSession => "allow_risk_level_session",
+        ToolApprovalDecision::AlwaysAllowSameCommand => "always_allow_same_command",
         };
         if let Err(err) = gateway
             .update_card_raw(

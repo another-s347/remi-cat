@@ -1484,7 +1484,7 @@ pub(super) struct ApprovalOption {
     pub(super) decision: ToolApprovalDecision,
 }
 
-pub(super) fn approval_options() -> [ApprovalOption; 4] {
+pub(super) fn approval_options() -> [ApprovalOption; 5] {
     [
         ApprovalOption {
             label: "Yes, proceed",
@@ -1506,15 +1506,20 @@ pub(super) fn approval_options() -> [ApprovalOption; 4] {
             key: "esc",
             decision: ToolApprovalDecision::Deny,
         },
+        ApprovalOption {
+            label: "Always allow this exact command (saved for this session)",
+            key: "a",
+            decision: ToolApprovalDecision::AlwaysAllowSameCommand,
+        },
     ]
 }
 
-pub(super) fn approval_options_len() -> usize {
-    approval_options().len()
+pub(super) fn approval_options_len(request: &bot_core::ToolApprovalRequest) -> usize {
+    approval_options().into_iter().filter(|option| request.supports_decision(option.decision)).count()
 }
 
-pub(super) fn approval_option(index: usize) -> Option<ApprovalOption> {
-    approval_options().get(index).copied()
+pub(super) fn approval_option(request: &bot_core::ToolApprovalRequest, index: usize) -> Option<ApprovalOption> {
+    approval_options().into_iter().filter(|option| request.supports_decision(option.decision)).nth(index)
 }
 
 pub(super) fn approval_cell(
@@ -1575,11 +1580,13 @@ pub(super) fn approval_cell(
         ));
     }
     lines.push(String::new());
-    for (index, option) in approval_options().iter().enumerate() {
+    for (index, (shortcut, option)) in approval_options().into_iter().enumerate()
+        .filter(|(_, option)| request.supports_decision(option.decision)).enumerate()
+    {
         let marker = if index == selected { "›" } else { " " };
         lines.push(format!(
             "{marker} {}. {} ({})",
-            index + 1,
+            shortcut + 1,
             option.label,
             option.key
         ));

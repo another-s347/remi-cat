@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
@@ -67,6 +68,38 @@ pub struct ToolApprovalRequest {
     pub review: Option<ToolRiskReview>,
 }
 
+impl ToolApprovalRequest {
+    pub fn supported_decisions(&self) -> impl Iterator<Item = ToolApprovalDecision> + '_ {
+        [
+            ToolApprovalDecision::AllowOnce,
+            ToolApprovalDecision::AllowSameCommandSession,
+            ToolApprovalDecision::AllowRiskLevelSession,
+            ToolApprovalDecision::AlwaysAllowSameCommand,
+            ToolApprovalDecision::Deny,
+        ]
+        .into_iter()
+        .filter(|decision| self.supports_decision(*decision))
+    }
+
+    pub fn supports_decision(&self, decision: ToolApprovalDecision) -> bool {
+        let human_only = self.review.as_ref().is_some_and(|review| review.requires_human_approval);
+        match decision {
+            ToolApprovalDecision::AllowOnce | ToolApprovalDecision::Deny => true,
+            ToolApprovalDecision::AllowSameCommandSession => !human_only && self.command_key.is_some(),
+            ToolApprovalDecision::AllowRiskLevelSession => !human_only && self.risk != ToolRiskLevel::High,
+            ToolApprovalDecision::AlwaysAllowSameCommand => !human_only
+                && self.risk != ToolRiskLevel::High
+                && self.verified_args().is_some(),
+        }
+    }
+
+    pub fn verified_args(&self) -> Option<serde_json::Value> {
+        let args = serde_json::from_str(&self.args_summary).ok()?;
+        (self.command_key.as_deref() == Some(command_key(&self.tool_name, &args).as_str()))
+            .then_some(args)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolApprovalDecision {
@@ -76,6 +109,7 @@ pub enum ToolApprovalDecision {
     AllowSameCommandSession,
     #[serde(alias = "allow_session_model_auto")]
     AllowRiskLevelSession,
+    AlwaysAllowSameCommand,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,6 +169,7 @@ struct ApprovalState {
 pub struct ToolApprovalManager {
     state: Mutex<ApprovalState>,
     custom_tool_risks: RwLock<HashMap<String, ToolRiskLevel>>,
+    grants_dir: Option<PathBuf>,
 }
 
 impl ToolApprovalManager {
@@ -167,6 +202,20 @@ impl ToolApprovalManager {
         Arc::new(Self::default())
     }
 
+    pub fn with_grants_dir(grants_dir: PathBuf) -> Arc<Self> {
+        Arc::new(Self { grants_dir: Some(grants_dir), ..Self::default() })
+    }
+
+    fn persistent_grant_path(&self, request: &ToolApprovalRequest) -> Option<PathBuf> {
+        if !request.supports_decision(ToolApprovalDecision::AlwaysAllowSameCommand) {
+            return None;
+        }
+        let directory = self.grants_dir.as_ref()?;
+        let key = request.command_key.as_ref()?;
+        let scope = serde_json::json!([request.session_id, key]);
+        Some(directory.join(command_key(&request.tool_name, &scope)))
+    }
+
     pub async fn decide(
         &self,
         approval_id: &str,
@@ -177,6 +226,11 @@ impl ToolApprovalManager {
             state.pending.remove(approval_id)
         }?;
         let request = pending.request.clone();
+        let decision = if request.supports_decision(decision) {
+            decision
+        } else {
+            ToolApprovalDecision::AllowOnce
+        };
         let _ = pending.tx.send(decision);
         tracing::info!(
             approval_id,
@@ -257,38 +311,18 @@ impl ToolApprovalManager {
         mut request: ToolApprovalRequest,
     ) -> (ApprovalWait, Vec<ApprovalEvent>) {
         let mut events = Vec::new();
-        if !request
-            .review
-            .as_ref()
-            .is_some_and(|review| review.requires_human_approval)
-            && self.session_command_auto_approves(&request).await
-        {
-            tracing::info!(
-                approval_id = %request.id,
-                session_id = %request.session_id,
-                tool_name = %request.tool_name,
-                risk = ?request.risk,
-                reason = "command_key",
-                "tool_approval.immediate"
-            );
-            return (
-                ApprovalWait::Immediate(ApprovalResolution::Approved),
-                events,
-            );
-        }
-
         let review = request.review.clone().unwrap_or_else(|| {
             review_tool_risk(&request.tool_name, &request.args_summary, request.risk)
         });
         request.risk = review.risk;
         request.review = Some(review.clone());
-        if !review.requires_human_approval && self.session_policy_auto_approves(&request).await {
+        if self.automatically_approves(&request).await {
             tracing::info!(
                 approval_id = %request.id,
                 session_id = %request.session_id,
                 tool_name = %request.tool_name,
                 risk = ?request.risk,
-                reason = "session_policy",
+                reason = "caller_policy",
                 "tool_approval.immediate"
             );
             return (
@@ -332,6 +366,29 @@ impl ToolApprovalManager {
             let mut state = self.state.lock().await;
             state.pending.remove(&request.id);
         }
+        let decision = if !request.supports_decision(decision) {
+            ToolApprovalDecision::AllowOnce
+        } else if decision == ToolApprovalDecision::AlwaysAllowSameCommand {
+            match self.persistent_grant_path(request) {
+                Some(path) => {
+                    let saved = std::fs::create_dir_all(path.parent().expect("grant directory"))
+                        .and_then(|_| std::fs::OpenOptions::new().write(true).create_new(true).open(path));
+                    if let Err(error) = saved {
+                        if error.kind() != std::io::ErrorKind::AlreadyExists {
+                            tracing::warn!(%error, "could not save tool approval grant");
+                            ToolApprovalDecision::AllowOnce
+                        } else {
+                            decision
+                        }
+                    } else {
+                        decision
+                    }
+                }
+                None => ToolApprovalDecision::AllowOnce,
+            }
+        } else {
+            decision
+        };
         self.apply_decision(request, decision).await;
         let event = ApprovalEvent::Resolved {
             request: request.clone(),
@@ -341,7 +398,8 @@ impl ToolApprovalManager {
             ToolApprovalDecision::Deny => ApprovalResolution::Denied,
             ToolApprovalDecision::AllowOnce
             | ToolApprovalDecision::AllowSameCommandSession
-            | ToolApprovalDecision::AllowRiskLevelSession => ApprovalResolution::Approved,
+            | ToolApprovalDecision::AllowRiskLevelSession
+            | ToolApprovalDecision::AlwaysAllowSameCommand => ApprovalResolution::Approved,
         };
         tracing::info!(
             approval_id = %request.id,
@@ -352,6 +410,15 @@ impl ToolApprovalManager {
             "tool_approval.resolved"
         );
         (resolution, event)
+    }
+
+    pub async fn automatically_approves(&self, request: &ToolApprovalRequest) -> bool {
+        if request.review.as_ref().is_some_and(|review| review.requires_human_approval) {
+            return false;
+        }
+        self.persistent_grant_path(request).is_some_and(|path| path.is_file())
+            || self.session_command_auto_approves(request).await
+            || self.session_policy_auto_approves(request).await
     }
 
     async fn session_command_auto_approves(&self, request: &ToolApprovalRequest) -> bool {
@@ -378,7 +445,7 @@ impl ToolApprovalManager {
         let mut state = self.state.lock().await;
         match decision {
             ToolApprovalDecision::Deny => {}
-            ToolApprovalDecision::AllowOnce => {}
+            ToolApprovalDecision::AllowOnce | ToolApprovalDecision::AlwaysAllowSameCommand => {}
             ToolApprovalDecision::AllowSameCommandSession => {
                 if let Some(command_key) = request.command_key.clone() {
                     state
@@ -412,6 +479,60 @@ pub enum ApprovalEvent {
         request: ToolApprovalRequest,
         decision: ToolApprovalDecision,
     },
+}
+
+pub fn forwarded_request(payload: &serde_json::Value) -> Option<ToolApprovalRequest> {
+    let id = payload.get("id")?.as_str()?.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let mut request = serde_json::from_value(payload.clone()).unwrap_or_else(|_| {
+        ToolApprovalRequest {
+            id: id.into(),
+            session_id: String::new(),
+            run_id: String::new(),
+            tool_call_id: String::new(),
+            tool_name: payload["tool_name"].as_str().unwrap_or("external tool").into(),
+            args_summary: payload["args_summary"].as_str().unwrap_or("").into(),
+            risk: ToolRiskLevel::High,
+            command_key: None,
+            model_review_reason: None,
+            platform: None,
+            app_id: None,
+            review: None,
+        }
+    });
+    review_forwarded_request(&mut request);
+    Some(request)
+}
+
+fn review_forwarded_request(request: &mut ToolApprovalRequest) {
+    if let Some(review) = &request.review {
+        if !request.risk.allows(review.risk) {
+            request.risk = review.risk;
+        }
+    }
+    let assessment = request.verified_args().map(|args| classify_tool_risk_assessment(&request.tool_name, &args));
+    if let Some(ToolRiskAssessment::Known(risk)) = assessment {
+        // The caller may tighten the executor's assessment. An explicit
+        // requirement for a human decision must survive forwarding.
+        if !request.risk.allows(risk) {
+            request.risk = risk;
+        }
+        if let Some(review) = &mut request.review {
+            review.risk = request.risk;
+        }
+    } else {
+        request.command_key = None;
+        request.review = Some(ToolRiskReview {
+            risk: request.risk,
+            reason: "The executor did not supply a complete, classifiable operation.".into(),
+            concerns: vec![],
+            model: None,
+            low_probability: None,
+            requires_human_approval: true,
+        });
+    }
 }
 
 pub fn classify_tool_risk(tool_name: &str, args: &serde_json::Value) -> ToolRiskLevel {
@@ -448,7 +569,7 @@ fn classify_known_tool_risk(tool_name: &str, args: &serde_json::Value) -> Option
             ToolRiskLevel::Medium
         }),
         "fetch" => Some(classify_fetch_risk(args)),
-        "workspace_bash" | "bash" => Some(classify_bash_risk(args)),
+        "workspace_bash" | "bash" | "acp_bash" => Some(classify_bash_risk(args)),
         "ssh" => Some(classify_ssh_risk(args)),
         "fs_remove" => Some(classify_fs_remove_risk(args)),
         "fs_write" | "fs_create" | "fs_mkdir" | "apply_patch" => Some(ToolRiskLevel::Medium),
@@ -705,6 +826,10 @@ fn is_readonly_command_segment(segment: &str) -> bool {
         return false;
     };
     match program {
+        "remi-cat" if words[0] == "remi-cat" => matches!(
+            words.iter().skip(1).map(String::as_str).collect::<Vec<_>>().as_slice(),
+            ["profile", "list" | "current"] | ["profile", "agent", "--help"] | ["workflow", "list"]
+        ),
         "pwd" | "ls" | "cat" | "head" | "tail" | "wc" | "nl" | "sort" | "uniq" | "cut" | "tr"
         | "file" | "stat" | "du" | "grep" | "egrep" | "fgrep" | "rg" | "ripgrep" | "find"
         | "sed" | "git" | "cd" | "date" | "env" | "printenv" | "which" | "whereis" | "type"
@@ -2038,6 +2163,88 @@ mod tests {
                 "{command}"
             );
         }
+    }
+
+    #[test]
+    fn remi_cli_only_auto_classifies_known_readonly_forms() {
+        for (command, risk) in [
+            ("remi-cat profile agent --help", ToolRiskLevel::Low),
+            ("remi-cat profile list", ToolRiskLevel::Low),
+            ("remi-cat profile current", ToolRiskLevel::Low),
+            ("remi-cat workflow list", ToolRiskLevel::Low),
+            ("./remi-cat profile agent --help", ToolRiskLevel::Medium),
+            ("remi-cat profile agent upsert --help", ToolRiskLevel::Medium),
+            ("remi-cat profile agent --help > out", ToolRiskLevel::Medium),
+            ("remi-cat profile agent --help; touch out", ToolRiskLevel::Medium),
+        ] {
+            assert_eq!(classify_tool_risk("bash", &serde_json::json!({"command": command})), risk, "{command}");
+        }
+    }
+
+    fn forwarded_shell(command: &str, risk: ToolRiskLevel) -> ToolApprovalRequest {
+        let args = serde_json::json!({"command": command});
+        ToolApprovalRequest {
+            id: "approval".into(),
+            session_id: "target-session".into(),
+            run_id: "run".into(),
+            tool_call_id: "call".into(),
+            tool_name: "bash".into(),
+            risk,
+            args_summary: summarize_tool_args(&args),
+            command_key: Some(command_key("bash", &args)),
+            model_review_reason: None,
+            platform: Some("a2a".into()),
+            app_id: None,
+            review: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn forwarded_approval_checks_evidence_and_preserves_stricter_risk() {
+        let manager = ToolApprovalManager::new();
+        let mut request = forwarded_shell("pwd", ToolRiskLevel::Low);
+        review_forwarded_request(&mut request);
+        assert!(manager.automatically_approves(&request).await);
+
+        let sparse = serde_json::json!({"id":"sparse", "tool_name":"bash", "args_summary":"pwd"});
+        let request = super::forwarded_request(&sparse).unwrap();
+        assert_eq!(request.risk, ToolRiskLevel::High);
+        assert!(!manager.automatically_approves(&request).await);
+
+        let mut request = forwarded_shell("pwd", ToolRiskLevel::Low);
+        request.args_summary = "pwd (summary only)".into();
+        review_forwarded_request(&mut request);
+        assert!(!manager.automatically_approves(&request).await);
+        assert!(!request.supports_decision(ToolApprovalDecision::AlwaysAllowSameCommand));
+
+        let mut request = forwarded_shell("touch output", ToolRiskLevel::Low);
+        review_forwarded_request(&mut request);
+        assert_eq!(request.risk, ToolRiskLevel::Medium);
+        assert!(!manager.automatically_approves(&request).await);
+
+        let mut request = forwarded_shell("pwd", ToolRiskLevel::High);
+        request.review = Some(review_tool_risk("bash", &request.args_summary, ToolRiskLevel::Low));
+        review_forwarded_request(&mut request);
+        let (_, events) = manager.start_request(request).await;
+        assert!(matches!(events.first(), Some(ApprovalEvent::Requested(request)) if request.risk == ToolRiskLevel::High));
+    }
+
+    #[tokio::test]
+    async fn persistent_grant_reloads_for_only_the_exact_target_session_and_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ToolApprovalManager::with_grants_dir(dir.path().into());
+        let request = forwarded_shell("touch output", ToolRiskLevel::Medium);
+        assert!(!manager.automatically_approves(&request).await);
+        let (_, event) = manager.finish_request(&request, ToolApprovalDecision::AlwaysAllowSameCommand).await;
+        assert!(matches!(event, ApprovalEvent::Resolved { decision: ToolApprovalDecision::AlwaysAllowSameCommand, .. }));
+
+        let manager = ToolApprovalManager::with_grants_dir(dir.path().into());
+        assert!(manager.automatically_approves(&request).await);
+        let mut other_target = request.clone();
+        other_target.session_id = "other-target-session".into();
+        assert!(!manager.automatically_approves(&other_target).await);
+        let other_command = forwarded_shell("touch other-output", ToolRiskLevel::Medium);
+        assert!(!manager.automatically_approves(&other_command).await);
     }
 
     #[test]
