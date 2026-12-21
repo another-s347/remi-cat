@@ -3875,16 +3875,30 @@ mod tests {
             responses: Arc::new(StdMutex::new(VecDeque::from([
                 application_e2e_sse_tool_call(),
                 format!("data: {}\n\ndata: [DONE]\n\n", serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"guarded-call","type":"function","function":{"name":"test_guarded","arguments":"{}"}}]},"finish_reason":null}]})),
+                serde_json::json!({"choices":[{"message":{"content":r#"{"risk":"risky","decision":"deny","reason":"Requires confirmation","concerns":[]}"#}}]}).to_string(),
                 application_e2e_sse_text("MEMORY_A2A_CHILD_OK"),
                 application_e2e_sse_text("MEMORY_A2A_E2E_OK"),
             ]))),
             requests: Arc::clone(&requests),
         };
+        // The worker is a separate A2A session. Wait for its registration
+        // before selecting strict approval on the session that runs the tool.
+        let worker_ready = Arc::new(tokio::sync::Notify::new());
+        let worker_resume = Arc::new(tokio::sync::Notify::new());
+        let ready = worker_ready.clone();
+        let resume = worker_resume.clone();
         let server = tokio::spawn(async move {
             axum::serve(
                 listener,
                 axum::Router::new()
-                    .route("/v1/chat/completions", post(application_e2e_model_response))
+                    .route("/v1/chat/completions", post(move |state: axum::extract::State<ApplicationE2eModel>, body: axum::body::Bytes| async move {
+                        let worker = state.requests.lock().unwrap().len() == 1;
+                        if worker {
+                            ready.notify_one();
+                            resume.notified().await;
+                        }
+                        application_e2e_model_response(state, body).await
+                    }))
                     .with_state(state),
             )
             .await
@@ -3971,6 +3985,13 @@ mod tests {
         let channel = application.handle().channel(ChannelConfig::new("tui"));
         let session = channel.resolve_session("approval-round-trip").await.unwrap();
         let mut run = channel.run(RunRequest::text(session.id, "Ask worker to run the guarded tool.")).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), worker_ready.notified())
+            .await.unwrap();
+        let worker_session = channel.sessions().await.unwrap().into_iter()
+            .find(|session| session.channel_binding.platform == "a2a")
+            .expect("A2A worker session");
+        channel.preprocess_command(&worker_session.id, "/permissions strict").await.unwrap();
+        worker_resume.notify_one();
         let request = loop {
             match tokio::time::timeout(std::time::Duration::from_secs(5), run.recv()).await.unwrap().unwrap() {
                 ApplicationEvent::Cat(bot_core::CatEvent::ToolApprovalRequested(request))
@@ -4001,7 +4022,7 @@ mod tests {
         }
         assert_eq!(executions.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(text.contains("MEMORY_A2A_E2E_OK"), "{text}");
-        assert_eq!(requests.lock().unwrap().len(), 4);
+        assert_eq!(requests.lock().unwrap().len(), 5);
         application.shutdown().await.unwrap();
         server.abort();
     }
