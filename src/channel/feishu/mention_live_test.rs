@@ -87,25 +87,25 @@ async fn run_live_mention() -> anyhow::Result<()> {
         root.join("history.json"),
         serde_json::to_vec_pretty(&runtime.bot.thread_history(&session_id).await)?,
     )?;
-    // Force invalid model output through the same renderer and verify the
-    // platform receives only the rejection, without a fabricated mention.
-    let blocked_protocol = FeishuOutputProtocol {
+    // Preserve unsupported mention syntax as text without fabricating a mention.
+    let literal_protocol = FeishuOutputProtocol {
         context: OutputProtocolContext::new("feishu", &channel_id, "group", "a0"),
         platform_user_ids: HashMap::new(),
         workspace: root.clone(),
     };
-    let blocked = blocked_protocol.render(&format!("@{sender_id} invalid mention"));
-    anyhow::ensure!(blocked.contains("已拦截") && !blocked.contains('@'));
-    let blocked_id = gateway
+    let source = format!("@{sender_id} unsupported mention");
+    let literal = literal_protocol.render(&source);
+    anyhow::ensure!(literal == source);
+    let literal_id = gateway
         .reply_final_text(
             &request_id,
-            &format!("{marker}_BLOCKED {blocked}"),
-            &format!("{marker}-blocked"),
+            &format!("{marker}_LITERAL {literal}"),
+            &format!("{marker}-literal"),
         )
         .await?;
     std::fs::write(
-        root.join("blocked.json"),
-        serde_json::to_vec(&serde_json::json!({"message_id":blocked_id}))?,
+        root.join("literal.json"),
+        serde_json::to_vec(&serde_json::json!({"message_id":literal_id}))?,
     )?;
     let fallback = im_feishu::client::card_mentions_for_text(&format!(
         "<at id={sender_id}></at> {marker}_TEXT_FALLBACK"

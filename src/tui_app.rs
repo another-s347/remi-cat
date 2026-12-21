@@ -1191,7 +1191,7 @@ impl TuiApp {
                 }
                 KeyCode::Enter => {
                     let decision = self.pending_approval.as_ref()
-                        .and_then(|request| approval_option(request, self.approval_selected))
+                        .and_then(|request| approval_options(request).nth(self.approval_selected))
                         .map(|option| option.decision)
                         .unwrap_or(ToolApprovalDecision::Deny);
                     self.decide_pending_approval(decision).await;
@@ -2170,7 +2170,7 @@ impl TuiApp {
             }
             BotEvent::ApprovalUpdated(request) => {
                 self.pending_approval = Some(request.clone());
-                self.approval_selected = self.approval_selected.min(approval_options_len(&request) - 1);
+                self.approval_selected = self.approval_selected.min(approval_options(&request).count().saturating_sub(1));
                 self.approval_state = "reviewed";
                 self.upsert_approval_cell(approval_cell(
                     &request,
@@ -3019,7 +3019,7 @@ impl TuiApp {
     }
 
     fn move_approval_selection(&mut self, direction: isize) {
-        let len = self.pending_approval.as_ref().map_or(0, approval_options_len);
+        let len = self.pending_approval.as_ref().map_or(0, |request| approval_options(request).count());
         if len == 0 {
             return;
         }

@@ -10411,9 +10411,7 @@ You are Remi.
         assert!(
             system_messages
                 .iter()
-                .any(|content| content.contains("builtin")
-                    && content.contains("remi")
-                    && content.contains("skill__get")),
+                .any(|content| content.contains("manage_yourself") && content.contains("remi")),
             "request should direct self-management to the builtin skill: {system_messages:#?}"
         );
         let pinned_prompt = messages
@@ -10424,6 +10422,10 @@ You are Remi.
             .filter_map(|message| message.get("content").and_then(serde_json::Value::as_str))
             .find(|content| content.contains("## Pinned Skills"))
             .expect("request should contain pinned skill system prompt");
+        assert!(
+            pinned_prompt.contains("`remi` - Builtin") && pinned_prompt.contains("skill__get"),
+            "expected the builtin remi skill and its loading tool: {pinned_prompt}"
+        );
         assert!(pinned_prompt.contains("always-handy"), "{pinned_prompt}");
         assert!(
             pinned_prompt.contains("Pinned discovery description"),

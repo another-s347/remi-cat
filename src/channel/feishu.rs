@@ -723,27 +723,10 @@ struct FeishuOutputParticipant {
 }
 
 impl FeishuOutputProtocol {
-    fn rejects_mentions(&self, text: &str) -> bool {
-        mentions::has_plain_mentions(text)
-            || parse_output(text, &self.context)
-                .diagnostics
-                .iter()
-                .any(|diagnostic| {
-                    matches!(
-                        diagnostic.code,
-                        "invalid_mention_syntax"
-                            | "unknown_entity"
-                            | "mention_not_available"
-                            | "broadcast_not_available"
-                    )
-                })
-    }
-
     fn render(&self, text: &str) -> String {
-        if self.rejects_mentions(text) {
-            return "回复包含不允许的人员提及，已拦截。请使用有效的结构化提及后重试。".into();
-        }
-        parse_output(text, &self.context).render_mentions(
+        // Only valid structured mentions are nodes; other text passes through.
+        let safe = mentions::inert_mentions(text);
+        parse_output(&safe, &self.context).render_mentions(
             |reference, kind, label| match kind {
                 OutputEntityKind::User => self
                     .platform_user_ids
@@ -762,10 +745,6 @@ impl FeishuOutputProtocol {
         text: &str,
         gateway: Option<&FeishuGateway>,
     ) -> String {
-        // Reject invalid mentions before uploading resources or delivering attachments.
-        if self.rejects_mentions(text) {
-            return self.render(text);
-        }
         let document = parse_feishu_image_output(text, &self.context);
         let mut rendered = text.to_string();
         for node in document.nodes.iter().rev() {
@@ -2135,17 +2114,22 @@ mod tests {
             protocol.render("@[Alice](remi-mention:u0) @[所有人](remi-mention:all)"),
             "<at id=ou_alice></at> <at id=all></at>"
         );
-        for invalid in [
-            "@Alice",
+        assert_eq!(
+            protocol.render("<at id=all></at> <AT\tuser_id=ou_x></AT> @[Alice](remi-mention:u0)"),
+            "&lt;at id=all></at> &lt;AT\tuser_id=ou_x></AT> <at id=ou_alice></at>"
+        );
+        for source in [
+            "请 @Alice 查收。",
             "@Unknown",
             "@[Unknown](remi-mention:ou_unknown)",
-            "@[Alice](remi-mention:u0) plain @Alice",
+            "[Alice](remi-mention:u0)",
         ] {
-            let blocked = protocol.render(invalid);
-            assert!(blocked.contains("已拦截"));
-            assert!(!blocked.contains("<at"));
-            assert!(!blocked.contains('@'));
+            assert_eq!(protocol.render(source), source);
         }
+        assert_eq!(
+            protocol.render("@[Alice](remi-mention:u0) plain @Alice"),
+            "<at id=ou_alice></at> plain @Alice"
+        );
     }
 
     #[test]
@@ -2157,7 +2141,7 @@ mod tests {
             workspace: PathBuf::from("/workspace"),
         };
         let source = "@[所有人](remi-mention:all)";
-        assert!(protocol.render(source).contains("已拦截"));
+        assert_eq!(protocol.render(source), source);
     }
 
     #[test]
