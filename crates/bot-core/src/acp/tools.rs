@@ -129,6 +129,7 @@ impl Tool for AcpChatTool {
         let backend = Arc::clone(&self.backend);
         let approval_manager = Arc::clone(&self.approval_manager);
         let reviewer = self.reviewer.clone();
+        let review_metadata = crate::approval::current_review_metadata();
         let tool_name = self.name.clone();
         let ctx = ctx.clone();
         async move {
@@ -224,6 +225,7 @@ impl Tool for AcpChatTool {
                                     request,
                                     &approval_manager,
                                     reviewer.as_deref(),
+                                    review_metadata.as_ref(),
                                     decision_tx.clone(),
                                     &ctx,
                                     &sub_thread_id,
@@ -462,6 +464,7 @@ async fn begin_acp_approval_request(
     request: ToolApprovalRequest,
     approval_manager: &Arc<ToolApprovalManager>,
     reviewer: Option<&ModelApprovalReviewer>,
+    metadata: Option<&serde_json::Value>,
     decision_tx: Option<tokio::sync::mpsc::UnboundedSender<AcpApprovalDecision>>,
     ctx: &ToolContext,
     sub_thread_id: &ThreadId,
@@ -488,10 +491,14 @@ async fn begin_acp_approval_request(
     if request.tool_name == "acp_bash" {
         let args = request.verified_args().unwrap_or_default();
         approval_manager
-            .review_shell(&mut request, &args, ctx.metadata().as_ref(), reviewer)
+            .review_shell(&mut request, &args, metadata, reviewer)
             .await;
     }
-    let (wait, events) = approval_manager.start_reviewed_request(request.clone(), reviewer, ctx.metadata().as_ref()).await;
+    if request.tool_name != "acp_bash" {
+        // A title alone cannot establish the operation or its scope.
+        request.review = Some(crate::approval::review_failure("ACP 未提供可核实的完整操作参数。"));
+    }
+    let (wait, events) = approval_manager.start_reviewed_request(request.clone()).await;
     let mut current_request = request;
     for event in events {
         match event {
@@ -547,6 +554,7 @@ async fn finish_acp_approval_request(
     let wait = wait?;
     let mut outputs = Vec::new();
 
+    let automatic = matches!(wait, ApprovalWait::Immediate(_));
     let decision = match wait {
         ApprovalWait::Immediate(ApprovalResolution::Approved) => {
             ToolApprovalDecision::AllowOnce
@@ -557,17 +565,20 @@ async fn finish_acp_approval_request(
             .await?,
     };
 
-    let (_, event) = approval_manager
-        .finish_request(&current_request, decision)
-        .await;
-    if let ApprovalEvent::Resolved { request, decision } = event {
-        current_request = request.clone();
-        outputs.push(crate::tool_approval_resolved_marker(
-            sub_thread_id,
-            sub_run_id,
-            &request,
-            decision,
-        ));
+    if automatic {
+        if decision == ToolApprovalDecision::Deny {
+            if let Some(review) = &current_request.review {
+                outputs.push(ToolOutput::text(review.refusal()));
+            }
+        }
+    } else {
+        let (_, event) = approval_manager.finish_request(&current_request, decision).await;
+        if let ApprovalEvent::Resolved { request, decision } = event {
+            current_request = request.clone();
+            outputs.push(crate::tool_approval_resolved_marker(
+                sub_thread_id, sub_run_id, &request, decision,
+            ));
+        }
     }
 
     if let Some(tx) = decision_tx {
@@ -816,12 +827,14 @@ mod tests {
             review: None,
         };
 
+        manager.set_session_policy("strict", crate::approval::ApprovalSessionPolicy::Strict).await;
         let mut approval = begin_acp_approval_request(
             request,
             &manager,
             None,
+            None,
             Some(decision_tx.clone()),
-            &tool_context(Some(serde_json::json!({"platform": "desktop"}))),
+            &tool_context(Some(serde_json::json!({"platform": "desktop","thread_id":"strict"}))),
             &sub_thread_id,
             &sub_run_id,
             Some("Codex ACP".into()),

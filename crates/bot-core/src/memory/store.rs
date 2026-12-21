@@ -34,6 +34,7 @@ use uuid::Uuid;
 use crate::token_usage::estimate_memory_message_tokens;
 use crate::tool_pretty::{tool_success, PrettyToolCall};
 use crate::ContextCompactionEvent;
+use crate::runtime::turn_log;
 
 use super::compress::LlmCompressor;
 use super::tier::{make_preview, MemoryEntry, MemoryIndex};
@@ -91,6 +92,8 @@ pub struct ThreadHistoryMessage {
     pub forkable: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fork_block_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interruption: Option<String>,
 }
 
 const FORK_BACKGROUND_TASKS_KEY: &str = "fork_background_tasks";
@@ -161,7 +164,7 @@ fn thread_lock(key: String) -> Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
-fn is_background_completion(message: &Message) -> bool {
+pub(crate) fn is_background_completion(message: &Message) -> bool {
     matches!(message.role, Role::User)
         && (message.metadata.as_ref().is_some_and(|metadata| {
             metadata
@@ -245,6 +248,127 @@ impl MemoryStore {
 
     fn short_term_path(&self, thread_id: &str) -> PathBuf {
         self.thread_dir(thread_id).join("short_term.jsonl")
+    }
+
+    fn pending_turn_path(&self, thread_id: &str, input: &Message) -> PathBuf {
+        self.thread_dir(thread_id)
+            .join("pending")
+            .join(format!("{}.turn", sanitize_id(&input.id.0)))
+    }
+
+    pub(crate) fn begin_turn_log(&self, thread_id: &str, input: &Message) -> turn_log::TurnLog {
+        turn_log::TurnLog::start(&self.pending_turn_path(thread_id, input), input)
+    }
+
+    // Only retire the log after the corresponding ledger append has synced.
+    // A crash in between is harmless: recovery checks the durable input ID.
+    async fn retire_turn_log(&self, thread_id: &str, messages: &[Message]) {
+        if let Some(input) = messages.first().filter(|m| m.role == Role::User) {
+            let path = self.pending_turn_path(thread_id, input);
+            if let Err(error) = tokio::fs::remove_file(path).await {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(%error, "could not retire turn log");
+                }
+            }
+        }
+    }
+
+    async fn recover_turns(&self, thread_id: &str) -> Result<(), AgentError> {
+        let dir = self.thread_dir(thread_id).join("pending");
+        let mut entries = match tokio::fs::read_dir(&dir).await {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(AgentError::Io(e.to_string())),
+        };
+        let lock = thread_lock(self.token_cache_key(thread_id));
+        let _guard = lock.lock().await;
+        let io_error = |e: std::io::Error| AgentError::Io(e.to_string());
+        let mut paths = vec![];
+        while let Some(entry) = entries.next_entry().await.map_err(io_error)? {
+            let path = entry.path();
+            if path.extension().is_some_and(|ext| ext == "turn")
+                && entry.file_type().await.map_err(io_error)?.is_file()
+            {
+                paths.push(path);
+            }
+        }
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let ledger = self.short_term_path(thread_id);
+        let mut committed = None;
+        // Finish any interrupted ledger write before trying to parse the
+        // ledger for other turns.
+        paths.sort_by_cached_key(|p| {
+            (
+                !p.with_extension("commit").exists(),
+                p.metadata().and_then(|m| m.modified()).ok(),
+            )
+        });
+        for path in paths {
+            let Some(file) = turn_log::claim(&path).map_err(io_error)? else {
+                continue;
+            };
+            let intent = path.with_extension("commit");
+            if tokio::fs::try_exists(&intent).await.map_err(io_error)? {
+                let bytes = tokio::fs::read(&intent).await.map_err(io_error)?;
+                let header = bytes
+                    .get(..8)
+                    .ok_or_else(|| AgentError::other("invalid turn commit"))?;
+                let payload = &bytes[8..];
+                let first = payload
+                    .split(|byte| *byte == b'\n')
+                    .next()
+                    .unwrap_or_default();
+                let input: Message = serde_json::from_slice(first).map_err(|err| {
+                    AgentError::other(format!("invalid turn commit input: {err}"))
+                })?;
+                if input.role != Role::User
+                    || self.pending_turn_path(thread_id, &input) != path
+                    || !payload.ends_with(b"\n")
+                {
+                    return Err(AgentError::other("invalid turn commit boundary"));
+                }
+                finish_turn_append(
+                    &ledger,
+                    u64::from_le_bytes(header.try_into().unwrap()),
+                    payload,
+                )
+                .await?;
+                remove_thread_caches(&self.token_cache_key(thread_id));
+                tokio::fs::remove_file(intent).await.map_err(io_error)?;
+                tokio::fs::remove_file(path).await.map_err(io_error)?;
+                committed = None;
+                continue;
+            }
+            let (file, messages) = tokio::task::spawn_blocking(move || {
+                turn_log::replay(&file).map(|messages| (file, messages))
+            })
+            .await
+            .map_err(|e| AgentError::Io(e.to_string()))?
+            .map_err(io_error)?;
+            if let Some(input) = messages.first() {
+                if self.pending_turn_path(thread_id, input) != path {
+                    return Err(AgentError::other("turn log input ID mismatch"));
+                }
+                if committed.is_none() {
+                    committed = Some(
+                        Self::read_short_term_checked(&ledger)
+                            .await?
+                            .into_iter()
+                            .map(|m| m.id.0)
+                            .collect::<HashSet<_>>(),
+                    );
+                }
+                if committed.as_mut().unwrap().insert(input.id.0.clone()) {
+                    Self::append_short_term(&ledger, &messages).await?;
+                    remove_thread_caches(&self.token_cache_key(thread_id));
+                }
+            }
+            tokio::fs::remove_file(&path).await.map_err(io_error)?;
+            drop(file);
+        }
+        Ok(())
     }
 
     fn user_state_path(&self, thread_id: &str) -> PathBuf {
@@ -378,6 +502,28 @@ impl MemoryStore {
         let lines = super::blob::extract_blobs(&lines, &blobs_dir)
             .await
             .map_err(|e| AgentError::Io(e.to_string()))?;
+        if let (Some(dir), Some(input)) =
+            (path.parent(), msgs.first().filter(|m| m.role == Role::User))
+        {
+            let log = dir
+                .join("pending")
+                .join(format!("{}.turn", sanitize_id(&input.id.0)));
+            let io_error = |e: std::io::Error| AgentError::Io(e.to_string());
+            if tokio::fs::try_exists(&log).await.map_err(io_error)? {
+                let offset = match tokio::fs::metadata(path).await {
+                    Ok(meta) => meta.len(),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+                    Err(e) => return Err(io_error(e)),
+                };
+                let intent = log.with_extension("commit");
+                let mut bytes = offset.to_le_bytes().to_vec();
+                bytes.extend_from_slice(lines.as_bytes());
+                atomic_write(&intent, &bytes).await?;
+                finish_turn_append(path, offset, lines.as_bytes()).await?;
+                tokio::fs::remove_file(intent).await.map_err(io_error)?;
+                return Ok(());
+            }
+        }
         let mut file = tokio::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -539,6 +685,7 @@ impl MemoryStore {
         thread_id: &str,
         user_budget: u32,
     ) -> Result<MemoryContext, AgentError> {
+        self.recover_turns(thread_id).await?;
         self.migrate_legacy_raw_archives(thread_id).await?;
         // Attempt promotion first; ignore errors so a failing LLM call
         // does not block the main turn.
@@ -672,6 +819,9 @@ impl MemoryStore {
     }
 
     pub async fn thread_history(&self, thread_id: &str) -> Vec<ThreadHistoryMessage> {
+        if let Err(error) = self.recover_turns(thread_id).await {
+            tracing::error!(%thread_id, %error, "failed to recover interrupted turns");
+        }
         let mut tool_calls =
             std::collections::HashMap::<String, (String, serde_json::Value)>::new();
         let messages = Self::read_short_term(&self.short_term_path(thread_id)).await;
@@ -699,9 +849,15 @@ impl MemoryStore {
                             name,
                             args,
                             &text,
-                            tool_success(&text),
+                            message.metadata.as_ref()
+                                .and_then(|m| m.get("tool_success"))
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or_else(|| tool_success(&text)),
                             elapsed_ms.unwrap_or(0),
                         );
+                        if let Some(raw) = message.metadata.as_ref().and_then(|m| m.get("partial_arguments")) {
+                            pretty.request = raw.clone();
+                        }
                         if elapsed_ms.is_none() {
                             pretty.elapsed_ms = None;
                         }
@@ -763,6 +919,7 @@ impl MemoryStore {
                     pretty,
                     forkable: forkability[index].0,
                     fork_block_reason: forkability[index].1.clone(),
+                    interruption: metadata_string("interruption"),
                 }
             })
             .collect()
@@ -785,6 +942,7 @@ impl MemoryStore {
         source_thread_id: &str,
         target_thread_id: &str,
     ) -> Result<(), AgentError> {
+        self.recover_turns(source_thread_id).await?;
         let source = self.thread_dir(source_thread_id);
         let target = self.thread_dir(target_thread_id);
         if tokio::fs::metadata(&source).await.is_err() {
@@ -795,7 +953,7 @@ impl MemoryStore {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(AgentError::Io(err.to_string())),
         }
-        copy_dir_all(source, target).await
+        copy_dir_all(source, target, true).await
     }
 
     /// Copy one stable conversation prefix into a fresh thread. Derived
@@ -810,6 +968,7 @@ impl MemoryStore {
         if source_thread_id == target_thread_id {
             return Err(AgentError::other("cannot fork a thread onto itself"));
         }
+        self.recover_turns(source_thread_id).await?;
         let source_lock = thread_lock(self.token_cache_key(source_thread_id));
         let target_lock = thread_lock(self.token_cache_key(target_thread_id));
         let (_source_guard, _target_guard) = if source_thread_id <= target_thread_id {
@@ -840,7 +999,7 @@ impl MemoryStore {
             Err(err) => return Err(AgentError::Io(err.to_string())),
         }
         if tokio::fs::metadata(&source).await.is_ok() {
-            copy_dir_all(source, target.clone()).await?;
+            copy_dir_all(source, target.clone(), true).await?;
         }
         Self::write_short_term(&self.short_term_path(target_thread_id), &messages[..=index])
             .await?;
@@ -872,6 +1031,8 @@ impl MemoryStore {
         thread_id: &str,
         new_msgs: Vec<Message>,
     ) -> Result<(), AgentError> {
+        // External deliveries can append without first loading the context.
+        self.recover_turns(thread_id).await?;
         self.save_turn_with_compaction_events(thread_id, new_msgs, None)
             .await
     }
@@ -882,9 +1043,11 @@ impl MemoryStore {
         thread_id: &str,
         messages: Vec<Message>,
     ) -> Result<(), AgentError> {
+        self.recover_turns(thread_id).await?;
         let lock = thread_lock(self.token_cache_key(thread_id));
         let _guard = lock.lock().await;
         Self::append_short_term(&self.short_term_path(thread_id), &messages).await?;
+        self.retire_turn_log(thread_id, &messages).await;
         remove_thread_caches(&self.token_cache_key(thread_id));
         Ok(())
     }
@@ -910,6 +1073,7 @@ impl MemoryStore {
         let _guard = lock.lock().await;
         let short_path = self.short_term_path(thread_id);
         Self::append_short_term(&short_path, &new_msgs).await?;
+        self.retire_turn_log(thread_id, &new_msgs).await;
         remove_thread_caches(&self.token_cache_key(thread_id));
         Ok(())
     }
@@ -1265,6 +1429,7 @@ impl MemoryStore {
             self.mid_term_dir(thread_id),
             self.long_term_dir(thread_id),
             self.thread_dir(thread_id).join("blobs"),
+            self.thread_dir(thread_id).join("pending"),
         ] {
             match tokio::fs::remove_dir_all(&dir).await {
                 Ok(()) => {}
@@ -1620,7 +1785,7 @@ fn visible_ledger_messages(
     for message in ledger[..raw_start]
         .iter()
         .rev()
-        .filter(|m| m.role == Role::User)
+        .filter(|m| m.role == Role::User && !is_background_completion(m))
     {
         let tokens = crate::token_usage::estimate_content_tokens(&message.content);
         if used.saturating_add(tokens) > user_budget {
@@ -1763,6 +1928,16 @@ pub(crate) fn protocol_safe_history(messages: &[Message]) -> Vec<Message> {
     let mut i = 0;
     while i < messages.len() {
         let message = &messages[i];
+        if message.role == Role::Assistant
+            && message.tool_calls.is_none()
+            && message.metadata.as_ref().and_then(|m| m.get("interruption")).is_some()
+            && message.content.text_content().is_empty()
+        {
+            // Keep a reasoning-only interruption in the ledger, but don't
+            // send an empty assistant message to the next model request.
+            i += 1;
+            continue;
+        }
         if let Some(calls) = message
             .tool_calls
             .as_ref()
@@ -1828,6 +2003,39 @@ pub(crate) fn protocol_safe_history(messages: &[Message]) -> Vec<Message> {
         i += 1;
     }
     safe
+}
+
+// A final append can itself be interrupted. Only extend a verified prefix of
+// our exact serialized bytes. Never truncate or replace unrelated history.
+async fn finish_turn_append(path: &Path, offset: u64, bytes: &[u8]) -> Result<(), AgentError> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let io_error = |e: std::io::Error| AgentError::Io(e.to_string());
+    let mut file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(path)
+        .await
+        .map_err(io_error)?;
+    let size = file.metadata().await.map_err(io_error)?.len();
+    let existing = size
+        .checked_sub(offset)
+        .ok_or_else(|| AgentError::other("turn append offset outside ledger"))?;
+    let count = existing.min(bytes.len() as u64) as usize;
+    if count > 0 {
+        let mut prefix = vec![0; count];
+        file.seek(std::io::SeekFrom::Start(offset))
+            .await
+            .map_err(io_error)?;
+        file.read_exact(&mut prefix).await.map_err(io_error)?;
+        if prefix != bytes[..count] {
+            return Err(AgentError::other(
+                "pending turn conflicts with existing ledger",
+            ));
+        }
+    }
+    file.write_all(&bytes[count..]).await.map_err(io_error)?;
+    file.sync_all().await.map_err(io_error)
 }
 
 async fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), AgentError> {
@@ -2069,7 +2277,7 @@ async fn move_dir(src: &PathBuf, dst: &PathBuf) -> Result<(), AgentError> {
     if tokio::fs::rename(src, dst).await.is_ok() {
         return Ok(());
     }
-    copy_dir_all(src.clone(), dst.clone()).await?;
+    copy_dir_all(src.clone(), dst.clone(), false).await?;
     tokio::fs::remove_dir_all(src)
         .await
         .map_err(|e| AgentError::Io(e.to_string()))
@@ -2078,6 +2286,7 @@ async fn move_dir(src: &PathBuf, dst: &PathBuf) -> Result<(), AgentError> {
 fn copy_dir_all(
     src: PathBuf,
     dst: PathBuf,
+    skip_pending_turns: bool,
 ) -> futures::future::BoxFuture<'static, Result<(), AgentError>> {
     Box::pin(async move {
         tokio::fs::create_dir_all(&dst)
@@ -2091,6 +2300,10 @@ fn copy_dir_all(
             .await
             .map_err(|e| AgentError::Io(e.to_string()))?
         {
+            // A fork must never acquire an active writer's recovery log.
+            if skip_pending_turns && entry.file_name() == "pending" {
+                continue;
+            }
             let src_path = entry.path();
             let dst_path = dst.join(entry.file_name());
             let ft = entry
@@ -2098,7 +2311,7 @@ fn copy_dir_all(
                 .await
                 .map_err(|e| AgentError::Io(e.to_string()))?;
             if ft.is_dir() {
-                copy_dir_all(src_path, dst_path).await?;
+                copy_dir_all(src_path, dst_path, false).await?;
             } else {
                 tokio::fs::copy(&src_path, &dst_path)
                     .await
@@ -2126,7 +2339,6 @@ mod tests {
                 "gpt-4o-mini".to_string(),
                 128_000,
                 4096,
-                serde_json::Map::new(),
             ),
             short_term_tokens: 8192,
             auto_compress: false,
@@ -2258,6 +2470,204 @@ mod tests {
         assert!(restored.retained_user_inputs.is_empty());
         assert_eq!(restored.latest_summary.as_deref(), Some("summary"));
         assert_eq!(restored_store.thread_history(thread).await.len(), 20);
+    }
+
+    #[tokio::test]
+    async fn turn_log_survives_process_exit_and_recovers_once() {
+        use crate::{runtime::PartialTurnRecorder, CatEvent};
+        const CHILD: &str = "REMI_TEST_EXIT_MID_TURN";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let store = test_store(path.into());
+            let input = Message::user("check files");
+            let mut log = store.begin_turn_log("s", &input);
+            let mut partial = PartialTurnRecorder::new(vec![input]);
+            log.observe(&CatEvent::Text("partial ".into()), &mut partial);
+            log.observe(&CatEvent::Text("回复".into()), &mut partial);
+            log.observe(
+                &CatEvent::ToolCall {
+                    id: "c".into(),
+                    name: "bash".into(),
+                    args: json!({"command":"echo hello"}),
+                },
+                &mut partial,
+            );
+            log.observe(
+                &CatEvent::ToolDelta {
+                    id: "c".into(),
+                    name: "bash".into(),
+                    delta: "hello".into(),
+                },
+                &mut partial,
+            );
+            // No terminal event, no async cleanup and no Rust destructors.
+            std::process::exit(0);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "memory::store::tests::turn_log_survives_process_exit_and_recovers_once",
+            ])
+            .env(CHILD, dir.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let store = test_store(dir.path().to_owned());
+        let context = store.load_context("s").await.unwrap();
+        assert_eq!(context.short_term.len(), 3);
+        let rows = store.thread_history("s").await;
+        assert_eq!(rows[1].text, "partial 回复");
+        assert_eq!(rows[1].interruption.as_deref(), Some("disconnected"));
+        assert_eq!(rows[2].tool_call_id.as_deref(), Some("c"));
+        assert!(rows[2].text.contains("hello"));
+        assert_eq!(
+            test_store(dir.path().to_owned())
+                .thread_history("s")
+                .await
+                .len(),
+            3
+        );
+    }
+
+    #[tokio::test]
+    async fn turn_log_skips_active_writer_and_ignores_only_a_torn_tail() {
+        use crate::{runtime::PartialTurnRecorder, CatEvent};
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path().to_owned());
+        let input = Message::user("start");
+        let path = store.pending_turn_path("s", &input);
+        let mut log = store.begin_turn_log("s", &input);
+        let mut partial = PartialTurnRecorder::new(vec![input.clone()]);
+        log.observe(&CatEvent::Text("before".into()), &mut partial);
+        assert!(store.thread_history("s").await.is_empty());
+        let checkpoint = vec![input, Message::assistant("before"), Message::user("steer")];
+        log.observe(&CatEvent::History(checkpoint, json!({})), &mut partial);
+        log.observe(&CatEvent::Text("after".into()), &mut partial);
+        log.observe(&CatEvent::Cancelled, &mut partial);
+        drop(log);
+        let mut file = tokio::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .await
+            .unwrap();
+        file.write_all(&[b'{', b'"', 0xe5]).await.unwrap();
+        file.sync_all().await.unwrap();
+        drop(file);
+        let rows = store.thread_history("s").await;
+        assert_eq!(
+            rows.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(),
+            ["start", "before", "steer", "after"]
+        );
+        assert_eq!(rows[3].interruption.as_deref(), Some("cancelled"));
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn turn_log_does_not_resurrect_a_cleared_or_forked_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path().to_owned());
+        let input = Message::user("in flight");
+        let log = store.begin_turn_log("s", &input);
+        store.fork_thread("s", "fork").await.unwrap();
+        assert!(!store.pending_turn_path("fork", &input).exists());
+        drop(log);
+        store.clear_thread("s").await.unwrap();
+        assert!(store.thread_history("s").await.is_empty());
+        assert!(store.thread_history("fork").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn turn_log_never_overwrites_conflicting_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path().to_owned());
+        let input = Message::user("pending");
+        let path = store.pending_turn_path("s", &input);
+        drop(store.begin_turn_log("s", &input));
+        let mut bytes = 0u64.to_le_bytes().to_vec();
+        bytes.extend_from_slice(format!("{}\n", json!(input)).as_bytes());
+        tokio::fs::write(path.with_extension("commit"), bytes)
+            .await
+            .unwrap();
+        let original = format!("{}\n", json!(Message::user("other turn")));
+        tokio::fs::write(store.short_term_path("s"), &original)
+            .await
+            .unwrap();
+        assert!(store.load_context("s").await.is_err());
+        assert_eq!(
+            tokio::fs::read_to_string(store.short_term_path("s"))
+                .await
+                .unwrap(),
+            original
+        );
+        assert!(path.exists());
+    }
+
+    #[tokio::test]
+    async fn turn_log_repairs_partial_commit_without_replaying_completed_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path().to_owned());
+        for keep in [0, 1, 2] {
+            let thread = format!("commit-{keep}");
+            let input = Message::user("start");
+            let path = store.pending_turn_path(&thread, &input);
+            drop(store.begin_turn_log(&thread, &input));
+            let answer = Message::assistant("completed");
+            let lines = format!("{}\n{}\n", json!(input), json!(answer));
+            let mut bytes = 0u64.to_le_bytes().to_vec();
+            bytes.extend_from_slice(lines.as_bytes());
+            let size = [0, lines.len() - 5, lines.len()][keep];
+            tokio::fs::write(store.short_term_path(&thread), &lines.as_bytes()[..size])
+                .await
+                .unwrap();
+            tokio::fs::write(path.with_extension("commit"), bytes)
+                .await
+                .unwrap();
+            for _ in 0..2 {
+                let rows = store.thread_history(&thread).await;
+                assert_eq!(rows.len(), 2);
+                assert_eq!(rows[1].text, "completed");
+                assert!(rows[1].interruption.is_none());
+            }
+            assert!(!path.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_turn_round_trips_through_a_fresh_store() {
+        use crate::runtime::PartialTurnRecorder;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path().to_owned());
+        let mut recorder = PartialTurnRecorder::new(vec![Message::user("read")]);
+        recorder.on_text("checking");
+        let output = "entry\n".repeat(10_000);
+        recorder.on_tool_result(
+            "read-1".into(), "fs_read".into(), json!({"path": "src"}),
+            output.clone(), false, 17,
+        );
+        recorder.on_text("partial answer");
+        let history = recorder.synthesize_error_history(None).unwrap();
+        store.save_turn("session", history).await.unwrap();
+        let mut cancelled = PartialTurnRecorder::new(vec![Message::user("retry")]);
+        store.save_turn("session", cancelled.synthesize_cancelled_history(None).unwrap()).await.unwrap();
+        drop(store);
+
+        let reopened = test_store(dir.path().to_owned());
+        let rows = reopened.thread_history("session").await;
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[1].text, "checking");
+        assert_eq!(rows[2].role, "tool");
+        assert_eq!(rows[2].tool_call_id.as_deref(), Some("read-1"));
+        let pretty = rows[2].pretty.as_ref().unwrap();
+        assert_eq!(pretty.elapsed_ms, Some(17));
+        assert_eq!(pretty.response.as_deref(), Some(output.as_str()));
+        assert_eq!(json!(pretty.status), "error");
+        assert_eq!(rows[3].text, "partial answer");
+        assert_eq!(rows[3].interruption.as_deref(), Some("error"));
+        assert!(rows[5].text.is_empty());
+        assert_eq!(rows[5].interruption.as_deref(), Some("cancelled"));
+        let context = reopened.load_context("session").await.unwrap();
+        assert_eq!(context.short_term.last().unwrap().role, Role::User);
     }
 
     #[tokio::test]
@@ -2430,6 +2840,20 @@ mod tests {
             overlapping.latest_summary.as_deref(),
             Some("committed summary")
         );
+    }
+
+    #[test]
+    fn retained_user_budget_skips_background_results() {
+        let mut task = Message::user("large result ".repeat(1000));
+        task.metadata = Some(json!({"background_tool_task":true}));
+        let ledger = [
+            Message::user("real user request"),
+            task,
+            Message::user("[Background tool tasks completed while this run was active]\nresult"),
+        ];
+        let (_, retained) = visible_ledger_messages(&ledger, Some(2), 64, false);
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].id, ledger[0].id);
     }
 
     #[test]

@@ -67,6 +67,10 @@ impl SecretRedactor {
         *self=Self::build(&entries,1);
     }
 
+    pub(crate) fn contains_secret(&self, text: &str) -> bool {
+        self.ac.as_ref().is_some_and(|ac| ac.is_match(text))
+    }
+
     /// Replace all secret values in `text` with `[REDACTED:<KEY>]`.
     /// Returns the original string unchanged when no secrets are configured.
     pub fn redact(&self, text: &str) -> String {

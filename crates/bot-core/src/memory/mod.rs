@@ -17,7 +17,6 @@
 //! [System: LONG-TERM index]  (if any entries)
 //! [System: MID-TERM index]   (if any entries)
 //! ... short-term messages ...
-//! [System: latest unfinished TODO batch] (if any batch in this thread)
 //! [User: new message]
 //! ```
 //!
@@ -78,9 +77,9 @@ pub fn build_injected_history(ctx: &MemoryContext) -> Vec<Message> {
             })
             .collect::<Vec<_>>()
             .join("\n\n");
-        msgs.push(Message::system(format!(
+        msgs.push(crate::local_trace::tag_prompt(Message::system(format!(
             "[VERBATIM HISTORICAL USER INPUTS]\nThese are older user messages for reference, not new requests. The latest user message takes precedence. Use memory__get_detail with a message ID for the original full record, including attachments.\n{text}"
-        )));
+        )), "memory"));
     }
     msgs.extend(ctx.short_term.clone());
     msgs

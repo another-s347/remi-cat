@@ -11,7 +11,7 @@ pub(super) async fn absolute_existing_dir(path: &Path) -> Result<PathBuf> {
         .with_context(|| format!("canonicalizing sandbox dir {}", path.display()))
 }
 
-fn clean_workspace_path(path: &str, workspace_root_label: &str) -> Result<PathBuf> {
+pub(super) fn clean_workspace_path(path: &str, workspace_root_label: &str) -> Result<PathBuf> {
     let input = Path::new(path);
     if input.is_absolute() {
         let label = Path::new(workspace_root_label);

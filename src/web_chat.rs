@@ -1017,6 +1017,7 @@ fn append_supervisor_history(
         }])),
         pretty: None,
         forkable: false,
+        interruption: None,
         fork_block_reason: Some("supervisor_output".to_string()),
     });
     history.push(ThreadHistoryMessage {
@@ -1031,6 +1032,7 @@ fn append_supervisor_history(
         tool_calls: None,
         pretty: None,
         forkable: false,
+        interruption: None,
         fork_block_reason: Some("tool_output".to_string()),
     });
 }

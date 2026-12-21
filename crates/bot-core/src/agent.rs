@@ -35,7 +35,7 @@ use remi_agentloop::types::{AgentEvent, ResumePayload};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::approval::{
-    classify_tool_risk_assessment, command_key, review_tool_risk, summarize_tool_args,
+    approval_args, classify_tool_risk_assessment, command_key,
     ApprovalEvent, ApprovalResolution, ApprovalWait, ModelApprovalReviewer, ToolApprovalDecision,
     ToolApprovalManager, ToolApprovalRequest, ToolRiskAssessment, ToolRiskLevel, ToolRiskReview,
 };
@@ -447,8 +447,9 @@ where
                                 (options.steer.as_ref(), last_checkpoint_state.clone())
                             {
                                 if let Some(batch) = steer.drain_batch() {
-                                    yield CatEvent::SteerInjected(crate::SteerInjectedEvent::from_batch(&batch, state.thread_id.0.clone()));
+                                    let notification = crate::SteerInjectedEvent::from_batch(&batch, state.thread_id.0.clone());
                                     if options.steer_behavior == CoreSteerBehavior::Handoff {
+                                        yield CatEvent::SteerInjected(notification);
                                         let mut state = state;
                                         complete_pending_tool_calls_in_state(&mut state);
                                         yield CatEvent::History(state.messages, state.user_state);
@@ -458,6 +459,7 @@ where
                                     let injected = steer_start_input(state, batch);
                                     let (messages, user_state) = handoff_history_from_input(&injected);
                                     yield CatEvent::History(messages, user_state);
+                                    yield CatEvent::SteerInjected(notification);
                                     next_input = Some(injected);
                                     break;
                                 }
@@ -532,6 +534,8 @@ where
                             let tool_ctx =
                                 tool_ctx_from_state_with_cancel(&state, cancel_signal.clone());
                             crate::tools::set_fs_read_output_budget(&tool_ctx, overflow_bytes);
+                            self.approval_manager.attach_skill_warnings(&tool_ctx, &state.messages);
+                            let approval_metadata = self.approval_manager.approval_metadata(tool_ctx.metadata(), &state.messages);
                             let mut all_outcomes: Vec<ToolCallOutcome> = completed_results;
                             let mut context_operation: Option<ContextOperation> = None;
 
@@ -577,114 +581,122 @@ where
                                         });
                                         continue;
                                     }
-                                    let mut approval_request = prepare_approval_request_for_tool(
+                                    if let Some(mut approval_request) = prepare_approval_request_for_tool(
                                         &tc,
                                         &state.thread_id.0,
                                         &state.run_id.0,
-                                        state.config.metadata.as_ref(),
+                                        approval_metadata.as_ref(),
                                         &self.approval_manager,
                                         approval_reviewer.as_deref(),
                                     )
-                                    .await;
-                                    let (wait, approval_events) = self
-                                        .approval_manager
-                                        .start_reviewed_request(approval_request.clone(), approval_reviewer.as_deref(), state.config.metadata.as_ref())
-                                        .await;
-                                    let mut user_interrupted_by_approval_deny = false;
-                                    let approval_resolution = match wait {
-                                        ApprovalWait::Immediate(resolution) => {
+                                    .await {
+                                        let (wait, approval_events) = self
+                                            .approval_manager
+                                            .start_reviewed_request(approval_request.clone())
+                                            .await;
+                                        let mut user_interrupted_by_approval_deny = false;
+                                        let approval_resolution = match wait {
+                                            ApprovalWait::Immediate(ApprovalResolution::Denied) => {
+                                                let (event, outcome) = denied_tool_result(&approval_request);
+                                                yield event;
+                                                all_outcomes.push(outcome);
+                                                continue;
+                                            }
+                                            ApprovalWait::Immediate(resolution) => {
+                                                tracing::info!(
+                                                    thread_id = %state.thread_id.0,
+                                                    run_id = %state.run_id.0,
+                                                    tool_call_id = %tc.id,
+                                                    tool_name = %tc.name,
+                                                    resolution = ?resolution,
+                                                    "tool_approval.ready"
+                                                );
+                                                resolution
+                                            }
+                                            ApprovalWait::Pending(rx) => {
+                                                let decision = if let Some(decision) = permission_hook_decision(
+                                                    &hook_manager, &hook_context, &tc,
+                                                ).await {
+                                                    decision
+                                                } else {
+                                                    for event in approval_events {
+                                                        match event {
+                                                            ApprovalEvent::Requested(request) => {
+                                                                approval_request = request.clone();
+                                                                yield CatEvent::ToolApprovalRequested(request);
+                                                            }
+                                                            ApprovalEvent::Updated(request) => {
+                                                                approval_request = request.clone();
+                                                                yield CatEvent::ToolApprovalUpdated(request);
+                                                            }
+                                                            ApprovalEvent::Resolved { request, decision } => {
+                                                                yield CatEvent::ToolApprovalResolved { request, decision };
+                                                            }
+                                                        }
+                                                    }
+                                                    let wait_started = Instant::now();
+                                                    let Some(decision) = self.approval_manager
+                                                        .wait_for_decision(
+                                                            &approval_request.id, rx, cancel_signal.as_ref(),
+                                                        )
+                                                        .await
+                                                    else {
+                                                        yield CatEvent::Cancelled;
+                                                        return;
+                                                    };
+                                                    user_interrupted_by_approval_deny = decision == ToolApprovalDecision::Deny;
+                                                    tracing::info!(
+                                                        thread_id = %state.thread_id.0,
+                                                        run_id = %state.run_id.0,
+                                                        approval_id = %approval_request.id,
+                                                        tool_call_id = %tc.id,
+                                                        tool_name = %tc.name,
+                                                        decision = ?decision,
+                                                        waited_ms = wait_started.elapsed().as_millis() as u64,
+                                                        "tool_approval.wait_done"
+                                                    );
+                                                    decision
+                                                };
+                                                let (resolution, event) = self.approval_manager
+                                                    .finish_request(&approval_request, decision)
+                                                    .await;
+                                                if let ApprovalEvent::Resolved { request, decision } = event {
+                                                    yield CatEvent::ToolApprovalResolved { request, decision };
+                                                }
+                                                resolution
+                                            }
+                                        };
+                                        if approval_resolution != ApprovalResolution::Approved {
                                             tracing::info!(
                                                 thread_id = %state.thread_id.0,
                                                 run_id = %state.run_id.0,
                                                 tool_call_id = %tc.id,
                                                 tool_name = %tc.name,
-                                                resolution = ?resolution,
-                                                "tool_approval.ready"
+                                                "tool_approval.denied_abort"
                                             );
-                                            resolution
-                                        }
-                                        ApprovalWait::Pending(rx) => {
-                                            let decision = if let Some(decision) = permission_hook_decision(
-                                                &hook_manager, &hook_context, &tc,
-                                            ).await {
-                                                decision
-                                            } else {
-                                                for event in approval_events {
-                                                    match event {
-                                                        ApprovalEvent::Requested(request) => {
-                                                            approval_request = request.clone();
-                                                            yield CatEvent::ToolApprovalRequested(request);
-                                                        }
-                                                        ApprovalEvent::Updated(request) => {
-                                                            approval_request = request.clone();
-                                                            yield CatEvent::ToolApprovalUpdated(request);
-                                                        }
-                                                        ApprovalEvent::Resolved { request, decision } => {
-                                                            yield CatEvent::ToolApprovalResolved { request, decision };
-                                                        }
-                                                    }
-                                                }
-                                                let wait_started = Instant::now();
-                                                let Some(decision) = self.approval_manager
-                                                    .wait_for_decision(
-                                                        &approval_request.id, rx, cancel_signal.as_ref(),
-                                                    )
-                                                    .await
-                                                else {
-                                                    yield CatEvent::Cancelled;
-                                                    return;
+                                            if user_interrupted_by_approval_deny {
+                                                yield CatEvent::UserInterrupted {
+                                                    reason: "tool approval denied by user".to_string(),
                                                 };
-                                                user_interrupted_by_approval_deny = decision == ToolApprovalDecision::Deny;
-                                                tracing::info!(
-                                                    thread_id = %state.thread_id.0,
-                                                    run_id = %state.run_id.0,
-                                                    approval_id = %approval_request.id,
-                                                    tool_call_id = %tc.id,
-                                                    tool_name = %tc.name,
-                                                    decision = ?decision,
-                                                    waited_ms = wait_started.elapsed().as_millis() as u64,
-                                                    "tool_approval.wait_done"
-                                                );
-                                                decision
-                                            };
-                                            let (resolution, event) = self.approval_manager
-                                                .finish_request(&approval_request, decision)
-                                                .await;
-                                            if let ApprovalEvent::Resolved { request, decision } = event {
-                                                yield CatEvent::ToolApprovalResolved { request, decision };
                                             }
-                                            resolution
+                                            yield CatEvent::Done;
+                                            return;
                                         }
-                                    };
-                                    if approval_resolution == ApprovalResolution::Approved {
-                                        log_tool_call_started(
-                                            "local",
-                                            &state.thread_id.0,
-                                            &state.run_id.0,
-                                            &tc,
-                                        );
-                                        yield CatEvent::ToolCall {
-                                            id: tc.id.clone(),
-                                            name: tc.name.clone(),
-                                            args: tc.arguments.clone(),
-                                        };
-                                        approved_local.push(tc.clone());
-                                    } else {
-                                        tracing::info!(
-                                            thread_id = %state.thread_id.0,
-                                            run_id = %state.run_id.0,
-                                            tool_call_id = %tc.id,
-                                            tool_name = %tc.name,
-                                            "tool_approval.denied_abort"
-                                        );
-                                        if user_interrupted_by_approval_deny {
-                                            yield CatEvent::UserInterrupted {
-                                                reason: "tool approval denied by user".to_string(),
-                                            };
-                                        }
-                                        yield CatEvent::Done;
-                                        return;
+                                        crate::approval::investigation::bind_script(&tool_ctx, &approval_request);
+                                        crate::sandbox::bind_reviewed(&tool_ctx, &tc.name, &tc.arguments);
                                     }
+                                    log_tool_call_started(
+                                        "local",
+                                        &state.thread_id.0,
+                                        &state.run_id.0,
+                                        &tc,
+                                    );
+                                    yield CatEvent::ToolCall {
+                                        id: tc.id.clone(),
+                                        name: tc.name.clone(),
+                                        args: tc.arguments.clone(),
+                                    };
+                                    approved_local.push(tc.clone());
                                 }
 
                                 let resume_map = HashMap::new();
@@ -712,6 +724,11 @@ where
                                     &approved_local,
                                     &resume_map,
                                     &tool_ctx,
+                                );
+                                let execute_fut = crate::approval::scope_review(
+                                    self.approval_manager.clone(), approval_reviewer.clone(),
+                                    outer_thread_id_from_metadata(&state.thread_id.0, approval_metadata.as_ref()),
+                                    approval_metadata.clone(), execute_fut,
                                 );
                                 tokio::pin!(execute_fut);
                                 let (results, task_cancellations) = if let Some(cancel) = cancel_signal.as_ref() {
@@ -973,114 +990,122 @@ where
                                         });
                                         continue;
                                     }
-                                    let mut approval_request = prepare_approval_request_for_tool(
+                                    if let Some(mut approval_request) = prepare_approval_request_for_tool(
                                         &tc,
                                         &state.thread_id.0,
                                         &state.run_id.0,
-                                        state.config.metadata.as_ref(),
+                                        approval_metadata.as_ref(),
                                         &self.approval_manager,
                                         approval_reviewer.as_deref(),
                                     )
-                                    .await;
-                                    let (wait, approval_events) = self
-                                        .approval_manager
-                                        .start_reviewed_request(approval_request.clone(), approval_reviewer.as_deref(), state.config.metadata.as_ref())
-                                        .await;
-                                    let mut user_interrupted_by_approval_deny = false;
-                                    let approval_resolution = match wait {
-                                        ApprovalWait::Immediate(resolution) => {
+                                    .await {
+                                        let (wait, approval_events) = self
+                                            .approval_manager
+                                            .start_reviewed_request(approval_request.clone())
+                                            .await;
+                                        let mut user_interrupted_by_approval_deny = false;
+                                        let approval_resolution = match wait {
+                                            ApprovalWait::Immediate(ApprovalResolution::Denied) => {
+                                                let (event, outcome) = denied_tool_result(&approval_request);
+                                                yield event;
+                                                all_outcomes.push(outcome);
+                                                continue;
+                                            }
+                                            ApprovalWait::Immediate(resolution) => {
+                                                tracing::info!(
+                                                    thread_id = %state.thread_id.0,
+                                                    run_id = %state.run_id.0,
+                                                    tool_call_id = %tc.id,
+                                                    tool_name = %tc.name,
+                                                    resolution = ?resolution,
+                                                    "tool_approval.ready"
+                                                );
+                                                resolution
+                                            }
+                                            ApprovalWait::Pending(rx) => {
+                                                let decision = if let Some(decision) = permission_hook_decision(
+                                                    &hook_manager, &hook_context, &tc,
+                                                ).await {
+                                                    decision
+                                                } else {
+                                                    for event in approval_events {
+                                                        match event {
+                                                            ApprovalEvent::Requested(request) => {
+                                                                approval_request = request.clone();
+                                                                yield CatEvent::ToolApprovalRequested(request);
+                                                            }
+                                                            ApprovalEvent::Updated(request) => {
+                                                                approval_request = request.clone();
+                                                                yield CatEvent::ToolApprovalUpdated(request);
+                                                            }
+                                                            ApprovalEvent::Resolved { request, decision } => {
+                                                                yield CatEvent::ToolApprovalResolved { request, decision };
+                                                            }
+                                                        }
+                                                    }
+                                                    let wait_started = Instant::now();
+                                                    let Some(decision) = self.approval_manager
+                                                        .wait_for_decision(
+                                                            &approval_request.id, rx, cancel_signal.as_ref(),
+                                                        )
+                                                        .await
+                                                    else {
+                                                        yield CatEvent::Cancelled;
+                                                        return;
+                                                    };
+                                                    user_interrupted_by_approval_deny = decision == ToolApprovalDecision::Deny;
+                                                    tracing::info!(
+                                                        thread_id = %state.thread_id.0,
+                                                        run_id = %state.run_id.0,
+                                                        approval_id = %approval_request.id,
+                                                        tool_call_id = %tc.id,
+                                                        tool_name = %tc.name,
+                                                        decision = ?decision,
+                                                        waited_ms = wait_started.elapsed().as_millis() as u64,
+                                                        "tool_approval.wait_done"
+                                                    );
+                                                    decision
+                                                };
+                                                let (resolution, event) = self.approval_manager
+                                                    .finish_request(&approval_request, decision)
+                                                    .await;
+                                                if let ApprovalEvent::Resolved { request, decision } = event {
+                                                    yield CatEvent::ToolApprovalResolved { request, decision };
+                                                }
+                                                resolution
+                                            }
+                                        };
+                                        if approval_resolution != ApprovalResolution::Approved {
                                             tracing::info!(
                                                 thread_id = %state.thread_id.0,
                                                 run_id = %state.run_id.0,
                                                 tool_call_id = %tc.id,
                                                 tool_name = %tc.name,
-                                                resolution = ?resolution,
-                                                "tool_approval.ready"
+                                                "tool_approval.denied_abort"
                                             );
-                                            resolution
-                                        }
-                                        ApprovalWait::Pending(rx) => {
-                                            let decision = if let Some(decision) = permission_hook_decision(
-                                                &hook_manager, &hook_context, &tc,
-                                            ).await {
-                                                decision
-                                            } else {
-                                                for event in approval_events {
-                                                    match event {
-                                                        ApprovalEvent::Requested(request) => {
-                                                            approval_request = request.clone();
-                                                            yield CatEvent::ToolApprovalRequested(request);
-                                                        }
-                                                        ApprovalEvent::Updated(request) => {
-                                                            approval_request = request.clone();
-                                                            yield CatEvent::ToolApprovalUpdated(request);
-                                                        }
-                                                        ApprovalEvent::Resolved { request, decision } => {
-                                                            yield CatEvent::ToolApprovalResolved { request, decision };
-                                                        }
-                                                    }
-                                                }
-                                                let wait_started = Instant::now();
-                                                let Some(decision) = self.approval_manager
-                                                    .wait_for_decision(
-                                                        &approval_request.id, rx, cancel_signal.as_ref(),
-                                                    )
-                                                    .await
-                                                else {
-                                                    yield CatEvent::Cancelled;
-                                                    return;
+                                            if user_interrupted_by_approval_deny {
+                                                yield CatEvent::UserInterrupted {
+                                                    reason: "tool approval denied by user".to_string(),
                                                 };
-                                                user_interrupted_by_approval_deny = decision == ToolApprovalDecision::Deny;
-                                                tracing::info!(
-                                                    thread_id = %state.thread_id.0,
-                                                    run_id = %state.run_id.0,
-                                                    approval_id = %approval_request.id,
-                                                    tool_call_id = %tc.id,
-                                                    tool_name = %tc.name,
-                                                    decision = ?decision,
-                                                    waited_ms = wait_started.elapsed().as_millis() as u64,
-                                                    "tool_approval.wait_done"
-                                                );
-                                                decision
-                                            };
-                                            let (resolution, event) = self.approval_manager
-                                                .finish_request(&approval_request, decision)
-                                                .await;
-                                            if let ApprovalEvent::Resolved { request, decision } = event {
-                                                yield CatEvent::ToolApprovalResolved { request, decision };
                                             }
-                                            resolution
+                                            yield CatEvent::Done;
+                                            return;
                                         }
-                                    };
-                                    if approval_resolution == ApprovalResolution::Approved {
-                                        log_tool_call_started(
-                                            "dynamic",
-                                            &state.thread_id.0,
-                                            &state.run_id.0,
-                                            &tc,
-                                        );
-                                        yield CatEvent::ToolCall {
-                                            id: tc.id.clone(),
-                                            name: tc.name.clone(),
-                                            args: tc.arguments.clone(),
-                                        };
-                                        approved_dynamic.push(tc.clone());
-                                    } else {
-                                        tracing::info!(
-                                            thread_id = %state.thread_id.0,
-                                            run_id = %state.run_id.0,
-                                            tool_call_id = %tc.id,
-                                            tool_name = %tc.name,
-                                            "tool_approval.denied_abort"
-                                        );
-                                        if user_interrupted_by_approval_deny {
-                                            yield CatEvent::UserInterrupted {
-                                                reason: "tool approval denied by user".to_string(),
-                                            };
-                                        }
-                                        yield CatEvent::Done;
-                                        return;
+                                        crate::approval::investigation::bind_script(&tool_ctx, &approval_request);
+                                        crate::sandbox::bind_reviewed(&tool_ctx, &tc.name, &tc.arguments);
                                     }
+                                    log_tool_call_started(
+                                        "dynamic",
+                                        &state.thread_id.0,
+                                        &state.run_id.0,
+                                        &tc,
+                                    );
+                                    yield CatEvent::ToolCall {
+                                        id: tc.id.clone(),
+                                        name: tc.name.clone(),
+                                        args: tc.arguments.clone(),
+                                    };
+                                    approved_dynamic.push(tc.clone());
                                 }
 
                                 let resume_map = HashMap::new();
@@ -1107,6 +1132,11 @@ where
                                     &approved_dynamic,
                                     &resume_map,
                                     &tool_ctx,
+                                );
+                                let execute_fut = crate::approval::scope_review(
+                                    self.approval_manager.clone(), approval_reviewer.clone(),
+                                    outer_thread_id_from_metadata(&state.thread_id.0, approval_metadata.as_ref()),
+                                    approval_metadata.clone(), execute_fut,
                                 );
                                 tokio::pin!(execute_fut);
                                 let (results, task_cancellations) = if let Some(cancel) = cancel_signal.as_ref() {
@@ -1380,8 +1410,9 @@ where
 
                             if let Some(steer) = options.steer.as_ref() {
                                 if let Some(batch) = steer.drain_batch() {
-                                    yield CatEvent::SteerInjected(crate::SteerInjectedEvent::from_batch(&batch, state.thread_id.0.clone()));
+                                    let notification = crate::SteerInjectedEvent::from_batch(&batch, state.thread_id.0.clone());
                                     if options.steer_behavior == CoreSteerBehavior::Handoff {
+                                        yield CatEvent::SteerInjected(notification);
                                         append_tool_results_to_history(&mut state.messages, all_outcomes);
                                         complete_pending_tool_calls_in_state(&mut state);
                                         yield CatEvent::History(state.messages, state.user_state);
@@ -1391,6 +1422,7 @@ where
                                     let injected = steer_start_input_after_tool_results(state, all_outcomes, batch);
                                     let (messages, user_state) = handoff_history_from_input(&injected);
                                     yield CatEvent::History(messages, user_state);
+                                    yield CatEvent::SteerInjected(notification);
                                     next_input = Some(injected);
                                     break;
                                 }
@@ -1406,8 +1438,9 @@ where
                         CoreDriveEvent::Checkpoint { state } => {
                             if let Some(steer) = options.steer.as_ref() {
                                 if let Some(batch) = steer.drain_batch() {
-                                    yield CatEvent::SteerInjected(crate::SteerInjectedEvent::from_batch(&batch, state.thread_id.0.clone()));
+                                    let notification = crate::SteerInjectedEvent::from_batch(&batch, state.thread_id.0.clone());
                                     if options.steer_behavior == CoreSteerBehavior::Handoff {
+                                        yield CatEvent::SteerInjected(notification);
                                         let mut state = state;
                                         complete_pending_tool_calls_in_state(&mut state);
                                         yield CatEvent::History(state.messages, state.user_state);
@@ -1417,6 +1450,7 @@ where
                                     let injected = steer_start_input(state, batch);
                                     let (messages, user_state) = handoff_history_from_input(&injected);
                                     yield CatEvent::History(messages, user_state);
+                                    yield CatEvent::SteerInjected(notification);
                                     next_input = Some(injected);
                                     break;
                                 }
@@ -1644,10 +1678,11 @@ fn append_tool_results_to_history(messages: &mut Vec<Message>, results: Vec<Tool
                 ..
             } => {
                 if materialized.insert(tool_call_id.clone()) {
-                    messages.push(Message::tool_result(
-                        tool_call_id,
-                        format!("error: {error}"),
-                    ));
+                    let mut result = Message::tool_result(tool_call_id, format!("error: {error}"));
+                    if error == INTERRUPTED_TOOL_RESULT_ERROR {
+                        result.metadata = Some(serde_json::json!({"tool_interrupted": true, "tool_success": false}));
+                    }
+                    messages.push(result);
                 }
             }
         }
@@ -1748,10 +1783,12 @@ fn append_interrupted_tool_results(messages: &mut Vec<Message>, pending: Vec<(St
     let mut materialized = message_tool_result_call_ids(messages);
     for (tool_call_id, _tool_name) in pending {
         if materialized.insert(tool_call_id.clone()) {
-            messages.push(Message::tool_result(
+            let mut result = Message::tool_result(
                 tool_call_id,
                 format!("error: {INTERRUPTED_TOOL_RESULT_ERROR}"),
-            ));
+            );
+            result.metadata = Some(serde_json::json!({"tool_interrupted": true, "tool_success": false}));
+            messages.push(result);
         }
     }
 }
@@ -1996,6 +2033,25 @@ async fn permission_hook_decision(
     }
 }
 
+fn denied_tool_result(request: &ToolApprovalRequest) -> (CatEvent, ToolCallOutcome) {
+    let error = request.review.as_ref().map(ToolRiskReview::refusal)
+        .unwrap_or_else(|| "审批拒绝，未能确认授权，操作未执行。".into());
+    let event = CatEvent::ToolCallResult {
+        id: request.tool_call_id.clone(),
+        background_task_id: None,
+        name: request.tool_name.clone(),
+        args: serde_json::from_str(&request.args_summary).unwrap_or_default(),
+        result: error.clone(),
+        success: false,
+        elapsed_ms: 0,
+    };
+    (event, ToolCallOutcome::Error {
+        tool_call_id: request.tool_call_id.clone(),
+        tool_name: request.tool_name.clone(),
+        error,
+    })
+}
+
 fn approval_request_for_tool(
     tc: &ParsedToolCall,
     session_id: &str,
@@ -2014,7 +2070,7 @@ fn approval_request_for_tool(
         tool_call_id: tc.id.clone(),
         tool_name: tc.name.clone(),
         risk: ToolRiskLevel::Risky,
-        args_summary: summarize_tool_args(&tc.arguments),
+        args_summary: approval_args(&tc.name, &tc.arguments),
         command_key: Some(command_key(&tc.name, &tc.arguments)),
         model_review_reason: None,
         platform: metadata
@@ -2058,52 +2114,134 @@ pub(crate) async fn prepare_approval_request_for_tool(
     metadata: Option<&serde_json::Value>,
     approval_manager: &ToolApprovalManager,
     reviewer: Option<&ModelApprovalReviewer>,
-) -> ToolApprovalRequest {
-    let mut request = approval_request_for_tool(tc, session_id, run_id, metadata);
+) -> Option<ToolApprovalRequest> {
+    use crate::approval::context;
+    // A bound local operation needs neither an approval payload nor a script
+    // snapshot. The execution sandbox still enforces managed App storage.
+    if crate::approval::workspace_local(&tc.name, &tc.arguments, metadata)
+        && approval_manager.custom_tool_risk(&tc.name, &tc.arguments, metadata)
+            != Some(ToolRiskLevel::Risky)
+    {
+        return None;
+    }
+    let make_request = || approval_request_for_tool(tc, session_id, run_id, metadata);
     if crate::approval::is_shell_command(&tc.name, &tc.arguments) {
+        let mut request = make_request();
         approval_manager
             .review_shell(&mut request, &tc.arguments, metadata, reviewer)
             .await;
-        return request;
+        return Some(request);
     }
-    approval_manager.redact_for_review(&mut request, &tc.arguments);
-    let assessment = approval_manager
-        .custom_tool_risk(&tc.name, &tc.arguments, metadata)
-        .map(ToolRiskAssessment::Known)
-        .unwrap_or_else(|| classify_tool_risk_assessment(&tc.name, &tc.arguments));
-    match assessment {
-        ToolRiskAssessment::Known(risk) => {
-            request.risk = risk;
-            request.review = Some(review_tool_risk(
-                &request.tool_name,
-                &request.args_summary,
-                request.risk,
-            ));
-            request
+
+    // Enforce sensitive targets and host permissions before skipping routine
+    // tools. Neither approval mode needs a request, a preview or a grant for them.
+    let sensitive = context::sensitive_call(&tc.name, &tc.arguments);
+    if approval_manager.contains_registered_secret(&tc.arguments)
+        || (sensitive && context::contains_secret_value(&tc.arguments))
+    {
+        let mut request = make_request();
+        approval_manager.redact_for_review(&mut request, &tc.arguments);
+        request.review = Some(context::sensitive_review(&tc.name));
+        return Some(request);
+    }
+    let declared = approval_manager.custom_tool_risk(&tc.name, &tc.arguments, metadata);
+    let warned = context::warnings(metadata).is_some();
+    let mut edit_summary = None;
+    let assessment = if declared != Some(ToolRiskLevel::Risky)
+        && matches!(tc.name.as_str(), "fs_write" | "fs_create" | "apply_patch")
+    {
+        let Some(summary) = approval_manager.edit_summary(&tc.name, &tc.arguments, metadata).await else {
+            let mut request = make_request();
+            request.review = Some(context::unverified_edit());
+            return Some(request);
+        };
+        if !sensitive && !warned && !context::deletion_like_edit(&summary) {
+            return None;
         }
-        ToolRiskAssessment::NeedsModelReview { reason } => {
-            request.model_review_reason = Some(reason);
-            let mut review = match reviewer {
-                Some(reviewer) => reviewer.review(&request).await,
-                None => ToolRiskReview {
-                    risk: ToolRiskLevel::Risky,
-                    reason: "未配置审查模型，需人工确认。".to_string(),
-                    concerns: vec!["请核对操作对象和影响范围。".to_string()],
-                    model: None,
-                    low_probability: None,
-                    requires_human_approval: true,
-                },
-            };
-            if request.verified_args().is_none() {
-                review.risk = ToolRiskLevel::Risky;
-                review.requires_human_approval = true;
-                review.reason = format!("操作参数不完整或已脱敏，请人工核对。{}", review.reason);
+        edit_summary = Some(summary);
+        ToolRiskAssessment::NeedsModelReview {
+            reason: "Check deletion scope and applicable skill warnings.".into(),
+        }
+    } else {
+        let assessment = match declared {
+            Some(ToolRiskLevel::Risky) => ToolRiskAssessment::Known(ToolRiskLevel::Risky),
+            _ if tc.name == "fs_remove" => classify_tool_risk_assessment(&tc.name, &tc.arguments),
+            Some(risk) => ToolRiskAssessment::Known(risk),
+            None => classify_tool_risk_assessment(&tc.name, &tc.arguments),
+        };
+        if matches!(assessment, ToolRiskAssessment::Known(ToolRiskLevel::Safe)) {
+            let check_search = matches!(tc.name.as_str(), "rg" | "search")
+                && context::credential_query(&tc.arguments.to_string());
+            if !sensitive && !warned && !check_search {
+                return None;
             }
-            request.risk = review.risk;
-            request.review = Some(review);
-            request
+            ToolRiskAssessment::NeedsModelReview {
+                reason: "Check sensitive access and applicable skill warnings.".into(),
+            }
+        } else {
+            assessment
         }
+    };
+    let mut request = make_request();
+    if approval_manager.redact_for_review(&mut request, &tc.arguments) {
+        request.review = Some(context::sensitive_review(&tc.name));
+        return Some(request);
     }
+    let requires_authorization = sensitive || matches!(assessment, ToolRiskAssessment::Known(ToolRiskLevel::Risky));
+    request.model_review_reason = Some(match assessment {
+        _ if sensitive => crate::approval::AUTHORIZATION_REQUIRED.into(),
+        ToolRiskAssessment::Known(_) => crate::approval::AUTHORIZATION_REQUIRED.into(),
+        ToolRiskAssessment::NeedsModelReview { reason } => reason,
+    });
+    let mut input = request.clone();
+    if let Some(summary) = &edit_summary {
+        input.args_summary = summary.to_string();
+    } else {
+        // Only cards are truncated. The host validates the project credential
+        // separately. It cannot be used as evidence in a review or similarity grant.
+        let mut args = tc.arguments.clone();
+        if tc.name == "apps_call" {
+            if let Some(map) = args.as_object_mut() {
+                map.remove("devKey");
+            }
+            input.command_key = Some(command_key(&tc.name, &args));
+        }
+        input.args_summary = crate::approval::redacted_args_json(&args);
+    }
+    if context::contains_secret_value(edit_summary.as_ref().unwrap_or(&tc.arguments))
+        || (sensitive && tc.name == "fetch" && tc.arguments["url"].as_str().is_some_and(|url| url.contains('@')))
+    {
+        request.review = Some(context::sensitive_review(&tc.name));
+        return Some(request);
+    }
+    let incomplete = edit_summary.is_none() && input.verified_args().is_none();
+    let finalize = |review: &mut ToolRiskReview| {
+        if requires_authorization {
+            review.risk = ToolRiskLevel::Risky;
+        }
+        if incomplete {
+            review.risk = ToolRiskLevel::Risky;
+            review.requires_human_approval = true;
+            review.reason = "操作参数已脱敏，无法核验完整操作，需人工核对。".into();
+        }
+    };
+    let review = match reviewer {
+        Some(reviewer) => reviewer.review_with_context(&input, metadata, Some(approval_manager), finalize).await,
+        None => ToolRiskReview {
+            risk: ToolRiskLevel::Risky,
+            reason: "未配置审查模型，需人工确认。".to_string(),
+            concerns: vec!["请核对操作对象和影响范围。".to_string()],
+            model: None,
+            low_probability: None,
+            decision: None,
+            requires_human_approval: true,
+            evidence_key: None,
+            script_hash: None,
+        },
+    };
+    request.risk = review.risk;
+    request.review = Some(review);
+    Some(request)
 }
 
 fn build_dynamic_tools(
@@ -5486,7 +5624,8 @@ mod tests {
             tool_tasks: test_tool_tasks(),
         };
 
-        let stream = agent.stream_with_input(LoopInput::start("call risky send"));
+        agent.approval_manager.set_session_policy("manual", crate::approval::ApprovalSessionPolicy::Strict).await;
+        let stream = agent.stream_with_input(LoopInput::start("call risky send").metadata(serde_json::json!({"thread_id":"manual"})));
         tokio::pin!(stream);
         let events = tokio::time::timeout(Duration::from_secs(5), async {
             let mut events = Vec::new();
@@ -5555,6 +5694,7 @@ mod tests {
             tool_tasks: test_tool_tasks(),
         };
             let manager = Arc::clone(&agent.approval_manager);
+        agent.approval_manager.set_session_policy("a2a-approval-thread", crate::approval::ApprovalSessionPolicy::Strict).await;
             let input = LoopInput::start("call risky send").metadata(serde_json::json!({
                 "thread_id": "a2a-approval-thread", "platform": "a2a",
             }));
@@ -5603,6 +5743,7 @@ mod tests {
             tool_tasks: test_tool_tasks(),
         };
         let cancel = CancellationToken::new();
+        agent.approval_manager.set_session_policy("approval-cancel-thread", crate::approval::ApprovalSessionPolicy::Strict).await;
         let input = LoopInput::start("call risky send").metadata(serde_json::json!({
             "thread_id": "approval-cancel-thread",
             "platform": "desktop",

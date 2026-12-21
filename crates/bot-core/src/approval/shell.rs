@@ -34,7 +34,8 @@ enum Action {
 
 #[derive(Default)]
 pub(super) struct ShellPolicy {
-    redactor: Option<SharedRedactor>,
+    pub(super) redactor: Option<SharedRedactor>,
+    pub(super) sandbox: Option<Arc<dyn crate::sandbox::Sandbox>>,
     config: Config,
     learned: stats::LearnedRules,
     workspace: PathBuf,
@@ -77,6 +78,7 @@ impl ShellPolicy {
             config,
             redactor: Some(redactor),
             workspace: workspace.into(),
+            sandbox: None,
         }
     }
 
@@ -146,7 +148,28 @@ fn redact(value: &mut Value, guard: &crate::tools::SecretRedactor) {
 }
 
 impl ToolApprovalManager {
-    pub(crate) fn redact_for_review(&self, request: &mut ToolApprovalRequest, args: &Value) {
+    // Check the original values, including text past the card preview, without
+    // serializing, copying or hashing normal calls just to skip approval.
+    pub(crate) fn contains_registered_secret(&self, args: &Value) -> bool {
+        fn contains(value: &Value, guard: &crate::tools::SecretRedactor) -> bool {
+            match value {
+                Value::String(text) => guard.contains_secret(text),
+                Value::Array(items) => items.iter().any(|item| contains(item, guard)),
+                Value::Object(fields) => fields.values().any(|item| contains(item, guard)),
+                _ => false,
+            }
+        }
+        self.shell.redactor.as_ref().is_some_and(|redactor| {
+            redactor.read().map_or(true, |guard| contains(args, &guard))
+        })
+    }
+
+    pub(crate) fn redact_for_review(
+        &self,
+        request: &mut ToolApprovalRequest,
+        args: &Value,
+    ) -> bool {
+        let mut masked = false;
         // The reviewer may use a different provider from the main agent.
         // Redact configured credentials before serializing or truncating the command.
         if let Some(redactor) = &self.shell.redactor {
@@ -155,11 +178,16 @@ impl ToolApprovalManager {
                 Ok(guard) => {
                     let mut sanitized = args.clone();
                     redact(&mut sanitized, &guard);
-                    summarize_tool_args(&sanitized)
+                    masked = sanitized != *args;
+                    approval_args(&request.tool_name, &sanitized)
                 }
-                Err(_) => "[redacted]".into(),
+                Err(_) => {
+                    masked = true;
+                    "[redacted]".into()
+                }
             };
         }
+        masked
     }
 
     pub(crate) async fn review_shell(
@@ -172,6 +200,9 @@ impl ToolApprovalManager {
         self.redact_for_review(request, args);
         let tool = &request.tool_name;
         let command = shell_command_arg(args).unwrap_or_default();
+        let sensitive = context::sensitive_target(command);
+        let script = investigation::references_script(command);
+        let warned = context::warnings(metadata).is_some() || context::credential_query(command);
         let workspace = self.shell.workspace(metadata);
         let action = self.shell.action(workspace, tool, command);
         let declared = self.custom_tool_risk(tool, args, metadata);
@@ -181,6 +212,9 @@ impl ToolApprovalManager {
         // A high-risk match always goes to the reviewer, even after repeated
         // low verdicts. Only genuine misses participate in learning.
         let learn_key = if complete
+            && !script
+            && !sensitive
+            && !warned
             && !high
             && risk == ToolRiskLevel::Risky
             && action.is_none()
@@ -208,9 +242,7 @@ impl ToolApprovalManager {
             Some(Action::Allow) if configurable(tool, args, command) => {
                 Some("命中当前工作区的精确允许规则。")
             }
-            None if risk == ToolRiskLevel::Safe => {
-                Some("命中内置只读命令规则。")
-            }
+            None if risk == ToolRiskLevel::Safe => Some("命中内置只读命令规则。"),
             None if learn_key
                 .as_ref()
                 .is_some_and(|key| self.shell.learned.contains(key)) =>
@@ -219,7 +251,9 @@ impl ToolApprovalManager {
             }
             _ => None,
         };
-        if let Some(reason) = fast_path.filter(|_| complete && !high && declared.is_none()) {
+        if let Some(reason) = fast_path
+            .filter(|_| complete && !high && !sensitive && !warned && !script && declared.is_none())
+        {
             request.risk = ToolRiskLevel::Safe;
             let mut review = review_tool_risk(tool, &request.args_summary, request.risk);
             review.reason = reason.into();
@@ -228,6 +262,8 @@ impl ToolApprovalManager {
         }
         let reason = if !complete {
             "The complete command could not be verified.".to_owned()
+        } else if sensitive || warned {
+            "Check sensitive access and applicable skill warnings.".to_owned()
         } else if action == Some(Action::Review) && !high {
             "Workspace policy requests model review.".to_owned()
         } else {
@@ -238,23 +274,43 @@ impl ToolApprovalManager {
             }
         };
         request.model_review_reason = Some(reason.clone());
-        let mut review = match reviewer {
-            Some(reviewer) => reviewer.review(request).await,
+        let finalize = |review: &mut ToolRiskReview| {
+            if sensitive {
+                if review.risk == ToolRiskLevel::Safe {
+                    let model = review.model.take();
+                    *review = context::sensitive_review(tool);
+                    review.model = model;
+                }
+            }
+            if !complete {
+                review.reason = if review.risk == ToolRiskLevel::Safe {
+                    "命令参数不完整或已脱敏，无法核验完整操作，需人工确认。".into()
+                } else {
+                    format!("命令参数不完整或已脱敏，需人工核对。{}", review.reason)
+                };
+                review.risk = ToolRiskLevel::Risky;
+                review.requires_human_approval = true;
+            }
+        };
+        let review = match reviewer {
+            Some(reviewer) => {
+                reviewer
+                    .review_with_context(request, metadata, Some(self), finalize)
+                    .await
+            }
             None => ToolRiskReview {
                 risk: ToolRiskLevel::Risky,
                 reason: "未配置审查模型，需人工确认。".into(),
                 concerns: vec![],
                 model: None,
                 low_probability: None,
+                decision: None,
                 requires_human_approval: true,
+                evidence_key: None,
+                script_hash: None,
             },
         };
-        if !complete {
-            review.risk = ToolRiskLevel::Risky;
-            review.requires_human_approval = true;
-            review.reason = format!("命令参数不完整或已脱敏，需人工核对。{}", review.reason);
-        }
-        if let Some(key) = learn_key {
+        if let Some(key) = learn_key.filter(|_| review.evidence_key.is_none()) {
             self.shell.learned.record(key, tool, &review).await;
         }
         tracing::info!(tool, rule = reason, model = ?review.model, risk = ?review.risk, human = review.requires_human_approval, "shell_approval.reviewed");

@@ -5987,6 +5987,7 @@ mod tests {
             tool_calls: None,
             pretty: None,
             forkable: false,
+            interruption: None,
             fork_block_reason: Some("supervisor_message".to_string()),
         })
         .expect("supervisor history is visible");
@@ -6023,6 +6024,7 @@ mod tests {
             tool_calls: None,
             pretty: Some(pretty),
             forkable: false,
+            interruption: None,
             fork_block_reason: Some("tool_message".to_string()),
         })
         .expect("subagent history is visible");
@@ -6137,7 +6139,10 @@ mod tests {
                 concerns: vec!["Deletes local data".to_string()],
                 model: None,
                 low_probability: None,
+                decision: None,
                 requires_human_approval: false,
+                evidence_key: None,
+                script_hash: None,
             }),
         };
         let pending = approval_cell(&request, "waiting", 1, None, None);

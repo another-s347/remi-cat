@@ -9,7 +9,15 @@ use remi_agentloop::prelude::CancellationToken;
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
+mod access;
+mod launch;
+mod session;
+pub use session::{ShellSession, HostShellPermit};
+pub use access::{workspace_access, WorkspaceAccess};
+pub use launch::{set_shell_launcher, shell_grant, ShellLaunch};
+pub(crate) use launch::{bind_reviewed, for_shell};
 mod bash;
+pub mod managed;
 mod path;
 #[cfg(feature = "experimental-pty")]
 mod pty;
@@ -152,8 +160,13 @@ impl DockerSandboxConfig {
 
 pub trait Sandbox: Send + Sync {
     fn kind(&self) -> &'static str;
-    fn for_workspace(&self, _root: &Path) -> Option<Arc<dyn Sandbox>> { None }
+    fn for_workspace(&self, _root: &Path, _grant: Option<PathBuf>) -> Option<Arc<dyn Sandbox>> { None }
     fn workspace_root_label(&self) -> String;
+    /// Resolve an existing inspection target without creating the workspace.
+    /// Unsupported environments never fall back to the local filesystem.
+    fn inspection_path<'a>(&'a self, _path: &'a str, _script: bool) -> SandboxFuture<'a, PathBuf> {
+        Box::pin(async { anyhow::bail!("inspection unavailable") })
+    }
     fn read<'a>(&'a self, path: &'a str) -> SandboxFuture<'a, Vec<u8>>;
     fn metadata<'a>(&'a self, path: &'a str) -> SandboxFuture<'a, SandboxMetadata>;
     fn write<'a>(&'a self, path: &'a str, content: &'a [u8]) -> SandboxFuture<'a, ()>;
@@ -196,7 +209,10 @@ pub(crate) fn for_execution(
     execution_metadata(metadata)
         .and_then(|scope| scope["workspace"].as_str())
         .map(Path::new)
-        .and_then(|root| default.for_workspace(root))
+        .and_then(|root| {
+            let grant = workspace_access(metadata).map(|scope| scope.root().to_owned());
+            default.for_workspace(root, grant)
+        })
         .unwrap_or_else(|| Arc::clone(default))
 }
 
@@ -229,6 +245,8 @@ pub enum ReplaceResult {
 
 #[derive(Debug, Clone)]
 pub struct NoSandbox {
+    host_permit: Option<HostShellPermit>,
+    grant: Option<PathBuf>,
     root: PathBuf,
     workspaces: Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, Arc<NoSandbox>>>>,
     sessions: Arc<Mutex<std::collections::HashMap<String, Arc<Mutex<BashSession>>>>>,
@@ -239,10 +257,29 @@ impl NoSandbox {
     pub fn new(root: PathBuf) -> Self {
         Self {
             root,
+            host_permit: None,
+            grant: None,
             workspaces: Default::default(),
             sessions: Arc::new(Mutex::new(std::collections::HashMap::new())),
             tasks: BashTaskRegistry::new(),
         }
+    }
+
+    fn local_workspace(&self, root: &Path) -> Self {
+        if self.root == root { return self.clone(); }
+        let mut workspaces = self.workspaces.lock().unwrap();
+        workspaces.entry(root.to_path_buf())
+            .or_insert_with(|| Arc::new(NoSandbox::new(root.to_path_buf())))
+            .as_ref().clone()
+    }
+
+    fn check_source(&self, path: &Path) -> Result<()> {
+        if let Some(root) = &self.grant {
+            if path.ancestors().find_map(|p| p.canonicalize().ok()).is_some_and(|p| p.starts_with(root)) {
+                return Ok(());
+            }
+        }
+        managed::check_external_source(path, &self.root)
     }
 
     async fn bash_once(
@@ -255,8 +292,9 @@ impl NoSandbox {
             .await
             .context("creating sandbox root")?;
         let shell = user_shell();
-        let mut cmd = Command::new(&shell);
-        cmd.args(shell_command_args(&shell, command));
+        let plan = launch::plan(self.host_permit.as_ref(), &self.root, self.grant.as_deref(), command, &shell, shell_command_args(&shell, command))?;
+        let mut cmd = Command::new(plan.executable);
+        cmd.args(plan.args);
         cmd.current_dir(&self.root);
         run_command_with_timeout(cmd, timeout_ms, None, self.tasks.clone(), cancel).await
     }
@@ -271,11 +309,16 @@ impl NoSandbox {
         tokio::fs::create_dir_all(&self.root)
             .await
             .context("creating sandbox root")?;
+        let shell = user_shell();
+        let args = bash::shell_session_args(&shell).into_iter().map(str::to_owned).collect();
+        let plan = launch::plan(self.host_permit.as_ref(), &self.root, self.grant.as_deref(), command, &shell, args)?;
+        // Never reuse an existing named process under a different policy.
+        let key = bash::session_key(named, &plan)?;
         run_named_bash(
             &self.sessions,
             self.tasks.clone(),
-            named,
-            || BashSession::start_local(&self.root),
+            &key,
+            || BashSession::start_local(&self.root, &shell, plan),
             command,
             timeout_ms,
             cancel,
@@ -289,23 +332,35 @@ impl Sandbox for NoSandbox {
         "no_sandbox"
     }
 
-    fn for_workspace(&self, root: &Path) -> Option<Arc<dyn Sandbox>> {
-        if self.root == root {
-            return Some(Arc::new(self.clone()));
-        }
-        let mut workspaces = self.workspaces.lock().unwrap();
-        Some(workspaces.entry(root.to_path_buf())
-            .or_insert_with(|| Arc::new(NoSandbox::new(root.to_path_buf())))
-            .clone())
+    fn for_workspace(&self, root: &Path, grant: Option<PathBuf>) -> Option<Arc<dyn Sandbox>> {
+        let mut scoped = self.local_workspace(root);
+        scoped.grant = grant;
+        Some(Arc::new(scoped))
     }
 
     fn workspace_root_label(&self) -> String {
         self.root.display().to_string()
     }
 
+    fn inspection_path<'a>(&'a self, path: &'a str, script: bool) -> SandboxFuture<'a, PathBuf> {
+        Box::pin(async move {
+            let full = self.root.join(path);
+            let resolved = tokio::fs::canonicalize(&full).await?;
+            managed::check_read(&resolved)?;
+            if !script && !resolved.starts_with(tokio::fs::canonicalize(&self.root).await?) {
+                anyhow::bail!("outside workspace");
+            }
+            if script && tokio::fs::symlink_metadata(full).await?.is_symlink() {
+                anyhow::bail!("script is a symlink");
+            }
+            Ok(resolved)
+        })
+    }
+
     fn read<'a>(&'a self, path: &'a str) -> SandboxFuture<'a, Vec<u8>> {
         Box::pin(async move {
             let full = resolve_local_existing_path(&self.root, path).await?;
+            managed::check_read(&full)?;
             tokio::fs::read(full).await.context("reading local file")
         })
     }
@@ -313,6 +368,7 @@ impl Sandbox for NoSandbox {
     fn metadata<'a>(&'a self, path: &'a str) -> SandboxFuture<'a, SandboxMetadata> {
         Box::pin(async move {
             let full = resolve_local_existing_path(&self.root, path).await?;
+            managed::check_read(&full)?;
             let metadata = tokio::fs::metadata(full)
                 .await
                 .context("reading local file metadata")?;
@@ -323,6 +379,8 @@ impl Sandbox for NoSandbox {
     fn write<'a>(&'a self, path: &'a str, content: &'a [u8]) -> SandboxFuture<'a, ()> {
         Box::pin(async move {
             let full = resolve_local_path(&self.root, path).await?;
+            self.check_source(&full)?;
+            managed::check_file_write(&full)?;
             tokio::fs::write(full, content)
                 .await
                 .context("writing local file")
@@ -337,6 +395,9 @@ impl Sandbox for NoSandbox {
     ) -> SandboxFuture<'a, ReplaceResult> {
         Box::pin(async move {
             let full = resolve_local_existing_path(&self.root, path).await?;
+            self.check_source(&full)?;
+            managed::check_file_write(&full)?;
+            managed::check_read(&full)?;
             let content = tokio::fs::read_to_string(&full)
                 .await
                 .context("reading local file")?;
@@ -358,6 +419,8 @@ impl Sandbox for NoSandbox {
     fn mkdir<'a>(&'a self, path: &'a str, recursive: bool) -> SandboxFuture<'a, ()> {
         Box::pin(async move {
             let full = resolve_local_path(&self.root, path).await?;
+            self.check_source(&full)?;
+            managed::check_write(&full, false)?;
             if recursive {
                 tokio::fs::create_dir_all(full).await
             } else {
@@ -370,6 +433,8 @@ impl Sandbox for NoSandbox {
     fn remove<'a>(&'a self, path: &'a str, recursive: bool) -> SandboxFuture<'a, ()> {
         Box::pin(async move {
             let full = resolve_local_existing_path(&self.root, path).await?;
+            self.check_source(&full)?;
+            managed::check_write(&full, recursive)?;
             if recursive {
                 tokio::fs::remove_dir_all(full).await
             } else if tokio::fs::metadata(&full)
@@ -388,11 +453,15 @@ impl Sandbox for NoSandbox {
     fn list<'a>(&'a self, path: &'a str) -> SandboxFuture<'a, Vec<String>> {
         Box::pin(async move {
             let full = resolve_local_existing_path(&self.root, path).await?;
+            managed::check_read(&full)?;
             let mut rd = tokio::fs::read_dir(full)
                 .await
                 .context("listing local directory")?;
             let mut entries = Vec::new();
             while let Some(entry) = rd.next_entry().await.context("reading sandbox directory")? {
+                if managed::check_read(&entry.path()).is_err() {
+                    continue;
+                }
                 let name = entry.file_name().to_string_lossy().into_owned();
                 let suffix = if entry.file_type().await.map(|t| t.is_dir()).unwrap_or(false) {
                     "/"
@@ -442,10 +511,11 @@ impl Sandbox for NoSandbox {
                 .await
                 .context("creating sandbox root")?;
             let shell = user_shell();
+            let plan = launch::plan(self.host_permit.as_ref(), &self.root, self.grant.as_deref(), command, &shell, shell_command_args(&shell, command))?;
             #[cfg(windows)]
             {
-                let mut cmd = std::process::Command::new(&shell);
-                cmd.args(shell_command_args(&shell, command));
+                let mut cmd = std::process::Command::new(&plan.executable);
+                cmd.args(plan.args);
                 cmd.current_dir(&self.root);
                 cmd.env("TERM", "xterm-256color");
                 cmd.env("LINES", rows.to_string());
@@ -453,9 +523,9 @@ impl Sandbox for NoSandbox {
                 return pty::spawn_piped(cmd, cancel);
             }
             #[cfg(not(windows))]
-            let mut cmd = portable_pty::CommandBuilder::new(&shell);
+            let mut cmd = portable_pty::CommandBuilder::new(&plan.executable);
             #[cfg(not(windows))]
-            cmd.args(shell_command_args(&shell, command));
+            cmd.args(plan.args);
             #[cfg(not(windows))]
             cmd.cwd(&self.root);
             #[cfg(not(windows))]
@@ -592,6 +662,19 @@ impl Sandbox for DockerSandbox {
         self.config.container_dir.clone()
     }
 
+    fn inspection_path<'a>(&'a self, path: &'a str, script: bool) -> SandboxFuture<'a, PathBuf> {
+        Box::pin(async move {
+            let relative = path::clean_workspace_path(path, &self.config.container_dir)?;
+            let root = tokio::fs::canonicalize(&self.config.host_dir).await?;
+            let full = root.join(relative);
+            let resolved = tokio::fs::canonicalize(&full).await?;
+            if !resolved.starts_with(&root) || (script && tokio::fs::symlink_metadata(full).await?.is_symlink()) {
+                anyhow::bail!("unverifiable sandbox path");
+            }
+            Ok(resolved)
+        })
+    }
+
     fn read<'a>(&'a self, path: &'a str) -> SandboxFuture<'a, Vec<u8>> {
         Box::pin(async move {
             let full = resolve_workspace_existing_path(
@@ -627,6 +710,7 @@ impl Sandbox for DockerSandbox {
                 path,
             )
             .await?;
+            managed::check_file_write(&full)?;
             tokio::fs::write(full, content)
                 .await
                 .context("writing sandbox file")
@@ -646,6 +730,7 @@ impl Sandbox for DockerSandbox {
                 path,
             )
             .await?;
+            managed::check_file_write(&full)?;
             let content = tokio::fs::read_to_string(&full)
                 .await
                 .context("reading sandbox file")?;
@@ -673,6 +758,7 @@ impl Sandbox for DockerSandbox {
                 recursive,
             )
             .await?;
+            managed::check_write(&full, false)?;
             if recursive {
                 tokio::fs::create_dir_all(full).await
             } else {
@@ -690,6 +776,7 @@ impl Sandbox for DockerSandbox {
                 path,
             )
             .await?;
+            managed::check_write(&full, recursive)?;
             if recursive {
                 tokio::fs::remove_dir_all(full).await
             } else if tokio::fs::metadata(&full)

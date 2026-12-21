@@ -950,6 +950,34 @@ fn normalize_patch_workdir(workdir: &str) -> anyhow::Result<Option<String>> {
     Ok(Some(workdir.to_string()))
 }
 
+/// Use the execution parser so all files, including operations beyond the
+/// UI preview, contribute to the review. Do not send patch text to a provider.
+pub(crate) fn patch_review_summary(args: &serde_json::Value) -> Option<serde_json::Value> {
+    let mut ops = parse_apply_patch(args["patch"].as_str()?).ok()?;
+    if let Some(dir) = normalize_patch_workdir(args["workdir"].as_str().unwrap_or("")).ok()? {
+        for op in &mut ops {
+            prefix_patch_op_path(op, &dir);
+        }
+    }
+    let files: Vec<_> = ops.into_iter().map(|op| match op {
+        ParsedPatchOp::Add {path, content} => serde_json::json!({
+            "path":path, "action":"add", "new_lines":content.lines().count()
+        }),
+        ParsedPatchOp::Delete {path} => serde_json::json!({"path":path,"action":"delete"}),
+        ParsedPatchOp::Update {path,hunks} => {
+            let old_lines: usize = hunks.iter().map(|h| h.old.lines().count()).sum();
+            let new_lines: usize = hunks.iter().map(|h| h.new.lines().count()).sum();
+            let old_bytes: usize = hunks.iter().map(|h| h.old.len()).sum();
+            let new_bytes: usize = hunks.iter().map(|h| h.new.len()).sum();
+            serde_json::json!({"path":path, "action":"update", "old_hunk_lines":old_lines,
+                "net_bytes_removed":old_bytes.saturating_sub(new_bytes),
+                "removes_content":hunks.iter().all(|h| h.new.trim().is_empty()), "old_hunk_bytes":old_bytes,
+                "new_hunk_lines":new_lines, "net_lines_removed":old_lines.saturating_sub(new_lines)})
+        }
+    }).collect();
+    (!files.is_empty()).then(|| serde_json::json!({"files":files}))
+}
+
 fn parse_apply_patch(patch: &str) -> Result<Vec<ParsedPatchOp>, String> {
     parse_unified_patch(patch)
 }
@@ -1391,10 +1419,11 @@ impl Tool for RipgrepTool {
     ) -> impl std::future::Future<
         Output = Result<ToolResult<impl Stream<Item = ToolOutput> + 'static>, AgentError>,
     > {
-        let sandbox = crate::sandbox::for_execution(&self.sandbox, ctx.metadata().as_ref());
+        let sandbox = crate::sandbox::for_shell(&self.sandbox, ctx.metadata().as_ref(), "rg", &arguments);
         let redactor = Arc::clone(&self.redactor);
         let cancel = Some(ctx.runtime().cancellation());
         async move {
+            let sandbox = sandbox.map_err(|e| AgentError::tool("rg", e.to_string()))?;
             let rg_args = rg_args_from_arguments(&arguments)?;
             let max_bytes = arguments["max_bytes"]
                 .as_u64()
@@ -1443,7 +1472,7 @@ impl Tool for RipgrepTool {
     }
 }
 
-fn rg_args_from_arguments(arguments: &serde_json::Value) -> Result<Vec<String>, AgentError> {
+pub(crate) fn rg_args_from_arguments(arguments: &serde_json::Value) -> Result<Vec<String>, AgentError> {
     let values = arguments
         .get("args")
         .and_then(|value| value.as_array())
@@ -1471,7 +1500,7 @@ fn normalize_rg_args(mut args: Vec<String>) -> Result<Vec<String>, AgentError> {
     Ok(args)
 }
 
-fn rg_command(query_args: &[String]) -> String {
+pub(crate) fn rg_command(query_args: &[String]) -> String {
     let mut args = vec![
         "rg".to_string(),
         "--line-number".to_string(),

@@ -812,21 +812,19 @@ pub fn apply_decision(
 pub fn supervisor_prompt(
     instance: &WorkflowInstance,
     history: &[Message],
-    todo_prompt: Option<&str>,
 ) -> Result<String, String> {
-    Ok(supervisor_prompt_with_budget(instance, history, todo_prompt, None)?.content)
+    Ok(supervisor_prompt_with_budget(instance, history, None)?.content)
 }
 
 pub fn supervisor_prompt_with_budget(
     instance: &WorkflowInstance,
     history: &[Message],
-    todo_prompt: Option<&str>,
     budget_tokens: Option<u32>,
 ) -> Result<SupervisorPrompt, String> {
     let original_history_messages = history.len();
     let mut history = history.to_vec();
     loop {
-        let content = render_supervisor_prompt(instance, &history, todo_prompt)?;
+        let content = render_supervisor_prompt(instance, &history)?;
         let estimated_tokens = estimate_model_input_tokens(&content);
         let within_budget = budget_tokens.is_none_or(|budget| estimated_tokens <= budget);
         if within_budget || history.len() <= 1 {
@@ -845,7 +843,6 @@ pub fn supervisor_prompt_with_budget(
 fn render_supervisor_prompt(
     instance: &WorkflowInstance,
     history: &[Message],
-    todo_prompt: Option<&str>,
 ) -> Result<String, String> {
     let definition = &instance.definition;
     let node = definition
@@ -879,7 +876,6 @@ fn render_supervisor_prompt(
         "allowed_outgoing_edges": outgoing,
         "allowed_subtree": allowed_subtree,
         "allowed_jump_targets": allowed_jump_targets,
-        "todo": todo_prompt,
         "main_agent_history": history,
     });
     Ok(format!(
@@ -1095,11 +1091,10 @@ mod tests {
         let prompt = supervisor_prompt(
             &instance,
             &[],
-            Some("[CURRENT TODO BATCH]\n- #1 check the tests"),
         )
         .unwrap();
         assert!(prompt.contains("check the tests next"));
-        assert!(prompt.contains("[CURRENT TODO BATCH]"));
+        assert!(!prompt.contains("\"todo\""));
         assert!(prompt.contains("check the tests"));
         assert!(prompt.contains("You have no tools"));
         assert!(!prompt.contains("Use tools when needed"));
@@ -1134,11 +1129,11 @@ mod tests {
             Message::assistant(format!("middle session message {}", "b".repeat(2_000))),
             Message::user("latest session message".to_string()),
         ];
-        let latest_only = supervisor_prompt(&instance, &history[2..], None).unwrap();
+        let latest_only = supervisor_prompt(&instance, &history[2..]).unwrap();
         let budget = estimate_model_input_tokens(&latest_only).saturating_add(10);
 
         let prompt =
-            supervisor_prompt_with_budget(&instance, &history, None, Some(budget)).unwrap();
+            supervisor_prompt_with_budget(&instance, &history, Some(budget)).unwrap();
 
         assert!(prompt.included_history_messages < prompt.original_history_messages);
         assert!(prompt.content.contains("latest session message"));

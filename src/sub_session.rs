@@ -260,6 +260,7 @@ mod tests {
             source_platform: None,
             sender_username: None,
             forkable: false,
+            interruption: None,
             fork_block_reason: None,
         }
     }

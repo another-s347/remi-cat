@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 const EMBEDDED_AGENT_PROFILES: &[(&str, &str)] = &[
     (
@@ -64,6 +65,36 @@ pub struct AgentRegistry {
     profiles: HashMap<String, AgentProfile>,
 }
 
+// Only the body follows the bundled version. Never replace a user's file,
+// model bindings, tool allowlist, delegates, or a customized prompt.
+const BUILTIN_MARKER: &str = "# remi-builtin-prompt-sha256: ";
+
+fn prompt_digest(body: &str) -> String {
+    format!("{:x}", Sha256::digest(body.trim().replace("\r\n", "\n")))
+}
+
+// Exact bodies shipped before new installations began recording a digest.
+fn legacy_body(id: &str, digest: &str) -> bool {
+    match id {
+        "default" => matches!(
+            digest,
+            "a4743675510fef58cc5bc8fafaaa9a739b2e157b624487edf80376a3ea16994f"
+                | "0d240cd187339e49a270c628eecfe0d079f667d285edd4f3b4d5a43bccf9e30a"
+                | "f24c6c65b885e133f2ef5706781880349959f64502af3606201cf7dc25996bae"
+                | "060bed47942f3c1e7236606817d003d762d994e1a450287ce4c90263b3b5a03e"
+                | "ab74c3c277d414db2ac6be9319247a5ee0e0aa5eef4531414f9e633c88305b21"
+        ),
+        "explorer" => digest == "5585b104a2bd36ab9e77a30348d560a19bc9611e6ba631f8eb6dc3db7f975036",
+        _ => false,
+    }
+}
+
+fn installed_markdown(contents: &str) -> Result<String> {
+    let (_, body) = split_frontmatter(contents)?;
+    let marker = format!("---\n{BUILTIN_MARKER}{}", prompt_digest(body));
+    Ok(contents.replacen("---", &marker, 1))
+}
+
 pub fn install_embedded_agent_profiles(dir: impl AsRef<Path>) -> Result<()> {
     let dir = dir.as_ref();
     std::fs::create_dir_all(dir)
@@ -71,7 +102,7 @@ pub fn install_embedded_agent_profiles(dir: impl AsRef<Path>) -> Result<()> {
     for (name, contents) in EMBEDDED_AGENT_PROFILES {
         let path = dir.join(name);
         if !path.exists() {
-            std::fs::write(&path, contents)
+            std::fs::write(&path, installed_markdown(contents)?)
                 .with_context(|| format!("writing agent profile {}", path.display()))?;
         }
     }
@@ -126,8 +157,7 @@ impl AgentRegistry {
         let path = self.dir.join(file_name);
         std::fs::write(&path, markdown)
             .with_context(|| format!("writing agent profile {}", path.display()))?;
-        let profile = AgentProfile::from_markdown(markdown)
-            .with_context(|| format!("parsing agent profile {}", path.display()))?;
+        let profile = AgentProfile::from_markdown_file(&path)?;
         self.profiles.insert(profile.id.clone(), profile.clone());
         Ok(profile)
     }
@@ -137,8 +167,22 @@ impl AgentProfile {
     pub fn from_markdown_file(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("reading agent profile {}", path.display()))?;
-        Self::from_markdown(&raw)
-            .with_context(|| format!("parsing agent profile {}", path.display()))
+        let mut profile = Self::from_markdown(&raw)
+            .with_context(|| format!("parsing agent profile {}", path.display()))?;
+        if let Some((_, template)) = EMBEDDED_AGENT_PROFILES.iter().find(|(name, _)| {
+            path.file_name().and_then(|s| s.to_str()) == Some(*name)
+                && name.strip_suffix(".md") == Some(&profile.id)
+        }) {
+            let (frontmatter, _) = split_frontmatter(&raw)?;
+            let digest = prompt_digest(&profile.system_prompt);
+            let tracked = frontmatter
+                .lines()
+                .any(|line| line.strip_prefix(BUILTIN_MARKER) == Some(&digest));
+            if tracked || legacy_body(&profile.id, &digest) {
+                profile.system_prompt = split_frontmatter(template)?.1.trim().to_owned();
+            }
+        }
+        Ok(profile)
     }
 
     pub fn from_markdown(raw: &str) -> Result<Self> {
@@ -152,6 +196,18 @@ impl AgentProfile {
         if profile.max_turns == Some(0) {
             profile.max_turns = None;
         }
+        // Retired names may still be present in older profile frontmatter.
+        profile.tools.retain(|name| {
+            !matches!(
+                name.as_str(),
+                "todo"
+                    | "todo__add"
+                    | "todo__list"
+                    | "todo__complete"
+                    | "todo__update"
+                    | "todo__remove"
+            )
+        });
         profile.system_prompt = body.trim().to_string();
         if profile.system_prompt.is_empty() {
             anyhow::bail!("agent profile system prompt body must not be empty");
@@ -186,6 +242,39 @@ fn validate_required(field: &str, value: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{embedded_agent_profile, AgentProfile};
+
+    #[test]
+    fn installed_prompt_tracks_bundled_body_until_edited() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("default.md");
+        let old = super::installed_markdown("---\nid: default\nname: Mine\nmodel: local\ntools: [fs_read, todo__add]\n---\nOld body").unwrap();
+        std::fs::write(&path, &old).unwrap();
+        super::install_embedded_agent_profiles(&dir).unwrap();
+        let loaded = AgentProfile::from_markdown_file(&path).unwrap();
+        assert_eq!(
+            loaded.system_prompt,
+            embedded_agent_profile("default")
+                .unwrap()
+                .unwrap()
+                .system_prompt
+        );
+        assert_eq!(loaded.model.as_deref(), Some("local"));
+        assert_eq!(loaded.name, "Mine");
+        assert_eq!(loaded.tools, ["fs_read"]);
+        let mut registry = super::AgentRegistry::load(&dir).unwrap();
+        let saved = registry.upsert_markdown("default.md", &old).unwrap();
+        assert_eq!(saved.system_prompt, loaded.system_prompt);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
+        std::fs::write(&path, old.replace("Old body", "My instructions")).unwrap();
+        assert_eq!(
+            AgentProfile::from_markdown_file(&path)
+                .unwrap()
+                .system_prompt,
+            "My instructions"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn parses_frontmatter_and_prompt() {

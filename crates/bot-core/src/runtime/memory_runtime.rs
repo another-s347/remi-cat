@@ -37,6 +37,11 @@ pub(super) fn annotate_fork_boundary(
     }
 }
 
+pub(super) struct ToolExecution {
+    pub elapsed_ms: u64,
+    pub success: bool,
+}
+
 /// Save new turn messages and user_state to the memory store.
 ///
 /// Finds the user message that started this run and persists it plus every
@@ -47,7 +52,7 @@ pub(super) async fn persist_turn(
     history: Option<Vec<Message>>,
     user_state: Option<serde_json::Value>,
     current_run_message_id: &MessageId,
-    tool_elapsed_ms: &HashMap<String, u64>,
+    executions: &HashMap<String, ToolExecution>,
 ) -> Vec<CatEvent> {
     let mut events = Vec::new();
     if let Some(all_msgs) = history {
@@ -63,7 +68,7 @@ pub(super) async fn persist_turn(
             return events;
         };
         let mut new_msgs: Vec<Message> = all_msgs.into_iter().skip(start).collect();
-        annotate_tool_elapsed_ms(&mut new_msgs, tool_elapsed_ms);
+        annotate_tool_executions(&mut new_msgs, executions);
         tracing::debug!(
             thread_id,
             start,
@@ -95,12 +100,12 @@ pub(super) async fn persist_turn(
     events
 }
 
-fn annotate_tool_elapsed_ms(messages: &mut [Message], tool_elapsed_ms: &HashMap<String, u64>) {
+fn annotate_tool_executions(messages: &mut [Message], executions: &HashMap<String, ToolExecution>) {
     for message in messages {
         let Some(call_id) = message.tool_call_id.as_deref() else {
             continue;
         };
-        let Some(elapsed_ms) = tool_elapsed_ms.get(call_id) else {
+        let Some(execution) = executions.get(call_id) else {
             continue;
         };
         let metadata = message
@@ -109,8 +114,9 @@ fn annotate_tool_elapsed_ms(messages: &mut [Message], tool_elapsed_ms: &HashMap<
         if let serde_json::Value::Object(map) = metadata {
             map.insert(
                 "tool_elapsed_ms".to_string(),
-                serde_json::Value::Number(serde_json::Number::from(*elapsed_ms)),
+                serde_json::Value::from(execution.elapsed_ms),
             );
+            map.insert("tool_success".to_string(), execution.success.into());
         }
     }
 }
@@ -134,6 +140,19 @@ pub(super) async fn persist_intermediate_user_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_execution_preserves_reported_failure_even_for_plain_text_results() {
+        let mut messages = [Message::tool_result("call", "nothing found")];
+        let executions = HashMap::from([(
+            "call".into(),
+            ToolExecution { elapsed_ms: 6, success: false },
+        )]);
+        annotate_tool_executions(&mut messages, &executions);
+        let metadata = messages[0].metadata.as_ref().unwrap();
+        assert_eq!(metadata["tool_success"], false);
+        assert_eq!(metadata["tool_elapsed_ms"], 6);
+    }
 
     #[test]
     fn fork_boundary_does_not_mark_previous_turn_when_current_boundary_is_missing() {

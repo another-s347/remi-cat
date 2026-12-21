@@ -137,11 +137,12 @@ impl Tool for WorkspaceBashTool {
         let metadata = ctx.metadata();
         let scope = crate::sandbox::execution_metadata(metadata.as_ref());
         let powershell = scope.is_some_and(|scope| scope["shellBackend"] == "power_shell");
-        let sandbox = crate::sandbox::for_execution(&self.sandbox, metadata.as_ref());
+        let sandbox = crate::sandbox::for_shell(&self.sandbox, metadata.as_ref(), "bash", &arguments);
         let redactor = Arc::clone(&self.redactor);
         let experimental_pty_default = scope.and_then(|scope| scope["terminalEnabled"].as_bool())
             .unwrap_or(self.experimental_pty_default);
         async move {
+            let sandbox = sandbox.map_err(|e| AgentError::tool("bash", e.to_string()))?;
             if powershell {
                 return Err(AgentError::tool("bash", "Use the powershell tool for this session"));
             }
@@ -149,6 +150,17 @@ impl Tool for WorkspaceBashTool {
                 .as_str()
                 .ok_or_else(|| AgentError::tool("bash", "missing 'command'"))?
                 .to_string();
+            // Desktop enforces access on the actual filesystem operation.
+            // Commands mentioning a protected path may legitimately read it.
+            if crate::sandbox::execution_metadata(metadata.as_ref()).is_none() {
+                crate::sandbox::managed::check_shell(&command, std::path::Path::new(&sandbox.workspace_root_label()))
+                    .map_err(|e| AgentError::tool("bash", e.to_string()))?;
+            }
+            if !crate::approval::investigation::script_unchanged(
+                sandbox.as_ref(), metadata.as_ref(), &arguments,
+            ).await {
+                return Err(AgentError::tool("bash", "脚本已变更或不可读，已停止执行，请重新提交审查。"));
+            }
             let named = arguments["named"]
                 .as_str()
                 .map(str::trim)

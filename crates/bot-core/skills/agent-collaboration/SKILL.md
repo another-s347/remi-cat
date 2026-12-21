@@ -1,6 +1,6 @@
 ---
 name: agent-collaboration
-description: Find suitable agents with agent__discover {}. Wait for results and copy the exact id, including its prefix. Never guess an ID from a name. Use agent__inspect for capabilities or session history. Send agent__chat with message and one ID. Passing agent always starts a new session. Pass session for follow-ups. Use agent__discover with agent for running sessions here, adding scope=recent for completed or waiting ones. Delegate distinct tasks with goals and constraints. Independent tasks can run in parallel, even on the same agent in separate sessions. Avoid duplicating delegated work. A queued or background task is pending. Wait for completion without polling, then verify and combine required results before giving a final answer.
+description: Use agent__discover to find collaborators and scope=recent to recover sessions. Check with agent__inspect. Copy exact IDs into agent__chat with agent for a new session or session for follow-ups. Run independent tasks in parallel. Wait for completion events without polling, then verify and combine results.
 pin: true
 ---
 

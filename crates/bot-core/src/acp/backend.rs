@@ -1501,7 +1501,7 @@ fn acp_permission_approval(request: &RequestPermissionRequest, id: String) -> To
         tool_call_id: request.tool_call.tool_call_id.to_string(),
         tool_name: if operation.is_some() { "acp_bash" } else { "codex_acp" }.into(),
         risk,
-        args_summary: operation.as_ref().map(crate::approval::summarize_tool_args).unwrap_or_else(|| title.into()),
+        args_summary: operation.as_ref().map(|args| crate::approval::approval_args("acp_bash", args)).unwrap_or_else(|| title.into()),
         command_key: operation.as_ref().map(|args| crate::approval::command_key("acp_bash", args)),
         model_review_reason: None,
         platform: None,
@@ -2368,6 +2368,10 @@ for raw in sys.stdin:
         let request = classify(&envelope);
         assert_eq!(request.risk, ToolRiskLevel::Safe);
         assert!(request.verified_args().is_some());
+
+        let long = format!("python3 - <<'PY'\n{}print('done')\nPY", "# 检查源码\n".repeat(300));
+        envelope["toolCall"]["rawInput"]["command"] = serde_json::json!(long);
+        assert_eq!(classify(&envelope).verified_args().unwrap()["command"], long);
 
         envelope["options"][0]["kind"] = serde_json::json!("allow_always");
         let request = classify(&envelope);

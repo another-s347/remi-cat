@@ -188,10 +188,9 @@ impl BashTaskRegistry {
 }
 
 impl BashSession {
-    pub(super) async fn start_local(root: &Path) -> Result<Self> {
-        let shell = user_shell();
-        let mut cmd = Command::new(&shell);
-        cmd.args(shell_session_args(&shell))
+    pub(super) async fn start_local(root: &Path, shell: &str, plan: super::ShellLaunch) -> Result<Self> {
+        let mut cmd = Command::new(plan.executable);
+        cmd.args(plan.args)
             .current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -199,7 +198,7 @@ impl BashSession {
         configure_child_process(&mut cmd);
         let child = cmd.spawn().context("starting named bash session")?;
         let mut session = Self::from_child(child, "named bash session")?;
-        session.discard_startup_output(&shell).await?;
+        session.discard_startup_output(shell).await?;
         Ok(session)
     }
 
@@ -343,7 +342,7 @@ pub(super) fn shell_command_args(shell: &str, command: &str) -> Vec<String> {
     }
 }
 
-fn shell_session_args(shell: &str) -> Vec<&'static str> {
+pub(super) fn shell_session_args(shell: &str) -> Vec<&'static str> {
     match shell_name(shell) {
         "bash" | "zsh" => vec!["-l"],
         _ => Vec::new(),
@@ -353,7 +352,7 @@ fn shell_session_args(shell: &str) -> Vec<&'static str> {
 pub(super) fn shell_startup_script(shell: &str) -> &'static str {
     match shell_name(shell) {
         "zsh" => {
-            r#"if [ -f "$HOME/.zshrc" ]; then . "$HOME/.zshrc"; fi
+            r#"if [ -f "$HOME/.zshrc" ] && [ -r "$HOME/.zshrc" ]; then . "$HOME/.zshrc"; fi
 precmd_functions=()
 preexec_functions=()
 chpwd_functions=()
@@ -363,7 +362,7 @@ RPROMPT=
 unsetopt xtrace 2>/dev/null || true"#
         }
         "bash" => {
-            r#"if [ -f "$HOME/.bashrc" ]; then . "$HOME/.bashrc"; fi
+            r#"if [ -f "$HOME/.bashrc" ] && [ -r "$HOME/.bashrc" ]; then . "$HOME/.bashrc"; fi
 PROMPT_COMMAND=
 trap - DEBUG 2>/dev/null || true
 set +x"#
@@ -715,6 +714,13 @@ fn configure_child_process(cmd: &mut Command) {
             });
         }
     }
+}
+
+pub(super) fn session_key(name: &str, plan: &super::ShellLaunch) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let name = validate_named(name)?;
+    let identity = serde_json::to_vec(&(name, &plan.executable, &plan.args))?;
+    Ok(format!("{:x}", Sha256::digest(identity)))
 }
 
 fn validate_named(name: &str) -> Result<String> {

@@ -1217,6 +1217,7 @@ async fn parse_skill_prefixes(
     mut text: &str,
 ) -> anyhow::Result<(Vec<SkillDocument>, String)> {
     let mut skills = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     loop {
         let Some(rest) = text.trim_start().strip_prefix("/skill:") else {
             break;
@@ -1230,7 +1231,9 @@ async fn parse_skill_prefixes(
         let Some(doc) = bot.get_skill(name).await? else {
             anyhow::bail!("Skill `{name}` not found. Use `/skill list` to see available skills.");
         };
-        skills.push(doc);
+        if seen.insert(doc.id.clone()) {
+            skills.push(doc);
+        }
         text = &rest[split_at..];
     }
     Ok((skills, text.to_string()))

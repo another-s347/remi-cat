@@ -19,8 +19,6 @@ use super::backend::HybridTodoBackend;
 pub(crate) const TODOS_STATE_KEY: &str = "__todos";
 pub(crate) const TODO_NEXT_ID_STATE_KEY: &str = "__todo_next_id";
 const UNGROUPED_SECTION_TITLE: &str = "Ungrouped";
-const TODO_BATCH_PROMPT_HEADER: &str = "[CURRENT TODO BATCH]";
-const TODO_BATCH_EXECUTION_GUIDANCE: &str = "When this thread has an active plan, try to complete multiple todo items in one pass whenever feasible. Only stop early if the user explicitly cancels, changes direction, or you need user input/help to proceed. Finish each individual todo item's work before marking it complete.";
 
 // ── Todo item ────────────────────────────────────────────────────────────────
 
@@ -421,35 +419,6 @@ fn fmt_todos(todos: &[TodoItem]) -> String {
     sections.join("\n\n")
 }
 
-pub fn latest_unfinished_batch_system_prompt(user_state: &serde_json::Value) -> Option<String> {
-    let todos = todos_from_user_state(user_state);
-    let (batches, _) = grouped_todos(&todos);
-    let batch = batches
-        .into_iter()
-        .rev()
-        .find(|batch| batch.items.iter().any(|todo| !todo.done))?;
-
-    let mut lines = vec![
-        TODO_BATCH_PROMPT_HEADER.to_string(),
-        format!(
-            "This thread still has unfinished work under \"{}\".",
-            batch.title
-        ),
-        "Defer intermediate completions to the next useful work round or one final batch; avoid Todo-only progress rounds. Skip unchanged updates and redundant lists. Never complete an item before observing its verification result.".to_string(),
-        TODO_BATCH_EXECUTION_GUIDANCE.to_string(),
-    ];
-    for todo in batch.items.into_iter().filter(|todo| !todo.done) {
-        let mut line = format!("- #{} {}", todo.id, todo.content);
-        if let Some(description) = trim_to_option(todo.description.as_deref()) {
-            line.push_str(" - ");
-            line.push_str(&description);
-        }
-        lines.push(line);
-    }
-
-    Some(lines.join("\n"))
-}
-
 pub fn current_todo_card_markdown(user_state: &serde_json::Value) -> Option<String> {
     let todos = todos_from_user_state(user_state);
     if todos.is_empty() || todos.iter().all(|todo| todo.done) {
@@ -708,7 +677,7 @@ impl Tool for TodoRemoveTool {
 mod tests {
     use super::{
         add_batch_to_todos, current_todo_card_markdown, fmt_todos,
-        latest_unfinished_batch_system_prompt, todos_from_user_state, write_todos_to_user_state,
+        todos_from_user_state, write_todos_to_user_state,
         TodoBatchAddItemRequest, TodoBatchAddRequest, TodoItem,
     };
     use serde_json::json;
@@ -851,60 +820,6 @@ mod tests {
             fmt_todos(&todos),
             "[Batch] Release launch\n  [○] 1 Draft changelog\n      Include breaking changes\n  [✓] 2 Publish notes\n\n[Ungrouped]\n  [○] 3 Legacy follow-up"
         );
-    }
-
-    #[test]
-    fn latest_unfinished_prompt_uses_latest_open_batch() {
-        let (todos, _) = add_batch_to_todos(
-            vec![],
-            batch_request("Phase 1", &[("Design schema", None), ("Write docs", None)]),
-            1,
-        );
-        let (mut todos, _) = add_batch_to_todos(
-            todos,
-            batch_request(
-                "Phase 2",
-                &[("Ship backend", Some("Deploy first")), ("Announce", None)],
-            ),
-            1,
-        );
-
-        for todo in &mut todos {
-            if todo.batch_title.as_deref() == Some("Phase 2") {
-                todo.done = true;
-            }
-        }
-        let phase_one_second = todos
-            .iter_mut()
-            .find(|todo| todo.content == "Write docs")
-            .expect("phase 1 todo should exist");
-        phase_one_second.done = true;
-
-        let user_state = json!({
-            "__todos": todos,
-        });
-        let prompt = latest_unfinished_batch_system_prompt(&user_state)
-            .expect("prompt should exist for the latest unfinished batch");
-
-        assert!(prompt.contains("\"Phase 1\""));
-        assert!(prompt.contains("- #1 Design schema"));
-        assert!(
-            prompt.contains("try to complete multiple todo items in one pass whenever feasible")
-        );
-        assert!(
-            prompt.contains("Finish each individual todo item's work before marking it complete")
-        );
-        assert!(!prompt.contains("Write docs"));
-        assert!(!prompt.contains("Phase 2"));
-    }
-
-    #[test]
-    fn legacy_ungrouped_todos_do_not_inject_batch_prompt() {
-        let user_state = json!({
-            "__todos": [legacy_todo(1, "Legacy follow-up")],
-        });
-
-        assert_eq!(latest_unfinished_batch_system_prompt(&user_state), None);
     }
 
     #[test]

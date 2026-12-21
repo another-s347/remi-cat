@@ -63,7 +63,7 @@ impl ChatGptResponsesClient {
         };
         let ctx = ChatCtx::default();
         let mut stream = self
-            .chat(ctx, req)
+            .response_stream(ctx, req)
             .await
             .map_err(|e| anyhow::anyhow!(e.to_string()))?;
         let mut text = String::new();
@@ -103,6 +103,18 @@ impl Agent for ChatGptResponsesClient {
         ctx: ChatCtx,
         req: ModelRequest,
     ) -> Result<Pin<Box<dyn Stream<Item = ChatResponseChunk> + '_>>, AgentError> {
+        Ok(self.response_stream(ctx, req).await?)
+    }
+}
+
+impl ChatGptResponsesClient {
+    // Desktop approval runs on a Send future. Keep that bound for text
+    // requests and erase it only at the generic Agent boundary.
+    async fn response_stream(
+        &self,
+        ctx: ChatCtx,
+        req: ModelRequest,
+    ) -> Result<Pin<Box<dyn Stream<Item = ChatResponseChunk> + Send + '_>>, AgentError> {
         if let Some(error) = &self.configuration_error {
             return Err(AgentError::other(error.clone()));
         }
@@ -1249,15 +1261,7 @@ mod tests {
             "live tool result was not read back"
         );
         println!("Live subscription AgentLoop: completed with real file tool readback.");
-        let compressor = crate::memory::LlmCompressor::new(
-            "".into(),
-            None,
-            profile.model.clone(),
-            32768,
-            4096,
-            Default::default(),
-        )
-        .with_provider(profile, root);
+        let compressor = crate::memory::LlmCompressor::from_profile("", &profile, None, &root);
         let summary = compressor
             .compress(&[
                 Message::user(format!(

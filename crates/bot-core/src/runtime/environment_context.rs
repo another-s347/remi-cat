@@ -64,7 +64,7 @@ impl EnvironmentContextSource {
             version: 3,
             operating_system: sanitize_value(&self.operating_system),
             shell: sanitize_value(&shell),
-            current_directory: sanitize_value(&self.current_directory),
+            current_directory: sanitize_path(&self.current_directory),
         }
     }
 }
@@ -100,13 +100,36 @@ pub(super) fn ensure_environment_context(
     }
 }
 
-pub(super) fn execution_environment_prompt(host_context: Option<&serde_json::Value>) -> Option<String> {
-    let value = host_context?.get("desktopExecution")?.get("environment")?;
+pub(super) fn execution_environment_prompt(
+    host_context: Option<&serde_json::Value>,
+) -> Option<String> {
+    let scope = host_context?.get("desktopExecution")?;
+    let value = scope.get("environment")?;
     let mut context: EnvironmentContext = serde_json::from_value(value.clone()).ok()?;
     context.operating_system = sanitize_value(&context.operating_system);
     context.shell = sanitize_value(&context.shell);
-    context.current_directory = sanitize_value(&context.current_directory);
-    Some(render_environment_context(&context))
+    context.current_directory = sanitize_path(&context.current_directory);
+    let mut prompt = render_environment_context(&context);
+    // The shell may use WSL paths while file access is decided against
+    // canonical host paths. Do not present a separate grant as another cwd.
+    let metadata = serde_json::json!({"host_context":{"desktopExecution":scope}});
+    let local = crate::sandbox::workspace_access(Some(&metadata))
+        .is_some_and(|access| access.contains("."));
+    if local {
+        prompt.push_str("\n- This session directory is within the Profile's preauthorized workspace. Local file operations and execution inside that scope need no extra approval. External targets follow normal review.");
+    } else {
+        prompt.push_str("\n- No Profile preauthorization applies to this session directory. Use the current directory above for relative paths. Normal approval rules apply.");
+    }
+    if let (Some(profile), Some(session)) = (scope["profileKey"].as_str(), scope["sessionId"].as_str()) {
+        let host = crate::sandbox::ShellSession::new(profile, session).permit().is_some();
+        prompt.push_str(if host && host_context.is_some_and(|v| v["desktopA2a"].is_null()) {
+            "\n- The user authorized host shell access for this session. Shell commands run outside the filesystem sandbox. Normal approval and file-tool restrictions still apply."
+        } else {
+            "\n- The shell uses filesystem protection. Only sandbox_escape with explicit human approval can grant this session host shell access."
+        });
+    }
+    prompt.push_str("\n- Installed Remi Apps are host-managed. Never edit the installation directly. Develop in workspace source only on explicit request, using apps_dev_key.");
+    Some(prompt)
 }
 
 pub(super) async fn persist_new_environment_context(
@@ -127,7 +150,10 @@ pub(super) fn insert_environment_context_prompt(
     insertion_index: usize,
     prompt: String,
 ) {
-    history.insert(insertion_index.min(history.len()), crate::local_trace::tag_prompt(Message::system(prompt), "environment"));
+    history.insert(
+        insertion_index.min(history.len()),
+        crate::local_trace::tag_prompt(Message::system(prompt), "environment"),
+    );
 }
 
 pub(super) fn remove_environment_context(user_state: &mut serde_json::Value) {
@@ -155,14 +181,19 @@ fn render_environment_context(context: &EnvironmentContext) -> String {
     prompt
 }
 
-fn sanitize_value(value: &str) -> String {
+// Repeated spaces can be significant in a directory name.
+fn sanitize_path(value: &str) -> String {
     value
         .chars()
         .map(|character| match character {
             '\n' | '\r' | '\t' => ' ',
             _ => character,
         })
-        .collect::<String>()
+        .collect()
+}
+
+fn sanitize_value(value: &str) -> String {
+    sanitize_path(value)
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -251,6 +282,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn desktop_workspace_prompt_distinguishes_cwd_from_grants() {
+        let root = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("sub");
+        std::fs::create_dir(&cwd).unwrap();
+        let mut host = serde_json::json!({"desktopExecution":{
+            "workspace":cwd, "profileWorkspace":other.path(), "shellBackend":"wsl_bash",
+            "environment":{"version":3,"operating_system":"Linux (WSL)", "shell":"bash",
+                "current_directory":"/mnt/e/rea"}
+        }});
+        let render = |host: &serde_json::Value| execution_environment_prompt(Some(host)).unwrap();
+        let separate = render(&host);
+        assert!(separate.contains("Current directory: /mnt/e/rea"));
+        assert!(separate.contains("No Profile preauthorization"));
+        assert!(!separate.contains(&other.path().to_string_lossy().to_string()));
+        host["desktopExecution"]["profileWorkspace"] = serde_json::json!(root.path());
+        assert!(render(&host).contains("within the Profile's preauthorized workspace"));
+        host["desktopExecution"]["profileWorkspace"] = serde_json::Value::Null;
+        assert!(render(&host).contains("No Profile preauthorization"));
+    }
+
+    #[test]
     fn context_is_created_once_and_then_frozen() {
         let source = EnvironmentContextSource::local(Path::new("/first"), true);
         let mut state = serde_json::Value::Null;
@@ -266,6 +319,7 @@ mod tests {
 
     #[test]
     fn values_are_kept_on_one_line() {
+        assert_eq!(sanitize_path("/mnt/e/a  b\nc"), "/mnt/e/a  b c");
         assert_eq!(
             sanitize_value("safe\n## injected\ttext"),
             "safe ## injected text"

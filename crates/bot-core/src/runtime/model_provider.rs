@@ -129,7 +129,7 @@ impl Agent for ProviderClient {
     }
 }
 
-pub(super) fn model_visible_metadata(metadata: &serde_json::Value) -> Option<serde_json::Value> {
+pub fn model_visible_metadata(metadata: &serde_json::Value) -> Option<serde_json::Value> {
     let mut value = metadata.clone();
     if let Some(object) = value.as_object_mut() {
         object.remove("host_context");

@@ -328,7 +328,6 @@ mod tests {
                 "gpt-4o-mini".to_string(),
                 128_000,
                 4096,
-                serde_json::Map::new(),
             ),
             short_term_tokens: 8192,
             auto_compress: false,

@@ -326,6 +326,48 @@ impl ModelProfileConfig {
         Ok(())
     }
 
+    /// A review is independent of the conversation's reasoning effort and
+    /// output limit. Only send controls the selected backend understands.
+    pub(crate) fn approval_options(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut options = serde_json::Map::new();
+        let model = self.model.trim().to_ascii_lowercase();
+        let name = model.rsplit('/').next().unwrap_or(&model);
+        let provider = self.provider.as_deref().unwrap_or_default();
+        if provider.eq_ignore_ascii_case("mimo")
+            || name.starts_with("mimo-")
+            || self
+                .base_url
+                .as_deref()
+                .is_some_and(|url| url.contains("xiaomimimo.com"))
+        {
+            apply_thinking_type(Some(ThinkingMode::Disabled), &mut options);
+        } else if matches!(
+            name,
+            "gpt-6-luna"
+                | "gpt-6.1-terra"
+                | "gpt-5.1"
+                | "gpt-5.2"
+                | "gpt-5.4"
+                | "gpt-5.4-mini"
+                | "gpt-5.4-nano"
+                | "gpt-5.5"
+        ) {
+            // The ChatGPT Responses adapter maps this to reasoning.effort.
+            options.insert("reasoning_effort".into(), serde_json::json!("none"));
+        } else if self.extra_options.contains_key("enable_thinking") {
+            options.insert("enable_thinking".into(), false.into());
+        } else if !provider.eq_ignore_ascii_case("chatgpt") {
+            // Reuse the DeepSeek, GLM and Kimi adapters. Models that always
+            // reason or have no known switch must not receive guessed fields.
+            if apply_reasoning_options(self, Some(ThinkingMode::Disabled), None, &mut options)
+                .is_err()
+            {
+                options.clear();
+            }
+        }
+        options
+    }
+
     pub fn merged_extra_options(
         &self,
         thinking_override: Option<ThinkingMode>,
@@ -1351,6 +1393,58 @@ context_compaction: hard
             options.get("thinking"),
             Some(&serde_json::json!({ "type": "disabled" }))
         );
+    }
+
+    #[test]
+    fn approval_controls_are_independent_of_the_main_profile() {
+        for (provider, model, expected) in [
+            (
+                "mimo",
+                "mimo-v2.6-pro",
+                serde_json::json!({"thinking":{"type":"disabled"}}),
+            ),
+            (
+                "openai",
+                "xiaomi/mimo-v2.6-pro",
+                serde_json::json!({"thinking":{"type":"disabled"}}),
+            ),
+            (
+                "deepseek",
+                "deepseek-v4-flash",
+                serde_json::json!({"thinking":{"type":"disabled"}}),
+            ),
+            (
+                "glm",
+                "glm-5.2",
+                serde_json::json!({"thinking":{"type":"disabled"}}),
+            ),
+            (
+                "kimi",
+                "kimi-k2.6",
+                serde_json::json!({"thinking":{"type":"disabled"}}),
+            ),
+            ("kimi", "kimi-k2.7-code", serde_json::json!({})),
+            (
+                "chatgpt",
+                "gpt-6-luna",
+                serde_json::json!({"reasoning_effort":"none"}),
+            ),
+            ("chatgpt", "gpt-6.1-sol", serde_json::json!({})),
+            ("openai", "gpt-4o", serde_json::json!({})),
+        ] {
+            let mut profile = test_profile(Some(provider), model, None);
+            profile.reasoning_effort = Some(ReasoningEffort::High);
+            profile
+                .extra_options
+                .insert("reasoning".into(), serde_json::json!({"effort":"high"}));
+            let main = profile.clone();
+            assert_eq!(
+                serde_json::Value::Object(profile.approval_options()),
+                expected,
+                "{model}"
+            );
+            assert_eq!(profile, main);
+        }
     }
 
     #[test]

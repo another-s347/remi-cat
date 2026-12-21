@@ -74,11 +74,85 @@ pub fn skill_size(content: &str) -> Size {
 
 pub type Catalog = BTreeMap<String, Size>;
 
+pub type SegmentCounts = BTreeMap<String, u64>;
+pub type ToolSegments = BTreeMap<String, SegmentCounts>;
+
+/// Use only the exact segments that went into this snapshot. In particular, tool
+/// executions in this turn are not the outputs replayed from previous turns.
+pub fn input_segments(snapshot: &crate::ModelInputSnapshot) -> (SegmentCounts, ToolSegments) {
+    use crate::ModelInputSegmentCategory as Category;
+    let mut totals = SegmentCounts::new();
+    let mut tools = ToolSegments::new();
+    let mut calls = BTreeMap::new();
+    for segment in &snapshot.segments {
+        let Ok(Value::String(key)) = serde_json::to_value(&segment.category) else {
+            continue;
+        };
+        let tokens = u64::from(segment.token_estimate);
+        *totals.entry(key.clone()).or_default() += tokens;
+        // These formats come from model_input_snapshot_from_loop_input. A
+        // missing call must stay unattributed, never inferred from output text.
+        let name = match segment.category {
+            Category::ToolDefinition => segment
+                .title
+                .strip_prefix("Tool definition: ")
+                .map(str::to_owned),
+            Category::ToolInput => {
+                #[derive(serde::Deserialize)]
+                struct Call {
+                    id: String,
+                    function: Function,
+                }
+                #[derive(serde::Deserialize)]
+                struct Function {
+                    name: String,
+                }
+                let Ok(call) = serde_json::from_str::<Call>(&segment.content) else {
+                    continue;
+                };
+                let name = call.function.name;
+                if !call.id.is_empty() {
+                    calls.insert(call.id, name.clone());
+                }
+                Some(name)
+            }
+            Category::ToolOutput => {
+                let id = segment
+                    .title
+                    .strip_prefix("Pending tool result: ")
+                    .or_else(|| {
+                        segment
+                            .title
+                            .strip_prefix("Tool output ")?
+                            .split_once(" (")?
+                            .1
+                            .strip_suffix(')')
+                    });
+                id.and_then(|id| calls.get(id)).cloned()
+            }
+            _ => None,
+        };
+        if let Some(name) = name.filter(|n| !n.is_empty()) {
+            *tools.entry(key).or_default().entry(name).or_default() += tokens;
+        }
+    }
+    (totals, tools)
+}
+
 #[derive(Debug, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Activity {
+    Approval {
+        name: String,
+        phase: &'static str,
+        model_steps: u32,
+        checks: u32,
+        duration_ms: u64,
+        status: &'static str,
+    },
     Round {
-        segments: BTreeMap<String, u64>,
+        segments: SegmentCounts,
+        tool_segments: ToolSegments,
         #[serde(skip)]
         catalog: Catalog,
     },
@@ -303,16 +377,10 @@ impl RoundScope {
             provider: provider(profile),
             started: chrono::Utc::now().timestamp_millis(),
         }));
-        let mut segments = BTreeMap::new();
-        if let Some(snapshot) = snapshot {
-            for segment in &snapshot.segments {
-                if let Ok(Value::String(key)) = serde_json::to_value(&segment.category) {
-                    *segments.entry(key).or_default() += u64::from(segment.token_estimate);
-                }
-            }
-        }
+        let (segments, tool_segments) = snapshot.map(input_segments).unwrap_or_default();
         ctx.event(Activity::Round {
             segments,
+            tool_segments,
             catalog: catalog(),
         });
         for skill in injected {
@@ -331,6 +399,62 @@ impl RoundScope {
 
 pub(crate) fn loaded_skill(doc: &SkillDocument) {
     let _ = CURRENT.try_with(|ctx| ctx.skill(doc, false));
+}
+
+/// One agent run, independent of per-request token meters and human wait time.
+pub(crate) struct ApprovalMeter {
+    ctx: Option<Context>,
+    started: Instant,
+    provider: String,
+    model: String,
+    name: String,
+    phase: &'static str,
+    pub model_steps: u32,
+    pub checks: u32,
+    pub status: &'static str,
+}
+
+impl ApprovalMeter {
+    pub fn new(provider: String, model: &str, name: &str, phase: &'static str) -> Self {
+        Self {
+            ctx: CURRENT.try_with(Clone::clone).ok(),
+            started: Instant::now(),
+            provider,
+            model: model.to_owned(),
+            name: name.to_owned(),
+            phase,
+            model_steps: 0,
+            checks: 0,
+            status: "cancelled",
+        }
+    }
+}
+
+impl Drop for ApprovalMeter {
+    fn drop(&mut self) {
+        let duration_ms = self.started.elapsed().as_millis() as u64;
+        tracing::info!(tool=%self.name, model=%self.model, phase=self.phase, status=self.status,
+            model_steps=self.model_steps, checks=self.checks, duration_ms, "approval_agent.completed");
+        if let Some(ctx) = self.ctx.take() {
+            (ctx.sink)(Record {
+                provider: std::mem::take(&mut self.provider),
+                model: std::mem::take(&mut self.model),
+                purpose: "approval",
+                session: ctx.session,
+                message: ctx.round.as_ref().map(|r| r.message.clone()),
+                ended_ms: chrono::Utc::now().timestamp_millis(),
+                counts: Counts::default(),
+                activity: Some(Activity::Approval {
+                    name: std::mem::take(&mut self.name),
+                    phase: self.phase,
+                    model_steps: self.model_steps,
+                    checks: self.checks,
+                    duration_ms,
+                    status: self.status,
+                }),
+            });
+        }
+    }
 }
 
 pub(crate) struct ToolMeter {
