@@ -107,9 +107,9 @@ async fn live_review_fork_child_and_delivery_regressions() -> anyhow::Result<()>
         let mut replies = FeishuReplyStream::new(gateway.clone(),chat_id.clone(),invalid_anchor.clone());
         let error = {
         let mut reply_option = Some(&mut replies);
-        let mut forwarder = FeishuEventForwarder {runtime:&runtime,platform:"feishu",msg:&invalid_message,session_id:&source_session,debug_enabled:false,gateway:Some(&gateway),replies:&mut reply_option,state:FeishuForwarderState::new(protocol,invalid_anchor)};
+        let mut forwarder = FeishuEventForwarder {runtime:&runtime,platform:"feishu",msg:&invalid_message,session_id:&source_session,debug_enabled:false,gateway:Some(&gateway),replies:&mut reply_option,output_protocol:&protocol,state:FeishuForwarderState::new(invalid_anchor)};
         forwarder.forward_core_event(CoreChatEvent::ResponseCompleted {message_id:"failure-probe".into(),text:format!("{marker} expected delivery rejection")}).await;
-        forwarder.commit_final_output().await.expect_err("real Feishu rejection must propagate")
+        forwarder.progress().commit_final_output().await.expect_err("real Feishu rejection must propagate")
         };
         evidence["real_api_delivery_failure_propagated"] = true.into();
         evidence["delivery_failure"] = format!("{error:#}").into();

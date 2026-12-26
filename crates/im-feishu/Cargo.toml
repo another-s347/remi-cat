@@ -3,6 +3,9 @@ name = "im-feishu"
 version = "0.1.7"
 edition = "2021"
 
+[features]
+test-server = []
+
 [dependencies]
 tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = { version = "0.21", features = ["rustls-tls-webpki-roots"] }

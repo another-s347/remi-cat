@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 
 #[derive(Debug, Clone)]
 struct PartialToolActivity {
+    output_hidden: bool,
     id: String,
     name: String,
     arguments_delta: String,
@@ -18,6 +19,7 @@ struct PartialToolActivity {
 struct Round {
     text: String,
     reasoning: String,
+    provider_state: Option<Value>,
     tools: Vec<PartialToolActivity>,
 }
 
@@ -67,6 +69,9 @@ impl PartialTurnRecorder {
             let Some(map) = metadata.as_object_mut() else {
                 continue;
             };
+            if tool.output_hidden {
+                map.insert("output_hidden".into(), json!(true));
+            }
             if let Some((_, success, elapsed)) = &tool.result {
                 map.insert("tool_success".into(), json!(success));
                 map.insert("tool_elapsed_ms".into(), json!(elapsed));
@@ -168,6 +173,7 @@ impl PartialTurnRecorder {
         }
         let tools = &mut self.round().tools;
         tools.push(PartialToolActivity {
+            output_hidden: false,
             id,
             name,
             arguments_delta: String::new(),
@@ -176,6 +182,12 @@ impl PartialTurnRecorder {
             result: None,
         });
         tools.last_mut().unwrap()
+    }
+
+    pub(super) fn on_provider_state(&mut self, value: Value) {
+        if let Some(round) = self.rounds.last_mut().filter(|r| !r.tools.is_empty()) {
+            round.provider_state = Some(value);
+        }
     }
 
     pub(crate) fn on_tool_start(&mut self, id: String, name: String) {
@@ -193,6 +205,12 @@ impl PartialTurnRecorder {
         {
             tool.arguments_delta.push_str(delta);
         }
+    }
+
+    pub(super) fn on_hidden_tool_call(&mut self, id: String, name: String, args: Value) {
+        let tool = self.tool(id, name);
+        tool.arguments = Some(args);
+        tool.output_hidden = true;
     }
 
     pub(crate) fn on_tool_call(&mut self, id: String, name: String, args: Value) {
@@ -284,6 +302,9 @@ impl PartialTurnRecorder {
                     .arguments
                     .or_else(|| serde_json::from_str(&tool.arguments_delta).ok());
                 let mut metadata = json!({});
+                if tool.output_hidden {
+                    metadata["output_hidden"] = json!(true);
+                }
                 if arguments.is_none() && !tool.arguments_delta.is_empty() {
                     metadata["partial_arguments"] = json!(tool.arguments_delta);
                 }
@@ -318,6 +339,11 @@ impl PartialTurnRecorder {
             }
             if !calls.is_empty() {
                 assistant.tool_calls = Some(calls);
+                if let Some(state) = round.provider_state {
+                    if let Some(meta) = assistant.metadata.get_or_insert_with(|| json!({})).as_object_mut() {
+                        meta.insert("provider_state".into(), state);
+                    }
+                }
             }
             messages.push(assistant);
             messages.extend(results);

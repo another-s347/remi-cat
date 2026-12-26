@@ -10,9 +10,21 @@ This crate owns the low-level runtime boundary:
 - drive model streams through `CoreAgentLoop`
 - surface `CoreDriveEvent::ToolDispatch` when the model needs tools
 
-It does not execute tools or emit product-level UI events. Callers such as `bot-core`
+The loop driver does not execute tools or emit product-level UI events. Callers such as `bot-core`
 own approval, hooks, local/dynamic tool routing, `ToolCallResult` events, history,
 state persistence, and channel-specific rendering.
+
+The optional `providers` module adapts a host-owned `ProviderToolRegistry` to two paths:
+
+- Use `RunProviders::bind` with an invocation ID, profile and session. Hold its lease with the run resources. Never use a global current client. Dropping a lease stops new lookups; cancellation of an already acquired call is a separate operation.
+- Use `invoke_json` for internal capabilities. `JsonProvider` passes only the method and arguments to the handler and returns one JSON result. Validate arguments and enforce user consent at the destination. Neither a catalog entry nor a route ID grants access.
+- Use `model_tool` only to register a reviewed, model-visible definition with a host-selected risk level. The resolver must validate the caller and resolve the current run's snapshot. The adapter never opts into overriding builtins.
+
+For client-owned execution, a host tool can return `providers::suspend(name, arguments)`
+after checking the current run's offer. The driver emits `CatEvent::NeedToolExecution`.
+Only the owning client may resolve that step. On success the driver re-enters the
+same tool with `ResumePayload`; consume the result before starting any work. Never
+repeat the original side effects. Failure resumes the loop as a tool error.
 
 ```rust,no_run
 use bot_runtime_core::{

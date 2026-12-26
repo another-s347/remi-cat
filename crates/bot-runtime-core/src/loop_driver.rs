@@ -86,6 +86,7 @@ pub enum CoreCancelKind {
 
 #[derive(Debug, Clone)]
 pub enum CoreDriveEvent {
+    ModelRetry(remi_agentloop::types::ModelRetry),
     Text(String),
     Thinking(String),
     ThinkingDelta(String),
@@ -192,6 +193,10 @@ impl CoreLoopDriver {
     fn drive_event(&mut self, event: AgentEvent) -> CoreDriveEvent {
         match event {
             AgentEvent::TextDelta(delta) => CoreDriveEvent::Text(delta),
+            AgentEvent::Custom { event_type, extra } if event_type == "model_retry" => {
+                serde_json::from_value(extra).map(CoreDriveEvent::ModelRetry)
+                    .unwrap_or(CoreDriveEvent::Ignored)
+            }
             AgentEvent::ThinkingDelta(delta) => CoreDriveEvent::ThinkingDelta(delta),
             AgentEvent::ThinkingEnd { .. } => CoreDriveEvent::Thinking(String::new()), // signal phase end; content already streamed via deltas
             AgentEvent::ToolCallStart { id, name } => CoreDriveEvent::ToolCallStart { id, name },

@@ -113,6 +113,129 @@ pub(crate) fn is_shell_command(tool: &str, args: &Value) -> bool {
     }
 }
 
+// Restrict direct expansion to well-known environment metadata. A full
+// dump can include inherited credentials outside the runtime's secret store.
+fn ordinary_variable(name: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "PATH",
+        "HOME",
+        "PWD",
+        "USER",
+        "USERNAME",
+        "USERPROFILE",
+        "SHELL",
+        "TERM",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "LANG",
+        "LC_ALL",
+        "OS",
+        "SYSTEMROOT",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PATHEXT",
+        "COMSPEC",
+        "PROCESSOR_ARCHITECTURE",
+        "JAVA_HOME",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "GOPATH",
+        "GOROOT",
+        "NODE_ENV",
+        "VIRTUAL_ENV",
+        "CONDA_PREFIX",
+        "WSL_DISTRO_NAME",
+    ];
+    NAMES.contains(&name)
+}
+
+pub(super) fn ordinary_bash_environment(command: &str) -> bool {
+    let command = command.trim();
+    if command == "compgen -e" {
+        return true;
+    }
+    if let Some(names) = command.strip_prefix("printenv ") {
+        return !names.is_empty()
+            && !names.contains(['\n', '\r'])
+            && names.split_ascii_whitespace().all(ordinary_variable);
+    }
+    let Some(arg) = command.strip_prefix("echo ") else {
+        return false;
+    };
+    let arg = arg
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(arg);
+    arg.strip_prefix("${")
+        .and_then(|s| s.strip_suffix('}'))
+        .or_else(|| arg.strip_prefix('$'))
+        .is_some_and(ordinary_variable)
+}
+
+// One native cmdlet with literal filesystem arguments. PowerShell has its
+// own providers, redirections and expressions, so never parse it as Bash.
+pub(super) fn readonly_powershell(command: &str) -> bool {
+    let upper = command.trim().to_ascii_uppercase();
+    if upper == "GET-CHILDITEM ENV: -NAME"
+        || ["$ENV:", "GET-ITEM ENV:", "GET-CONTENT ENV:", "TEST-PATH ENV:"]
+            .iter().any(|prefix| upper.strip_prefix(prefix).is_some_and(ordinary_variable))
+    {
+        return true;
+    }
+    if context::sensitive_target(command)
+        || !command
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b" ._-/\\:'".contains(&b))
+    {
+        return false;
+    }
+    let command = command.to_ascii_lowercase();
+    let Some((cmd, rest)) = command.trim().split_once(' ') else {
+        return matches!(
+            command.trim(),
+            "get-location" | "get-date" | "get-childitem" | "get-process"
+        );
+    };
+    if !matches!(
+        cmd,
+        "get-childitem" | "get-item" | "get-content" | "test-path" | "resolve-path"
+    ) {
+        return false;
+    }
+    let mut has_path = false;
+    for value in rest.split_ascii_whitespace() {
+        if matches!(
+            value,
+            "-path" | "-literalpath" | "-file" | "-directory" | "-name" | "-force"
+        ) {
+            continue;
+        }
+        let path = value
+            .strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))
+            .unwrap_or(value);
+        let path = path.replace('\\', "/");
+        if path.ends_with('.') && path != "." && path != ".." {
+            return false;
+        }
+        let local_drive = path.as_bytes().get(1..3) == Some(b":/")
+            && path.as_bytes()[0].is_ascii_alphabetic()
+            && !path[2..].contains(':');
+        if has_path
+            || path.is_empty()
+            || path.contains('\'')
+            || path.starts_with('-')
+            || path.starts_with("//")
+            || (path.contains(':') && !local_drive)
+        {
+            return false;
+        }
+        has_path = true;
+    }
+    has_path || cmd == "get-childitem"
+}
+
 pub(super) fn assessment(risk: ToolRiskLevel) -> ToolRiskAssessment {
     match risk {
         ToolRiskLevel::Safe => ToolRiskAssessment::Known(risk),
@@ -198,17 +321,28 @@ impl ToolApprovalManager {
         reviewer: Option<&ModelApprovalReviewer>,
     ) {
         self.redact_for_review(request, args);
+        if self.session_policy(&request.session_id).await == ApprovalSessionPolicy::AllowAll {
+            // Keep the request so the executor binds any write grant to this exact call.
+            return;
+        }
         let tool = &request.tool_name;
         let command = shell_command_arg(args).unwrap_or_default();
         let sensitive = context::sensitive_target(command);
         let script = investigation::references_script(command);
-        let warned = context::warnings(metadata).is_some() || context::credential_query(command);
         let workspace = self.shell.workspace(metadata);
         let action = self.shell.action(workspace, tool, command);
         let declared = self.custom_tool_risk(tool, args, metadata);
         let risk = classify_tool_risk(tool, args);
+        // Unknown commands (including learned exceptions) still need the
+        // model to interpret free-form warnings. Scope the built-in fast path.
+        let warned = context::shell_credential_query(command)
+            || (context::warnings(metadata).is_some()
+                && (risk != ToolRiskLevel::Safe || context::warning_applies(metadata, tool, args)));
         let complete = request.verified_args().is_some() && !command.trim().is_empty();
-        let high = is_destructive_shell_command(command) || declared == Some(ToolRiskLevel::Risky);
+        // A request for extra writes must not inherit a read-only verdict
+        // or a learned allowance for the same command text.
+        let extra_writes = args.get("write_dirs").is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty()));
+        let high = extra_writes || is_destructive_shell_command(command) || declared == Some(ToolRiskLevel::Risky);
         // A high-risk match always goes to the reviewer, even after repeated
         // low verdicts. Only genuine misses participate in learning.
         let learn_key = if complete
@@ -260,7 +394,9 @@ impl ToolApprovalManager {
             request.review = Some(review);
             return;
         }
-        let reason = if !complete {
+        let reason = if extra_writes {
+            "Review the command and the requested write_dirs. These directories will be writable by the command and its children.".to_owned()
+        } else if !complete {
             "The complete command could not be verified.".to_owned()
         } else if sensitive || warned {
             "Check sensitive access and applicable skill warnings.".to_owned()

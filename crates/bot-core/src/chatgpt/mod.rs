@@ -5,6 +5,7 @@ pub use credential::{
     model_auth_key_from_env, model_auth_key_from_values, resolve_model_credential, ModelCredential,
 };
 mod responses;
+mod secrets;
 pub use auth::{ChatGptAuthManager, LoginAttempt, LoginCallback};
 pub use responses::ChatGptResponsesClient;
 pub const API_BASE: &str = "https://api.openai.com/v1";

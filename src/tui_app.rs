@@ -2189,9 +2189,6 @@ impl TuiApp {
                     self.pending_approval = None;
                 }
                 self.approval_state = "resolved";
-                if decision == ToolApprovalDecision::Deny {
-                    self.cancel_active_tool_cells("tool approval denied by user");
-                }
                 self.upsert_approval_cell(approval_cell(
                     &request,
                     "resolved",
@@ -4279,7 +4276,7 @@ fn forward_cat_event_to_tui(event: CatEvent, tx: &mpsc::UnboundedSender<BotEvent
         CatEvent::ToolCallArgumentsDelta { id, delta } => {
             let _ = tx.send(BotEvent::ToolArgs { id, delta });
         }
-        CatEvent::ToolCall { id, name, args } => {
+        CatEvent::ToolCall { id, name, args, .. } => {
             let _ = tx.send(BotEvent::ToolCall {
                 id,
                 name,
@@ -5982,6 +5979,7 @@ mod tests {
             sender_username: None,
             role: "supervisor".to_string(),
             text: "Inspect the current node only.".to_string(),
+            images: Vec::new(),
             timestamp: None,
             tool_call_id: None,
             tool_calls: None,
@@ -6019,6 +6017,7 @@ mod tests {
             sender_username: None,
             role: "tool".to_string(),
             text: pretty.response.clone().unwrap(),
+            images: Vec::new(),
             timestamp: None,
             tool_call_id: Some("call-agent".to_string()),
             tool_calls: None,
@@ -6186,7 +6185,7 @@ mod tests {
         mark_tool_cells_cancelled(
             &mut cells,
             &["call-1".to_string(), "call-2".to_string()],
-            "tool approval denied by user",
+            "user stopped the turn",
         );
 
         assert!(cells
@@ -6195,7 +6194,7 @@ mod tests {
         assert!(cells.iter().all(|cell| cell.meta.contains("cancelled")));
         assert!(cells
             .iter()
-            .all(|cell| cell.body.contains("tool approval denied by user")));
+            .all(|cell| cell.body.contains("user stopped the turn")));
     }
 
     #[test]
@@ -6491,6 +6490,7 @@ mod tests {
     #[test]
     fn background_tasks_use_the_same_semantic_formatter() {
         let task = bot_core::ToolTaskRecord {
+            output_hidden: false,
             task_id: "task-1".to_string(),
             thread_id: "thread-1".to_string(),
             run_id: "run-1".to_string(),

@@ -33,7 +33,9 @@ async fn reviewer_with_finish(
             let prompt: Value =
                 serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
             if prompt["tool"] == "desktop_operation" {
-                assert_eq!(prompt["transcript"]["user_task"],"更改项目设置");
+                if prompt["arguments"]["operation"] == "credentials.set" {
+                    assert_eq!(prompt["transcript"]["user_task"],"更改项目设置");
+                }
                 assert!(prompt["arguments"].get("caller").is_none());
                 assert!(!body.to_string().contains("private-value"));
             }
@@ -45,6 +47,7 @@ async fn reviewer_with_finish(
             }
             assert!(system.starts_with(prompts::RISK_POLICY));
             assert!(system.contains("简体中文"));
+            assert!(system.contains("\"ask\""));
             if prompt["arguments"]["command"] == "pwd" && risk == "risky" {
                 assert_eq!(
                     prompt["skill_warnings"],
@@ -67,6 +70,21 @@ async fn reviewer_with_finish(
                 }
             }
             let command = prompt["arguments"]["command"].as_str();
+            if risk == "recall" || risk == "repeat-history" || risk == "cross-session" {
+                let evidence = &prompt["investigation"];
+                let previous = evidence["observations"].as_array().unwrap();
+                let answer = if risk == "cross-session" {
+                    json!({"inspect":{"operation":"history","session_id":"elsewhere","index":0}})
+                } else if previous.is_empty() || risk == "repeat-history" {
+                    json!({"inspect":{"operation":"history","index":0}})
+                } else {
+                    assert_eq!(previous[0]["result"]["text"],"修复 Graphmap 项目并签发开发密钥。");
+                    assert_eq!(evidence["history_remaining"],2);
+                    assert!(prompt["transcript"]["user_task"].as_str().unwrap().ends_with("按刚才的方案继续。"));
+                    json!({"risk":"risky","decision":"allow","reason":"用户已授权指定项目开发。","concerns":[]})
+                };
+                return axum::Json(json!({"choices":[{"message":{"content":answer.to_string()}}]}));
+            }
             if risk == "inspect-removal" {
                 assert_eq!(prompt["tool"], "fs_remove");
                 assert_eq!(prompt["arguments"]["recursive"], true);
@@ -126,7 +144,14 @@ async fn reviewer_with_finish(
             } else {
                 &risk
             };
+            if matches!(risk, "hidden" | "strict_hidden" | "hidden_safe") {
+                assert_eq!(system.contains("allow_redacted"), risk != "strict_hidden");
+            }
             let content = match risk {
+                "slow" => std::future::pending::<Value>().await,
+                "ask" => json!({"risk":"risky","decision":"ask","reason":"需要核实目标范围。","concerns":[]}),
+                "hidden" | "strict_hidden" => json!({"risk":"risky","decision":"allow_redacted","reason":"已授权查看本机环境。","concerns":[]}),
+                "hidden_safe" => json!({"risk":"safe","decision":"allow_redacted","reason":"输出可能包含隐私。","concerns":[]}),
                 "allowed" => json!({"risk":"risky","decision":"allow","reason":"用户已明确授权当前目标。","concerns":[]}),
                 "denied" => json!({"risk":"risky","decision":"deny","reason":"用户未授权此目标。","concerns":[]}),
                 "safe" => json!({"risk":"safe","decision":"allow","reason":reason,"concerns":[]}),
@@ -225,7 +250,7 @@ async fn shell_routes_misses_and_high_risk_before_grants() {
     for (tool, cmd) in [
         ("bash", "whoami; id; sudo -n true 2>&1 | head -2"),
         ("workspace_bash", "cargo --version"),
-        ("powershell", "Get-Location"),
+        ("powershell", "Get-Unknown"),
         ("ssh", "unknown-tool --help"),
         ("acp_bash", "unknown-tool --version"),
     ] {
@@ -307,6 +332,11 @@ async fn learns_only_repeated_exact_low_misses_and_persists_across_restarts() {
     let (low, calls) = reviewer("safe").await;
     let (medium, _) = reviewer("risky").await;
     let cmd = "cargo --version";
+    let (hidden, hidden_calls) = reviewer("hidden_safe").await;
+    for _ in 0..3 {
+        assess(&manager, Some(&hidden), "bash", cmd).await;
+    }
+    assert_eq!(hidden_calls.load(Ordering::SeqCst), 3);
     assess(&manager, Some(&low), "bash", cmd).await;
     assess(&manager, Some(&medium), "bash", cmd).await;
     for _ in 0..2 {
@@ -326,7 +356,8 @@ async fn learns_only_repeated_exact_low_misses_and_persists_across_restarts() {
     let json: Value = serde_json::from_str(&report).unwrap();
     let counts = json.as_object().unwrap().values().next().unwrap();
     assert_eq!(counts["active"], true);
-    assert_eq!(counts["seen"], 4);
+    assert_eq!(counts["seen"], 7);
+    assert_eq!(counts["safe"], 6);
     assert_eq!(counts["risky"], 1);
     let other =
         ToolApprovalManager::for_workspace(dir, Path::new("/other"), redactor.clone(), None);
@@ -446,8 +477,6 @@ async fn smart_decides_once_and_strict_only_advises() {
     for (reply, metadata, expected) in [
         ("allowed",Some(&task),ApprovalResolution::Approved),
         ("denied",Some(&task),ApprovalResolution::Denied),
-        ("risky",Some(&task),ApprovalResolution::Denied),
-        ("allowed",None,ApprovalResolution::Denied),
     ] {
         let manager = ToolApprovalManager::new();
         let (model, calls) = reviewer(reply).await;
@@ -469,6 +498,90 @@ async fn smart_decides_once_and_strict_only_advises() {
         assert_eq!(rx.await.unwrap(), ToolApprovalDecision::Deny);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
+}
+
+#[tokio::test]
+async fn smart_hands_uncertain_or_slow_reviews_to_the_user() {
+    let task = json!({"__approval_transcript":{"user_task":"查看本机环境变量"}});
+    for (reply, metadata) in [
+        ("ask", Some(&task)),
+        ("risky", Some(&task)),
+        ("allowed", None),
+        ("hidden", None),
+        ("slow", Some(&task)),
+    ] {
+        let manager = ToolApprovalManager::new();
+        let (model, _) = reviewer(reply).await;
+        let start = std::time::Instant::now();
+        let request = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            assess_tool(&manager, &model, "bash", json!({"command":"printenv"}), metadata),
+        ).await.expect("smart review must time out before 15 seconds");
+        let (wait, events) = manager.start_reviewed_request(request.clone()).await;
+        let ApprovalWait::Pending(rx) = wait else { panic!("must ask for {reply}") };
+        let ApprovalEvent::Requested(card) = &events[0] else { panic!("missing card") };
+        let reason = &card.review.as_ref().unwrap().reason;
+        assert!(reason.starts_with("请你决定") && !reason.contains("建议拒绝"), "{reason}");
+        if reply == "slow" {
+            assert!(start.elapsed().as_secs() >= 10 && reason.contains("10 秒"), "{reason}");
+        }
+        if reply == "ask" {
+            assert!(reason.contains("需要核实目标范围"));
+        }
+        manager.decide(&request.id, ToolApprovalDecision::AllowOnce).await.unwrap();
+        assert_eq!(rx.await.unwrap(), ToolApprovalDecision::AllowOnce);
+    }
+}
+
+#[tokio::test]
+async fn allow_all_skips_reviews_only_in_the_selected_session() {
+    let manager = ToolApprovalManager::new();
+    let (model, calls) = reviewer("denied").await;
+    manager.set_session_policy("test", ApprovalSessionPolicy::AllowAll).await;
+    let args = json!({"command":"rm -rf ./build"});
+    let request = assess_tool(&manager, &model, "bash", args.clone(), None).await;
+    let (wait, events) = manager.start_reviewed_request(request).await;
+    assert!(matches!(wait, ApprovalWait::Immediate(ApprovalResolution::Approved)));
+    assert!(events.is_empty());
+    assert!(route_tool(&manager, &model, "fs_remove", json!({"path":"src","recursive":true}), None).await.is_none());
+    let model = Arc::new(model);
+    let host = json!({"operation":"settings.set","input":{"key":"site"}});
+    let run = |session: &str| scope_review(
+        manager.clone(), Some(model.clone()), session.into(), None, review_host_operation(&host)
+    );
+    assert!(matches!(run("test").await, HostDecision::Allow));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(matches!(run("other").await, HostDecision::Deny(_)));
+    manager.set_session_policy("test", ApprovalSessionPolicy::Smart).await;
+    let request = assess_tool(&manager, &model, "bash", args, None).await;
+    assert!(matches!(manager.start_reviewed_request(request).await.0,
+        ApprovalWait::Immediate(ApprovalResolution::Denied)));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn smart_can_hide_results_without_bypassing_authorization_or_learning_plain_allow() {
+    let task = json!({"__approval_transcript":{"user_task":"查看本机环境变量"}});
+    for (reply, metadata, expected) in [
+        ("hidden", Some(&task), ApprovalResolution::ApprovedHidden),
+        ("hidden_safe", Some(&task), ApprovalResolution::ApprovedHidden),
+    ] {
+        let manager = ToolApprovalManager::new();
+        let (model, calls) = reviewer(reply).await;
+        for _ in 0..4 {
+            let request = assess_tool(&manager, &model, "bash", json!({"command":"printenv"}), metadata).await;
+            let (wait, events) = manager.start_reviewed_request(request).await;
+            assert!(matches!(wait, ApprovalWait::Immediate(value) if value == expected), "{reply}");
+            assert!(events.is_empty());
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+    let manager = ToolApprovalManager::new();
+    manager.set_session_policy("test", ApprovalSessionPolicy::Strict).await;
+    let (model, calls) = reviewer("strict_hidden").await;
+    let request = assess_tool(&manager, &model, "bash", json!({"command":"printenv"}), Some(&task)).await;
+    assert!(matches!(manager.start_reviewed_request(request).await.0, ApprovalWait::Pending(_)));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 async fn assess_tool(
@@ -512,6 +625,21 @@ fn bound_metadata(root: &Path, cwd: &Path) -> Value {
         "profileWorkspace": root,
         "shellBackend": "wsl_bash"
     }}})
+}
+
+#[tokio::test]
+async fn extra_writes_go_to_review_even_for_a_read_only_command() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().join("project");
+    fs::create_dir(&work).unwrap();
+    let manager = local_manager(&work);
+    let (model, calls) = reviewer("risky").await;
+    let meta = bound_metadata(&work, &work);
+    let args = json!({"command":"ls","write_dirs":[tmp.path()]});
+    let request = assess_tool(&manager, &model, "bash", args.clone(), Some(&meta)).await;
+    assert_eq!(request.verified_args(), Some(args));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(!manager.automatically_approves(&request).await);
 }
 
 #[tokio::test]
@@ -657,9 +785,16 @@ async fn routine_tools_skip_approval_in_both_modes_even_with_long_memory() {
     let tmp = tempfile::tempdir().unwrap();
     let manager = local_manager(tmp.path());
     let (model, calls) = reviewer("risky").await;
+    let task_id = uuid::Uuid::new_v4().to_string();
+    let meta = json!({"__approval_skill_warnings":["高风险：删除文件、发布应用前需用户确认"]});
+    fs::write(tmp.path().join("lib.rs"), "fn old() {}\n").unwrap();
     for mode in [ApprovalSessionPolicy::Smart, ApprovalSessionPolicy::Strict] {
         manager.set_session_policy("test", mode).await;
         for (tool, args) in [
+            ("tool_tasks", json!({"action":"list"})),
+            ("tool_tasks", json!({"action":"get","task_id":task_id,"limit":10})),
+            ("tool_tasks", json!({"action":"cancel","task_id":task_id})),
+            ("apply_patch", json!({"patch":"--- a/lib.rs\n+++ b/lib.rs\n@@ -1 +1 @@\n-fn old() {}\n+fn publish() {} // 删除文件\n"})),
             (
                 "memory__upsert_named",
                 json!({"name":"rea-project-setup.md","content":"项目环境与运行经验".repeat(500)}),
@@ -677,12 +812,10 @@ async fn routine_tools_skip_approval_in_both_modes_even_with_long_memory() {
                 json!({"url":"https://example.com/file.zip","path":"file.zip"}),
             ),
         ] {
-            assert!(
-                route_tool(&manager, &model, tool, args, None)
-                    .await
-                    .is_none(),
-                "{tool}"
-            );
+            for metadata in [None, Some(&meta)] {
+                let request = route_tool(&manager, &model, tool, args.clone(), metadata).await;
+                assert!(request.is_none(), "{tool} {mode:?} {metadata:?}");
+            }
         }
     }
     assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -848,7 +981,8 @@ async fn long_memory_and_keyed_app_warnings_use_full_safe_review_inputs() {
     let manager = ToolApprovalManager::new();
     let (model, calls) = reviewer("safe").await;
     assert!(manager.review_text("devKey: private-value").is_none());
-    let meta = json!({"__approval_skill_warnings":["高风险：删除文件"]});
+    manager.register_custom_tool_risk("apps_call", ToolRiskLevel::Safe).unwrap();
+    let meta = json!({"__approval_skill_warnings":["高风险：memory__upsert_named、preview.screenshot"]});
     for (tool, args) in [
         ("memory__upsert_named", json!({"name":"notes","content":"a".repeat(4000)})),
         ("apps_call", json!({"operation":"preview.screenshot","devKey":"private-value","input":{}})),
@@ -919,6 +1053,111 @@ async fn sensitive_reads_and_edits_never_take_the_safe_path() {
 }
 
 #[tokio::test]
+async fn unknown_names_do_not_impose_a_risk_floor_or_override_host_permissions() {
+    let manager = ToolApprovalManager::new();
+    let (model, calls) = reviewer("safe").await;
+    manager
+        .register_custom_tool_risk("upload_status", ToolRiskLevel::Safe)
+        .unwrap();
+    manager
+        .register_custom_tool_risk("lookup", ToolRiskLevel::Risky)
+        .unwrap();
+    assert!(
+        route_tool(&manager, &model, "upload_status", json!({}), None)
+            .await
+            .is_none()
+    );
+    let lookup = assess_tool(&manager, &model, "lookup_sender", json!({}), None).await;
+    assert_eq!(lookup.risk, ToolRiskLevel::Safe);
+    let protected = assess_tool(&manager, &model, "lookup", json!({}), None).await;
+    assert_eq!(protected.risk, ToolRiskLevel::Risky);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn routine_lookups_skip_review_without_exempting_writes_or_external_turns() {
+    let manager = ToolApprovalManager::new();
+    let (model, calls) = reviewer("risky").await;
+    for mode in [ApprovalSessionPolicy::Smart, ApprovalSessionPolicy::Strict] {
+        manager.set_session_policy("test", mode).await;
+        for (tool, args) in [
+            ("codex", json!({"task_id":"existing"})),
+            (
+                "acp__remi",
+                json!({"task_id":"existing","action":"poll","wait_ms":10}),
+            ),
+            ("search", json!({"query":"token"})),
+            ("rg", json!({"args":["-n","password","src"]})),
+            ("rg", json!({"args":["access_token"]})),
+        ] {
+            assert!(
+                route_tool(&manager, &model, tool, args, None)
+                    .await
+                    .is_none(),
+                "{tool}"
+            );
+        }
+        for (tool, command) in [
+            ("bash", "grep -n API_KEY src/main.rs"),
+            ("bash", "rg token src"),
+            ("bash", "printenv PATH HOME"),
+            ("bash", "echo \"$JAVA_HOME\""),
+            ("bash", "compgen -e"),
+            ("powershell", "Get-Item Env:PATH"),
+            ("powershell", "$env:Path"),
+            ("powershell", "Get-ChildItem Env: -Name"),
+            ("powershell", "Get-Location"),
+            ("powershell", "Get-ChildItem -Path 'src' -File"),
+            ("powershell", r"Get-Content -LiteralPath C:\src\main.rs"),
+            ("powershell", "Test-Path README.md"),
+        ] {
+            let request = assess(&manager, Some(&model), tool, command).await;
+            assert_eq!(request.risk, ToolRiskLevel::Safe, "{command}");
+        }
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    for (tool, args) in [
+        ("codex", json!({"message":"start"})),
+        ("acp__other", json!({"task_id":"  ","message":"run"})),
+        (
+            "acp__remi",
+            json!({"task_id":"id","action":"poll","message":"run"}),
+        ),
+        ("im_upload", json!({"path":"report.txt"})),
+        ("rg", json!({"args":["token",".env"]})),
+        ("rg", json!({"args":["--pre","program","token","src"]})),
+        ("bash", json!({"command":"printenv API_KEY"})),
+        ("bash", json!({"command":"env | grep token"})),
+        ("powershell", json!({"command":"Get-Content .env"})),
+        ("powershell", json!({"command":"Get-Item Env:API_KEY"})),
+        ("powershell", json!({"command":"Get-ChildItem Env:"})),
+        ("bash", json!({"command":"printenv"})),
+        ("bash", json!({"command":"env"})),
+        ("bash", json!({"command":"env OTHER=1 ./program"})),
+        ("bash", json!({"command":"printenv PATH\n./program"})),
+        ("bash", json!({"command":"echo $PATH; ./program"})),
+        (
+            "powershell",
+            json!({"command":"Get-Location; Set-Content notes.txt hello"}),
+        ),
+        (
+            "powershell",
+            json!({"command":"Get-Content $(Get-Location)"}),
+        ),
+        ("powershell", json!({"command":"Get-Content file > output"})),
+        (
+            "powershell",
+            json!({"command":"Get-Location","write_dirs":["C:/data"]}),
+        ),
+    ] {
+        let before = calls.load(Ordering::SeqCst);
+        let request = assess_tool(&manager, &model, tool, args, None).await;
+        assert_eq!(request.risk, ToolRiskLevel::Risky, "{tool}");
+        assert_eq!(calls.load(Ordering::SeqCst), before + 1, "{tool}");
+    }
+}
+
+#[tokio::test]
 async fn credential_searches_are_reviewed_even_for_read_only_tools() {
     let manager = ToolApprovalManager::new();
     let (model, calls) = reviewer("risky").await;
@@ -937,7 +1176,7 @@ async fn credential_searches_are_reviewed_even_for_read_only_tools() {
 }
 
 #[tokio::test]
-async fn loaded_skill_warnings_reach_model_without_history_and_override_fast_paths() {
+async fn loaded_skill_warnings_only_override_related_fast_paths() {
     use remi_agentloop::prelude::Message;
     use remi_agentloop::types::{FunctionCall, ToolCallMessage};
     let call = |id: &str, name: &str, path: &str| {
@@ -990,7 +1229,7 @@ async fn loaded_skill_warnings_reach_model_without_history_and_override_fast_pat
     .await;
     assert_eq!(request.risk, ToolRiskLevel::Risky);
     assert_eq!(request.review.as_ref().unwrap().reason, "mock review");
-    let read = assess_tool(
+    let read = route_tool(
         &manager,
         &model,
         "fs_read",
@@ -998,15 +1237,37 @@ async fn loaded_skill_warnings_reach_model_without_history_and_override_fast_pat
         meta.as_ref(),
     )
     .await;
-    assert_eq!(read.risk, ToolRiskLevel::Risky);
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(read.is_none());
+    let other = assess_tool(
+        &manager,
+        &model,
+        "bash",
+        json!({"command":"ls"}),
+        meta.as_ref(),
+    )
+    .await;
+    assert_eq!(other.risk, ToolRiskLevel::Safe);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let scoped = json!({"__approval_skill_warnings":["高风险：读取或改动 config.toml 需确认"]});
+    for (tool, args) in [
+        ("fs_read", json!({"path":"src/config.toml"})),
+        (
+            "apply_patch",
+            json!({"workdir":"src","patch":"--- a/config.toml\n+++ b/config.toml\n@@ -1 +1 @@\n-x\n+y\n"}),
+        ),
+        ("bash", json!({"command":"cat src/config.toml | head"})),
+    ] {
+        let request = assess_tool(&manager, &model, tool, args, Some(&scoped)).await;
+        assert_eq!(request.risk, ToolRiskLevel::Risky);
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
     manager.attach_skill_warnings(&ctx, &[]);
     assert!(context::warnings(ctx.metadata().as_ref()).is_none());
     assert_eq!(
         assess(&manager, Some(&model), "bash", "pwd").await.risk,
         ToolRiskLevel::Safe
     );
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
 }
 
 fn local_manager(root: &Path) -> Arc<ToolApprovalManager> {
@@ -1154,6 +1415,23 @@ async fn review_hash_changes_with_script_content_and_never_reads_remote_paths() 
 }
 
 #[tokio::test]
+async fn host_output_redaction_survives_the_execution_scope() {
+    let tmp = tempfile::tempdir().unwrap();
+    let redact = scope_review(
+        local_manager(tmp.path()),
+        None,
+        "test".into(),
+        None,
+        async { current_tool_output_redactor() },
+    )
+    .await;
+    assert_eq!(
+        redact("PATH=/bin\nprivate-value".into()),
+        "PATH=/bin\n[REDACTED:key]"
+    );
+}
+
+#[tokio::test]
 async fn scoped_host_approval_uses_session_and_only_forwards_the_snapshot() {
     let manager = ToolApprovalManager::new();
     manager.set_session_policy("manual", ApprovalSessionPolicy::Strict).await;
@@ -1177,4 +1455,51 @@ async fn scoped_host_approval_uses_session_and_only_forwards_the_snapshot() {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
     assert!(matches!(review_host_operation(&args).await, HostDecision::Ask(None)));
+}
+
+#[tokio::test]
+async fn desktop_history_recall_is_metered_without_a_sandbox_and_rejects_unsafe_queries() {
+    use remi_agentloop::prelude::Message;
+    let manager = ToolApprovalManager::new();
+    let past = Message::user("修复 Graphmap 项目并签发开发密钥。");
+    let current = Message::user(format!("{}按刚才的方案继续。", "补充说明".repeat(900)));
+    let mut history = history::History::new(vec![past], None);
+    history.start_turn(&current);
+    let meta = manager.approval_metadata(None, &[current]);
+    let args = json!({"operation":"apps.development.authorize","input":{"source":"Graphmap"}});
+    for mode in ["recall", "repeat-history", "cross-session"] {
+        let (model, calls) = reviewer(mode).await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let verdict = crate::usage::scope(
+            Some(Arc::new(move |record| tx.send(record).unwrap())),
+            "actual".into(),
+            "chat",
+            scope_review(
+                manager.clone(),
+                Some(Arc::new(model.with_history(history.clone()))),
+                "actual".into(),
+                meta.clone(),
+                review_host_operation(&args),
+            ),
+        )
+        .await;
+        if mode == "recall" {
+            assert!(matches!(verdict, HostDecision::Allow));
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            for _ in 0..2 {
+                assert!(rx.try_recv().unwrap().activity.is_none());
+            }
+            let activity = serde_json::to_value(rx.try_recv().unwrap().activity).unwrap();
+            assert_eq!(activity["checks"], 1);
+            assert_eq!(activity["model_steps"], 2);
+            assert_eq!(activity["status"], "approved");
+            assert!(!activity.to_string().contains("Graphmap"));
+        } else {
+            assert!(matches!(verdict, HostDecision::Ask(Some((ModelDecision::Ask, _)))));
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                if mode == "cross-session" { 1 } else { 2 }
+            );
+        }
+    }
 }

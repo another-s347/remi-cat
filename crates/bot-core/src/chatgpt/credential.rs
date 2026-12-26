@@ -68,6 +68,7 @@ mod tests {
             ("second", "gpt-6-astra", Some("chatgpt")),
             ("override", "gpt-6-sol", Some("chatgpt")),
             ("api", "test-api-model", None),
+            ("third", "test-third-model", None),
         ] {
             main.id = id.into();
             main.model = model.into();
@@ -91,15 +92,19 @@ mod tests {
         let bot = build("main").build().unwrap();
         assert_eq!(bot.approval_model_for(None), Some("gpt-6-luna"));
         assert_eq!(bot.approval_model_for(Some("second")), Some("gpt-6-luna"));
+        assert_eq!(bot.approval_model_for(Some("api")), Some("test-api-model"));
+        assert_eq!(bot.approval_model_for(Some("third")), Some("test-third-model"));
         let bot = build("api").build().unwrap();
         assert_eq!(bot.approval_model_for(None), Some("test-api-model"));
         assert_eq!(bot.approval_model_for(Some("second")), Some("gpt-6-luna"));
+        assert_eq!(bot.approval_model_for(Some("third")), Some("test-third-model"));
         let bot = build("main")
             .approval_model_profile("override")
             .build()
             .unwrap();
         assert_eq!(bot.approval_model_for(None), Some("gpt-6-sol"));
         assert_eq!(bot.approval_model_for(Some("second")), Some("gpt-6-sol"));
+        assert_eq!(bot.approval_model_for(Some("third")), Some("gpt-6-sol"));
         let decision = crate::DecisionModelProfileConfig {
             id: "test-jev".into(),
             base_url: "http://127.0.0.1:9/v1".into(),

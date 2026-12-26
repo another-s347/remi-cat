@@ -3,13 +3,19 @@ use anyhow::{ensure, Context};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-pub const NAMES: [&str; 3] = ["agent__discover", "agent__inspect", "agent__chat"];
+pub const NAMES: [&str; 4] = [
+    "agent__discover",
+    "agent__inspect",
+    "agent__chat",
+    "agent__start",
+];
 
 #[derive(Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionScope {
     Running,
     Recent,
+    Project,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -34,41 +40,48 @@ impl Args {
     }
 
     pub fn validate(&self, name: &str) -> anyhow::Result<()> {
-        let args = self;
-        let discover = name == "agent__discover";
-        let chat = name == "agent__chat";
+        let agent = self.agent.as_deref();
+        let session = self.session.as_deref();
         ensure!(
-            args.scope.is_none() || (discover && args.agent.is_some()),
-            "Use scope only with agent__discover and an agent ID. Choose running or recent."
+            agent.is_none_or(|id| !id.trim().is_empty()),
+            "Copy a non-empty agent ID from agent__discover."
         );
         ensure!(
-            !discover || args.session.is_none(),
-            "agent__discover does not accept session. Use agent__inspect to view a session."
+            session.is_none_or(|id| !id.trim().is_empty()),
+            "Copy a non-empty session ID from agent__discover."
         );
+        match name {
+            "agent__discover" => {
+                ensure!(session.is_none(), "Use agent__inspect to view a session.");
+                match self.scope {
+                    Some(SessionScope::Project) => ensure!(agent.is_none(), "Project discovery takes no agent ID."),
+                    Some(_) => ensure!(agent.is_some(), "Pass agent for running or recent sessions."),
+                    None => {}
+                }
+            }
+            "agent__inspect" => ensure!(agent.is_some() ^ session.is_some(), "Supply exactly one of agent or session."),
+            "agent__start" => ensure!(agent.is_some() && session.is_none(), "Supply only an agent ID to start a new session."),
+            "agent__chat" => ensure!(session.is_some() && agent.is_none(), "agent__chat requires a session ID, without agent. Discover a session or use agent__start for new work."),
+            _ => anyhow::bail!("Unknown collaboration tool"),
+        }
         ensure!(
-            discover || args.agent.is_some() ^ args.session.is_some(),
-            "Supply exactly one of agent or session. Copy the full ID from agent__discover."
+            name == "agent__discover" || (self.query.is_none() && self.scope.is_none()),
+            "Only agent__discover accepts query and scope."
         );
-        ensure!(
-            discover || args.query.is_none(),
-            "Remove query. Only agent__discover accepts it."
-        );
-        ensure!(
-            chat || args.message.is_none(),
-            "Remove message. Only agent__chat accepts it."
-        );
-        ensure!(
-            !chat || (args.limit.is_none() && args.cursor.is_none()),
-            "Remove limit and cursor. agent__chat does not support pagination."
-        );
-        ensure!(
-            !chat
-                || args
-                    .message
+        if matches!(name, "agent__start" | "agent__chat") {
+            ensure!(
+                self.limit.is_none() && self.cursor.is_none(),
+                "Remove limit and cursor when sending messages."
+            );
+            ensure!(
+                self.message
                     .as_deref()
                     .is_some_and(|m| !m.trim().is_empty()),
-            "Provide a non-empty message describing the task or follow-up for agent__chat."
-        );
+                "Provide a non-empty message."
+            );
+        } else {
+            ensure!(self.message.is_none(), "Remove message when reading.");
+        }
         Ok(())
     }
 }
@@ -107,31 +120,71 @@ pub fn session_lookup_error(current: bool) -> anyhow::Error {
         "No accessible collaboration session matches that ID in this conversation."
     };
     anyhow::anyhow!(
-        "{reason} Use the session returned by agent__chat or call agent__discover with the agent ID and scope=recent, then copy sessions[].id. Do not use a task_id."
+        "{reason} Use agent__discover with scope=project or agent and scope=recent. Copy sessions[].id, never task_id."
     )
 }
 
 pub fn description(name: &str) -> &'static str {
     match name {
-            "agent__discover"=>"List available agents with {}. Pass agent ID for running sessions in this conversation. With agent, set scope=recent for sessions in latest activity order, including completed ones. Optional query, limit and cursor.",
-            "agent__inspect"=>"Inspect an agent by agent ID, or read one session by session ID. History returns the latest page first.",
-            _=>"Send a message. Supply agent ID to start a NEW session or session ID to continue it (steer while running if supported), never both. Copy IDs from agent__discover or a previous chat result."
-        }
+        "agent__discover" => "Find agents and sessions on the host that has the requested resources. If the client offers env:desktop, pass it as agent to list client Profiles and connected hosts.",
+        "agent__inspect" => "Inspect an agent or session on its own host using the full discovered ID.",
+        "agent__start" => "Delegate a new task to a discovered agent or Profile. It runs on the target host with that host's files, tools and permissions. Use the full ID, not a host ID.",
+        "agent__chat" => "Continue an existing session on its own host using the full session ID.",
+        _ => unreachable!(),
+    }
 }
+
 pub fn parameters_schema(name: &str) -> Value {
-    let mut p = json!({"agent":{"type":"string","description":"Exact id from an agent__discover result, including the prefix. Wait for discovery before using an unknown ID."}});
-    if name != "agent__discover" {
-        p["session"] = json!({"type":"string","description":"Only a collaboration session in this conversation. Copy session from agent__chat or sessions[].id from agent__discover. Never use the current conversation ID or a task_id."});
+    let mut p = json!({});
+    let id = json!({"type":"string","minLength":1});
+    if name != "agent__chat" {
+        p["agent"] = id.clone();
+    }
+    if matches!(name, "agent__inspect" | "agent__chat") {
+        p["session"] = id;
     }
     if name == "agent__discover" {
         p["query"] = json!({"type":"string"});
-        p["scope"] = json!({"type":"string","enum":["running","recent"],"description":"Only with agent. Defaults to running."});
+        p["scope"] = json!({"type":"string","enum":["project","running","recent"],"description":"project alone, running or recent with agent."});
     }
-    if name == "agent__chat" {
+    let required = if matches!(name, "agent__chat" | "agent__start") {
         p["message"] = json!({"type":"string","minLength":1});
+        vec![
+            if name == "agent__chat" {
+                "session"
+            } else {
+                "agent"
+            },
+            "message",
+        ]
     } else {
         p["limit"] = json!({"type":"integer","minimum":1,"maximum":100});
         p["cursor"] = json!({"type":"string"});
+        vec![]
+    };
+    json!({"type":"object","properties":p,"required":required,"additionalProperties":false})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn start_and_chat_have_distinct_targets() {
+        let chat = "agent__chat";
+        let start = "agent__start";
+        for (name, target, other) in [(chat, "session", "agent"), (start, "agent", "session")] {
+            let schema = parameters_schema(name);
+            assert_eq!(schema["required"], json!([target, "message"]));
+            assert!(schema["properties"].get(other).is_none());
+            for invalid in [
+                json!({"message":"x"}),
+                json!({target:" ","message":"x"}),
+                json!({other:"a","message":"x"}),
+                json!({"agent":"a","session":"b","message":"x"}),
+            ] {
+                assert!(Args::parse(name, invalid).is_err());
+            }
+            assert!(Args::parse(name, json!({target:"a","message":"x"})).is_ok());
+        }
     }
-    json!({"type":"object","properties":p,"required":if name=="agent__chat"{vec!["message"]}else{vec![]},"additionalProperties":false})
 }

@@ -287,6 +287,7 @@ pub struct AcpSpawnedToolTask {
 
 #[derive(Debug, Clone)]
 pub struct PreparedToolTurn {
+    pub current_channel: Option<AcpBoundChannel>,
     pub session_id: String,
     pub sub_session_id: String,
     pub external_session_id: Option<String>,
@@ -330,6 +331,7 @@ pub struct AcpBackend {
 }
 
 struct AcpToolTask {
+    owner: Option<AcpBoundChannel>,
     session_id: String,
     sub_session_id: String,
     handle: JoinHandle<Result<AcpToolResponse>>,
@@ -531,6 +533,7 @@ impl AcpBackend {
         );
 
         Ok(PreparedToolTurn {
+            current_channel: request.current_channel,
             session_id,
             sub_session_id: record.sub_session_id,
             external_session_id: record.external_session_id,
@@ -775,6 +778,7 @@ impl AcpBackend {
         prepared: PreparedToolTurn,
     ) -> AcpSpawnedToolTask {
         let task_id = Uuid::new_v4().to_string();
+        let owner = prepared.current_channel.clone();
         let session_id = prepared.session_id.clone();
         let sub_session_id = prepared.sub_session_id.clone();
         let (event_tx, events) = mpsc::unbounded_channel();
@@ -812,6 +816,7 @@ impl AcpBackend {
         self.tool_tasks.lock().await.insert(
             task_id.clone(),
             AcpToolTask {
+                owner,
                 session_id: session_id.clone(),
                 sub_session_id: sub_session_id.clone(),
                 handle,
@@ -850,8 +855,21 @@ impl AcpBackend {
     }
 
     pub async fn poll_tool_task(&self, task_id: &str) -> AcpToolTaskStatus {
+        self.poll_channel_task(task_id, None).await
+    }
+
+    // Compatibility polls can return and consume the final response. Check
+    // ownership under the same lock before reporting status or removing it.
+    pub(super) async fn poll_channel_task(
+        &self,
+        task_id: &str,
+        channel: Option<&AcpBoundChannel>,
+    ) -> AcpToolTaskStatus {
         let mut tasks = self.tool_tasks.lock().await;
-        let Some(task) = tasks.get(task_id) else {
+        let Some(task) = tasks
+            .get(task_id)
+            .filter(|task| channel.is_none() || task.owner.as_ref() == channel)
+        else {
             return AcpToolTaskStatus {
                 status: "not_found".to_string(),
                 task_id: task_id.to_string(),
@@ -1517,6 +1535,7 @@ fn acp_permission_outcome(
     let desired = match decision {
         Some(
             ToolApprovalDecision::AllowOnce
+            | ToolApprovalDecision::AlwaysAllowSameCommand
             | ToolApprovalDecision::AllowSimilarSession,
         ) => PermissionOptionKind::AllowOnce,
         Some(ToolApprovalDecision::Deny) => PermissionOptionKind::RejectOnce,
@@ -1988,6 +2007,45 @@ mod tests {
     use tokio::sync::mpsc;
 
     static ACP_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[tokio::test]
+    async fn approval_free_poll_is_bound_to_the_origin_channel() {
+        let dir = tempdir().unwrap();
+        let backend = AcpBackend::new(dir.path().to_owned(), None);
+        let owner = super::AcpBoundChannel {
+            platform: "cli".into(),
+            channel_id: "mine".into(),
+        };
+        let other = super::AcpBoundChannel {
+            channel_id: "other".into(),
+            ..owner.clone()
+        };
+        backend.tool_tasks.lock().await.insert(
+            "task".into(),
+            super::AcpToolTask {
+                owner: Some(owner.clone()),
+                session_id: "s".into(),
+                sub_session_id: "sub".into(),
+                handle: tokio::spawn(std::future::pending()),
+                cancel_tx: None,
+            },
+        );
+        let hidden = backend.poll_channel_task("task", Some(&other)).await;
+        assert_eq!(hidden.status, "not_found");
+        assert!(hidden.session_id.is_empty());
+        assert_eq!(
+            backend.poll_channel_task("task", Some(&owner)).await.status,
+            "running"
+        );
+        backend
+            .tool_tasks
+            .lock()
+            .await
+            .remove("task")
+            .unwrap()
+            .handle
+            .abort();
+    }
 
     #[test]
     fn external_acp_tool_updates_preserve_lifecycle_without_duplicate_output() {

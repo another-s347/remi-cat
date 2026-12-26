@@ -96,6 +96,7 @@ pub(crate) async fn process_prompt_message(
         let policy = match policy {
             "smart" => bot_core::approval::ApprovalSessionPolicy::Smart,
             "strict" => bot_core::approval::ApprovalSessionPolicy::Strict,
+            "allow-all" => bot_core::approval::ApprovalSessionPolicy::AllowAll,
             _ => anyhow::bail!("unsupported permission policy `{policy}`"),
         };
         runtime

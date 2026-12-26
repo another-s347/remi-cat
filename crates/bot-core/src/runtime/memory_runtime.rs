@@ -38,6 +38,7 @@ pub(super) fn annotate_fork_boundary(
 }
 
 pub(super) struct ToolExecution {
+    pub output_hidden: bool,
     pub elapsed_ms: u64,
     pub success: bool,
 }
@@ -117,6 +118,9 @@ fn annotate_tool_executions(messages: &mut [Message], executions: &HashMap<Strin
                 serde_json::Value::from(execution.elapsed_ms),
             );
             map.insert("tool_success".to_string(), execution.success.into());
+            if execution.output_hidden {
+                map.insert("output_hidden".into(), true.into());
+            }
         }
     }
 }
@@ -146,12 +150,13 @@ mod tests {
         let mut messages = [Message::tool_result("call", "nothing found")];
         let executions = HashMap::from([(
             "call".into(),
-            ToolExecution { elapsed_ms: 6, success: false },
+            ToolExecution { elapsed_ms: 6, success: false, output_hidden: true },
         )]);
         annotate_tool_executions(&mut messages, &executions);
         let metadata = messages[0].metadata.as_ref().unwrap();
         assert_eq!(metadata["tool_success"], false);
         assert_eq!(metadata["tool_elapsed_ms"], 6);
+        assert_eq!(metadata["output_hidden"], true);
     }
 
     #[test]

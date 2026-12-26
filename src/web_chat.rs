@@ -1005,6 +1005,7 @@ fn append_supervisor_history(
         sender_username: None,
         role: "assistant".to_string(),
         text: String::new(),
+        images: Vec::new(),
         timestamp: timestamp.clone(),
         tool_call_id: None,
         tool_calls: Some(serde_json::json!([{
@@ -1027,6 +1028,7 @@ fn append_supervisor_history(
         sender_username: None,
         role: "tool".to_string(),
         text: serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_string()),
+        images: Vec::new(),
         timestamp,
         tool_call_id: Some(call_id),
         tool_calls: None,
@@ -1514,6 +1516,7 @@ impl WebCoreEventMapper {
                 self.mark_first_response();
                 WebEventMap::Emit("text_delta", serde_json::json!({"text": text}))
             }
+            CatEvent::ModelRetry(info) => WebEventMap::Emit("model_retry", serde_json::json!(info)),
             CatEvent::Thinking(text) => {
                 self.mark_first_response();
                 WebEventMap::Emit("thinking_delta", serde_json::json!({"text": text}))
@@ -1536,7 +1539,7 @@ impl WebCoreEventMapper {
                 "tool_call_arguments_delta",
                 serde_json::json!({"call_id": id, "delta": delta}),
             ),
-            CatEvent::ToolCall { id, name, args } => {
+            CatEvent::ToolCall { id, name, args, .. } => {
                 self.mark_first_response();
                 WebEventMap::Emit(
                     "tool_call",
@@ -1696,7 +1699,7 @@ impl WebCoreEventMapper {
                 WebEventMap::Emit("error", serde_json::json!({"message": error.to_string()}))
             }
             CatEvent::Done => WebEventMap::Skip,
-            CatEvent::History(_, _) => WebEventMap::Skip,
+            CatEvent::History(_, _) | CatEvent::NeedToolExecution(_) | CatEvent::AssistantProviderState(_) => WebEventMap::Skip,
         }
     }
 

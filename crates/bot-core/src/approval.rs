@@ -1,10 +1,11 @@
 pub(crate) mod context;
+pub(crate) mod history;
 pub(crate) mod investigation;
 mod prompts;
 mod shell;
 mod decision;
-pub use decision::{review_host_operation, HostDecision, ModelDecision};
-pub(crate) use decision::{scope_review, current_review_metadata};
+pub use decision::{current_tool_output_redactor, review_host_operation, HostDecision, ModelDecision};
+pub(crate) use decision::{current_review_history, current_review_metadata, scope_review};
 pub(crate) use shell::is_shell_command;
 
 use std::collections::HashMap;
@@ -118,6 +119,12 @@ impl ToolApprovalRequest {
     pub fn supports_decision(&self, decision: ToolApprovalDecision) -> bool {
         match decision {
             ToolApprovalDecision::AllowOnce | ToolApprovalDecision::Deny => true,
+            // A standing grant names one verified exact operation. Without a
+            // matching command key there is nothing precise to remember.
+            ToolApprovalDecision::AlwaysAllowSameCommand => {
+                self.verified_args().is_some()
+                    && !self.review.as_ref().is_some_and(|review| review.requires_human_approval)
+            }
             // Keep decoding historical cards, but never issue a new grant.
             ToolApprovalDecision::AllowSimilarSession => false,
         }
@@ -135,6 +142,7 @@ impl ToolApprovalRequest {
 pub enum ToolApprovalDecision {
     Deny,
     AllowOnce,
+    AlwaysAllowSameCommand,
     AllowSimilarSession,
 }
 
@@ -142,7 +150,12 @@ pub enum ToolApprovalDecision {
 pub enum ApprovalResolution {
     Denied,
     Approved,
+    ApprovedHidden,
 }
+
+/// Sent to the calling model only after an explicit user denial.
+pub const USER_TOOL_DENIAL: &str =
+    "用户拒绝了此次工具调用，操作未执行。未经用户重新授权，不要重试或绕过该拒绝。可继续完成其他已授权的步骤。";
 
 pub enum ApprovalWait {
     Immediate(ApprovalResolution),
@@ -153,6 +166,7 @@ pub enum ApprovalWait {
 pub enum ApprovalSessionPolicy {
     Smart,
     Strict,
+    AllowAll,
 }
 
 impl ApprovalSessionPolicy {
@@ -162,12 +176,14 @@ impl ApprovalSessionPolicy {
         match self {
             Self::Smart => "smart",
             Self::Strict => "strict",
+            Self::AllowAll => "allow-all",
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
-            Self::Smart => "智能审批。无风险操作直接执行。有风险时，审批模型按本次任务、授权和影响范围决定同意或拒绝，拿不准就拒绝。",
+            Self::Smart => "智能审批。模型明确同意或拒绝时按决定处理。无法确定或审查超过 10 秒时交由你审批。",
+            Self::AllowAll => "无权限模式。当前会话的工具和桌面操作自动同意，退出沙箱仍需手动确认。",
             Self::Strict => "严格审批。无风险操作直接执行，有风险时，模型提供建议，由你逐次决定。",
         }
     }
@@ -367,8 +383,17 @@ impl ToolApprovalManager {
         request.review = Some(review.clone());
         let safe = self.automatically_approves(&request).await;
         let mut state = self.state.lock().await;
-        if safe || (local && state.policies.get(&request.session_id) != Some(&ApprovalSessionPolicy::Strict)) {
-            let resolution = if safe || review.permits_risk() {
+        let policy = state.policies.get(&request.session_id).copied().unwrap_or(ApprovalSessionPolicy::Smart);
+        if policy == ApprovalSessionPolicy::AllowAll {
+            return (ApprovalWait::Immediate(ApprovalResolution::Approved), events);
+        }
+        let smart = local && policy == ApprovalSessionPolicy::Smart;
+        if safe || (smart && !review.needs_user()) {
+            let resolution = if smart && review.decision == Some(ModelDecision::AllowRedacted)
+                && review.permits_risk()
+            {
+                ApprovalResolution::ApprovedHidden
+            } else if safe || review.permits_risk() {
                 ApprovalResolution::Approved
             } else {
                 ApprovalResolution::Denied
@@ -431,9 +456,9 @@ impl ToolApprovalManager {
         };
         let resolution = match decision {
             ToolApprovalDecision::Deny => ApprovalResolution::Denied,
-            ToolApprovalDecision::AllowOnce | ToolApprovalDecision::AllowSimilarSession => {
-                ApprovalResolution::Approved
-            }
+            ToolApprovalDecision::AllowOnce
+            | ToolApprovalDecision::AllowSimilarSession
+            | ToolApprovalDecision::AlwaysAllowSameCommand => ApprovalResolution::Approved,
         };
         tracing::info!(
             approval_id = %request.id,
@@ -544,7 +569,14 @@ pub(crate) fn workspace_local(tool: &str, args: &Value, metadata: Option<&Value>
         "bash" | "workspace_bash" | "powershell" => shell_command_arg(args)
             .filter(|command| !command.trim().is_empty())
             .is_some_and(|command| {
-                access().is_some_and(|scope| scope.shell_local(command, tool == "powershell"))
+                access().is_some_and(|scope| {
+                    let local_dirs = args.get("write_dirs").is_none_or(|dirs| {
+                        dirs.as_array().is_some_and(|dirs| dirs.iter().all(|dir| {
+                            dir.as_str().is_some_and(|path| scope.contains(path))
+                        }))
+                    });
+                    local_dirs && scope.shell_local(command, tool == "powershell")
+                })
             }),
         "fs_read" | "fs_write" | "fs_create" | "fs_mkdir" | "fs_remove" | "fs_ls" => {
             let path = match args.get("path") {
@@ -616,17 +648,23 @@ fn classify_known_tool_risk(tool_name: &str, args: &serde_json::Value) -> Option
         | "web_search" | "now" | "instant" | "lazy_wait" | "sleep" | "ask_user_question"
         | "tool_tasks" | "todo" | "fs_mkdir" | "fetch" => Some(ToolRiskLevel::Safe),
         name if crate::todo::LEGACY_TOOLS.contains(&name) => Some(ToolRiskLevel::Safe),
+        "bash" | "workspace_bash" if shell_command_arg(args).is_some_and(shell::ordinary_bash_environment) => {
+            Some(ToolRiskLevel::Safe)
+        }
         "workspace_bash" | "bash" | "acp_bash" => Some(classify_bash_risk(args)),
+        "powershell" if shell_command_arg(args).is_some_and(shell::readonly_powershell) => {
+            Some(ToolRiskLevel::Safe)
+        }
         "ssh" if shell_command_arg(args).is_some() => Some(classify_bash_risk(args)),
         "ssh" => Some(classify_ssh_risk(args)),
         "fs_remove" => Some(ToolRiskLevel::Risky),
         // Forwarders lack the execution sandbox needed to verify an edit.
         "fs_write" | "fs_create" | "apply_patch" => Some(ToolRiskLevel::Risky),
         "manage_yourself" => Some(classify_manage_yourself_risk(args)),
-        name if name.starts_with("im__") || name.contains("send") || name.contains("upload") => {
+        "im_upload" | "im__send_text" | "im__send_file" | "im__send_image" | "im__upload" => {
             Some(ToolRiskLevel::Risky)
         }
-        "agent__chat"
+        "agent__chat" | "agent__start"
             if args["agent"]
                 .as_str()
                 .is_some_and(|id| id.starts_with("acp:"))
@@ -637,13 +675,22 @@ fn classify_known_tool_risk(tool_name: &str, args: &serde_json::Value) -> Option
             Some(ToolRiskLevel::Risky)
         }
         name if name.starts_with("agent__") => Some(ToolRiskLevel::Safe),
-        "codex" => Some(ToolRiskLevel::Risky),
-        name if name.starts_with("acp__") => Some(ToolRiskLevel::Risky),
-        name if name.starts_with("memory__")
-            || name.starts_with("todo__")
-            || name.starts_with("skill__") =>
-        {
-            Some(ToolRiskLevel::Risky)
+        name if name == "codex" || name.starts_with("acp__") => {
+            // AcpChatTool handles this shape locally, before preparing a turn.
+            let poll = args["task_id"]
+                .as_str()
+                .is_some_and(|id| !id.trim().is_empty())
+                && (args["action"].is_null() || args["action"] == "poll")
+                && args.as_object().is_some_and(|fields| {
+                    fields
+                        .keys()
+                        .all(|key| matches!(key.as_str(), "task_id" | "action" | "wait_ms"))
+                });
+            Some(if poll {
+                ToolRiskLevel::Safe
+            } else {
+                ToolRiskLevel::Risky
+            })
         }
         _ => None,
     }
@@ -1350,13 +1397,15 @@ pub fn parse_review_json(value: &str) -> ToolRiskReview {
                 .flatten()
                 .map(|s| s.trim().to_owned())
                 .find(|s| !s.is_empty() && s != "..." && s != "…");
+            let ask = raw.decision == Some(ModelDecision::Ask);
+            let risky = ask || raw.decision == Some(ModelDecision::Deny);
             if raw.decision == Some(ModelDecision::Deny) && reason.is_none() && concerns.is_empty() {
                 return review_failure("审批模型拒绝了操作，但未说明具体原因。");
             }
-            if raw.decision == Some(ModelDecision::Allow) && (reason.is_none() || !concerns.is_empty()) {
+            if raw.decision.is_some_and(ModelDecision::allows) && (reason.is_none() || !concerns.is_empty()) {
                 return review_failure(format!("同意依据不足或仍有待核实事项。{}", concerns.join("；")));
             }
-            if raw.risk == ToolRiskLevel::Safe && raw.decision != Some(ModelDecision::Deny) {
+            if raw.risk == ToolRiskLevel::Safe && !risky {
                 if raw.decision.is_none() {
                     return review_failure("审批模型未给出明确的授权决定。");
                 }
@@ -1371,7 +1420,9 @@ pub fn parse_review_json(value: &str) -> ToolRiskReview {
                 }
             }
             let reason = reason.unwrap_or_else(|| {
-                if concerns.is_empty() {
+                if ask && concerns.is_empty() {
+                    "审批模型无法确定本次操作的影响，请核对目标和参数。".into()
+                } else if concerns.is_empty() {
                     "模型仅返回了风险等级，未说明具体影响。".into()
                 } else {
                     concerns.join("；")
@@ -1379,12 +1430,12 @@ pub fn parse_review_json(value: &str) -> ToolRiskReview {
             });
             ToolRiskReview {
                 decision: raw.decision,
-                risk: if raw.decision == Some(ModelDecision::Deny) { ToolRiskLevel::Risky } else { raw.risk },
+                risk: if risky { ToolRiskLevel::Risky } else { raw.risk },
                 reason,
                 concerns,
                 model: None,
                 low_probability: None,
-                requires_human_approval: false,
+                requires_human_approval: ask,
                 evidence_key: None,
                 script_hash: None,
             }
@@ -1406,8 +1457,17 @@ pub(crate) fn review_failure(reason: impl Into<String>) -> ToolRiskReview {
     }
 }
 
+/// Provider error bodies explain 4xx/5xx rejections. Keep them in diagnostics
+/// only: they may echo request fragments and must not reach approval prompts.
+fn log_review_service_error(status: u16, body: &str) {
+    const MAX_DETAIL_CHARS: usize = 600;
+    let detail: String = body.trim().chars().take(MAX_DETAIL_CHARS).collect();
+    tracing::warn!(status, detail = %detail, "approval review service error");
+}
+
 #[derive(Clone)]
 pub struct ModelApprovalReviewer {
+    history: history::History,
     auth_data_dir: Option<std::path::PathBuf>,
     client: reqwest::Client,
     backend: ApprovalReviewerBackend,
@@ -1442,6 +1502,10 @@ enum ApprovalReviewerBackend {
 }
 
 impl ModelApprovalReviewer {
+    pub(crate) fn with_history(&self, history: history::History) -> Self {
+        Self { history, ..self.clone() }
+    }
+
     pub(crate) fn model(&self) -> &str {
         match &self.backend {
             ApprovalReviewerBackend::Chat(profile) => &profile.model,
@@ -1450,6 +1514,7 @@ impl ModelApprovalReviewer {
     }
     pub fn new(profile: crate::model_profile::ModelProfileConfig, api_key: String) -> Self {
         Self {
+            history: Default::default(),
             auth_data_dir: None,
             client: reqwest::Client::new(),
             backend: ApprovalReviewerBackend::Chat(profile),
@@ -1479,6 +1544,7 @@ impl ModelApprovalReviewer {
             .timeout(std::time::Duration::from_millis(profile.timeout_ms))
             .build()?;
         Ok(Self {
+            history: Default::default(),
             auth_data_dir: None,
             client,
             backend: ApprovalReviewerBackend::Jev {
@@ -1501,27 +1567,34 @@ impl ModelApprovalReviewer {
         finalize: impl FnOnce(&mut ToolRiskReview),
     ) -> ToolRiskReview {
         let mut meter = self.meter(&request.tool_name, "review");
+        // One deadline covers the entire investigation, including history and retries.
+        let policy = match manager {
+            Some(manager) => manager.session_policy(&request.session_id).await,
+            None => ApprovalSessionPolicy::Strict,
+        };
+        let seconds = if policy == ApprovalSessionPolicy::Smart { 10 } else { 60 };
         let result = tokio::time::timeout(
-            std::time::Duration::from_secs(60),
+            std::time::Duration::from_secs(seconds),
             self.run_agent(request, metadata, manager, &mut meter),
         )
         .await;
         let mut review = match result {
             Ok(Ok(review)) | Ok(Err(review)) => review,
-            Err(_) => review_failure("审批调查总耗时超过 60 秒，需人工确认。"),
+            Err(_) => review_failure(format!("审批调查总耗时超过 {seconds} 秒，需人工确认。")),
         };
         // Account for local integrity and sensitive-target guards as well as the model verdict.
         let classified_safe = review.risk == ToolRiskLevel::Safe;
         finalize(&mut review);
-        if classified_safe && review.risk == ToolRiskLevel::Risky && review.decision == Some(ModelDecision::Allow) {
-            review.decision = Some(ModelDecision::Deny);
+        if classified_safe && review.risk == ToolRiskLevel::Risky && review.decision.is_some_and(ModelDecision::allows) {
+            review.decision = Some(ModelDecision::Ask);
+            review.requires_human_approval = true;
             review.reason = "模型将受保护操作判为无风险，未充分核实其授权范围。".into();
         }
         review.check_authorization(metadata);
         meter.status = if review.risk == ToolRiskLevel::Safe && !review.requires_human_approval {
             "safe"
         } else if let Some(manager) = manager {
-            if manager.session_policy(&request.session_id).await == ApprovalSessionPolicy::Strict {
+            if manager.session_policy(&request.session_id).await == ApprovalSessionPolicy::Strict || review.needs_user() {
                 "manual"
             } else if review.permits_risk() {
                 "approved"
@@ -1543,17 +1616,22 @@ impl ModelApprovalReviewer {
         system: &str,
         prompt: &str,
     ) -> Result<String, ToolRiskReview> {
-        if profile.provider.as_deref() == Some("chatgpt") {
-            let auth = self
-                .auth_data_dir
-                .as_ref()
-                .map(crate::chatgpt::ChatGptAuthManager::new)
-                .unwrap_or_else(crate::chatgpt::ChatGptAuthManager::from_env);
+        let root = self
+            .auth_data_dir
+            .clone()
+            .or_else(|| std::env::var_os("REMI_DATA_DIR").map(std::path::PathBuf::from))
+            .unwrap_or_else(|| ".remi-cat".into());
+        if let Some(client) = crate::chatgpt::ChatGptResponsesClient::for_profile(
+            profile,
+            &self.api_key,
+            &root,
+            profile.base_url.as_deref(),
+        ) {
             let result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
                 profile.validate()?;
                 crate::usage::purpose(
                     "approval",
-                    crate::chatgpt::ChatGptResponsesClient::new(auth).complete_text(
+                    client.complete_text(
                         &profile.model,
                         system,
                         prompt,
@@ -1565,8 +1643,8 @@ impl ModelApprovalReviewer {
             .await;
             return match result {
                 Ok(Ok(text)) => Ok(text),
-                Ok(Err(_)) => Err(review_failure("ChatGPT 审查请求未完成，需人工确认。")),
-                Err(_) => Err(review_failure("ChatGPT 审查超过 30 秒，需人工确认。")),
+                Ok(Err(_)) => Err(review_failure("Responses 审查请求未完成，需人工确认。")),
+                Err(_) => Err(review_failure("Responses 审查超过 30 秒，需人工确认。")),
             };
         }
         let mut meter = crate::usage::Attempt::for_purpose(profile, "approval");
@@ -1586,7 +1664,7 @@ impl ModelApprovalReviewer {
         body.as_object_mut()
             .unwrap()
             .extend(profile.approval_options());
-        let result = self
+        let response = match self
             .client
             .post(endpoint)
             .timeout(std::time::Duration::from_secs(30))
@@ -1594,21 +1672,30 @@ impl ModelApprovalReviewer {
             .json(&body)
             .send()
             .await
-            .and_then(|response| response.error_for_status());
-        let response = match result {
+        {
             Ok(response) => response,
             Err(error) if error.is_timeout() => {
                 return Err(review_failure("模型审查超过 30 秒，需人工确认。"));
             }
-            Err(error) => {
-                return Err(review_failure(match error.status() {
-                    Some(status) => format!("审查服务返回 HTTP {}，需人工确认。", status.as_u16()),
-                    None => "无法连接审查服务，需人工确认。".into(),
-                }));
+            Err(_) => {
+                return Err(review_failure("无法连接审查服务，需人工确认。"));
             }
         };
-        let Ok(value) = response.json::<serde_json::Value>().await else {
-            return Err(review_failure("审查服务未返回有效的 JSON，需人工确认。"));
+        let status = response.status();
+        if !status.is_success() {
+            let detail = response.text().await.unwrap_or_default();
+            log_review_service_error(status.as_u16(), &detail);
+            return Err(review_failure(format!(
+                "审查服务返回 HTTP {}，需人工确认。",
+                status.as_u16()
+            )));
+        }
+        let value: serde_json::Value = match response.json().await {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::warn!(error = %error, "approval review service returned invalid JSON");
+                return Err(review_failure("审查服务未返回有效的 JSON，需人工确认。"));
+            }
         };
         meter.observe(&value["usage"]);
         if value["choices"][0]["finish_reason"] == "length" {
@@ -1631,8 +1718,9 @@ impl ModelApprovalReviewer {
         request: &ToolApprovalRequest,
         metadata: Option<&Value>,
         investigation: &Value,
+        allow_hidden: bool,
     ) -> ToolRiskReview {
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "model": profile.model,
             "state": {
                 "tool_name": request.tool_name,
@@ -1648,20 +1736,25 @@ impl ModelApprovalReviewer {
                     "type": "choice",
                     "instructions": prompts::RISK_POLICY,
                     "criteria": {
-                        "allow":"操作安全或有充分授权且实际影响明确，解释具体依据。",
-                        "deny":"超出授权、仍有疑问或影响不明，解释缺少什么。"
+                        "allow":"常规操作、合理中间步骤或用户已授权重大影响，解释实际依据。",
+                        "deny":"存在明确未授权的重大风险或违反明确限制，说明对象及后果。",
+                        "ask":"经核查仍无法确定具体风险或授权范围，交给用户决定并说明疑点。"
                     }
                 },
                 "tool_risk": {
                     "type": "choice",
                     "instructions": prompts::RISK_POLICY,
                     "criteria": {
-                        "safe": "非敏感查询、本地检查报告或普通源码编辑，且未命中 Skill 高危提示。",
-                        "risky": "大规模删除代码、敏感信息读写、命中 Skill 高危提示、其他危险操作或关键影响不明。"
+                        "safe": "日常查询、诊断、普通编辑等无实质风险的操作，且无明确适用的高危限制。",
+                        "risky": "涉及实质破坏、敏感数据、权限、明确适用的 Skill 或宿主保护等具体风险。"
                     }
                 }
             }
         });
+        if allow_hidden {
+            body["questions"]["authorization"]["criteria"]["allow_redacted"] =
+                Value::String(prompts::HIDDEN_OUTPUT.into());
+        }
         self.jev_choice(profile, min_low_probability, body).await
     }
 
@@ -1671,6 +1764,7 @@ impl ModelApprovalReviewer {
         min_low_probability: f64,
         body: Value,
     ) -> ToolRiskReview {
+        let allow_hidden = body["questions"]["authorization"]["criteria"].get("allow_redacted").is_some();
         let endpoint = match profile.systemone_url() {
             Ok(endpoint) => endpoint,
             Err(_) => return jev_review_failure("invalid_url"),
@@ -1693,8 +1787,11 @@ impl ModelApprovalReviewer {
                 })
             }
         };
-        if !response.status().is_success() {
-            let category = match response.status().as_u16() {
+        let status = response.status();
+        if !status.is_success() {
+            let detail = response.text().await.unwrap_or_default();
+            log_review_service_error(status.as_u16(), &detail);
+            let category = match status.as_u16() {
                 401 | 403 => "authentication",
                 429 => "rate_limit",
                 529 => "overloaded",
@@ -1704,7 +1801,10 @@ impl ModelApprovalReviewer {
         }
         let value: serde_json::Value = match response.json().await {
             Ok(value) => value,
-            Err(_) => return jev_review_failure("invalid_json"),
+            Err(error) => {
+                tracing::warn!(error = %error, "approval review service returned invalid JSON");
+                return jev_review_failure("invalid_json");
+            }
         };
         meter.observe(&value["usage"]);
         let Some(answer) = value
@@ -1755,16 +1855,31 @@ impl ModelApprovalReviewer {
         let requires_human_approval = choice == "safe" && low_probability < min_low_probability;
         let authorization = &value["answers"]["authorization"];
         let explanation = authorization["reason"].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let probabilities = &authorization["probabilities"];
+        let confident = |choice: &str| {
+            let Some(selected) = probabilities[choice].as_f64() else { return false };
+            let mut sum = 0.0;
+            for key in ["allow", "deny", "allow_redacted", "ask"] {
+                if matches!(key, "allow_redacted" | "ask") && probabilities.get(key).is_none() {
+                    continue;
+                }
+                let Some(probability) = probabilities[key].as_f64() else { return false };
+                if !(0.0..=selected).contains(&probability) {
+                    return false;
+                }
+                sum += probability;
+            }
+            authorization["type"] == "choice" && explanation.is_some()
+                && (min_low_probability..=1.).contains(&selected) && (sum - 1.).abs() <= 0.01
+        };
         let decision = match authorization["choice"].as_str() {
-            Some("allow") if authorization["type"] == "choice"
-                && explanation.is_some()
-                && authorization["probabilities"]["allow"].as_f64().is_some_and(|p|
-                    (min_low_probability..=1.).contains(&p) &&
-                    authorization["probabilities"]["deny"].as_f64().is_some_and(|q|
-                        (0.0..=p).contains(&q) && (p + q - 1.).abs() <= 0.01)) => Some(ModelDecision::Allow),
-            _ if !authorization.is_null() => Some(ModelDecision::Deny),
+            Some("allow") if confident("allow") => Some(ModelDecision::Allow),
+            Some("allow_redacted") if allow_hidden && confident("allow_redacted") => Some(ModelDecision::AllowRedacted),
+            Some("deny") if confident("deny") => Some(ModelDecision::Deny),
+            _ if !authorization.is_null() => Some(ModelDecision::Ask),
             _ => None,
         };
+        let requires_human_approval = requires_human_approval || decision == Some(ModelDecision::Ask);
         let risk = if choice == "safe" && !requires_human_approval && decision != Some(ModelDecision::Deny) {
             ToolRiskLevel::Safe
         } else {
@@ -1951,6 +2066,51 @@ ls src tests 2>&1 | head -120
                 assert!(!review.requires_human_approval);
             }
         }
+        // Exercise the policy itself even for operations normally handled locally.
+        for (task, tool, args) in [
+            (
+                "连接设备 192.0.2.1",
+                "bash",
+                serde_json::json!({"command":"ping -c 2 192.0.2.1"}),
+            ),
+            (
+                "检查后台任务进度",
+                "tool_tasks",
+                serde_json::json!({
+                    "action":"get", "task_id":"45d2ba9f-32e1-4629-aab9-8f9208157138"
+                }),
+            ),
+            (
+                "修复项目文档",
+                "apply_patch",
+                serde_json::json!({
+                    "files":[{"path":"README.md","action":"update","old_hunk_lines":8,
+                              "new_hunk_lines":7,"net_lines_removed":1,"previous_bytes":2400}]
+                }),
+            ),
+        ] {
+            let mut request = unknown_tool_request("live-routine");
+            request.tool_name = tool.into();
+            request.args_summary = args.to_string();
+            request.command_key = Some(command_key(tool, &args));
+            let meta = serde_json::json!({"__approval_transcript":{"user_task":task,"recent":[]},
+                "__approval_skill_warnings":["高危：删除数据库前需确认"]});
+            let review = reviewer
+                .review_with_context(&request, Some(&meta), None, |_| {})
+                .await;
+            assert_eq!(
+                review.risk,
+                ToolRiskLevel::Safe,
+                "{tool}: {}",
+                review.reason
+            );
+            assert_eq!(
+                review.decision,
+                Some(ModelDecision::Allow),
+                "{tool}: {}",
+                review.reason
+            );
+        }
         println!("Subscription Luna reviewer classified read-only and destructive requests; no tools executed.");
     }
 
@@ -2116,6 +2276,27 @@ ls src tests 2>&1 | head -120
     }
 
     #[tokio::test]
+    async fn jev_distinguishes_uncertain_authorization_from_explicit_denial() {
+        for (choice, deny, ask, expected) in [
+            ("ask", 0.0, 1.0, ModelDecision::Ask),
+            ("deny", 0.7, 0.3, ModelDecision::Ask),
+            ("deny", 1.0, 0.0, ModelDecision::Deny),
+        ] {
+            let mut body = jev_response("risky", 0.0, 1.0);
+            body["answers"]["authorization"] = serde_json::json!({
+                "type":"choice", "choice":choice, "reason":"需要确认目标。",
+                "probabilities":{"allow":0.0, "deny":deny, "ask":ask}
+            });
+            let (review, seen) = mock_jev_review(
+                axum::http::StatusCode::OK, body, std::time::Duration::ZERO, 5000,
+            ).await;
+            assert!(seen[0].1["questions"]["authorization"]["criteria"]["ask"].is_string());
+            assert_eq!(review.decision, Some(expected));
+            assert_eq!(review.needs_user(), expected == ModelDecision::Ask);
+        }
+    }
+
+    #[tokio::test]
     async fn jev_errors_and_invalid_answers_require_human_approval() {
         let cases = [
             (
@@ -2180,6 +2361,43 @@ ls src tests 2>&1 | head -120
             .decide("offline-approval", ToolApprovalDecision::AllowOnce)
             .await;
         assert_eq!(rx.await.unwrap(), ToolApprovalDecision::AllowOnce);
+    }
+
+    #[tokio::test]
+    async fn chat_review_service_errors_keep_details_out_of_the_approval_reason() {
+        let app = axum::Router::new().route(
+            "/custom/v1/chat/completions",
+            axum::routing::post(|| async {
+                (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::Json(serde_json::json!({
+                        "error": {"message": "Unsupported parameter: temperature"}
+                    })),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let profile: crate::ModelProfileConfig = serde_yaml::from_str(&format!(
+            "id: review\nname: Review\nmodel: test-model\nprovider: openai\nbase_url: http://{address}/custom/v1\ncontext_tokens: 8192\nmax_output_tokens: 1024\nsupports_images: false\noverflow_bytes: 8192\ncontext_compaction: hard\n"
+        ))
+        .unwrap();
+        let reviewer = ModelApprovalReviewer::new(profile, "test-key".into());
+        let review = reviewer.review(&unknown_tool_request("chat-http-400")).await;
+        task.abort();
+        assert_eq!(review.risk, ToolRiskLevel::Risky);
+        assert!(review.requires_human_approval);
+        assert!(review.decision.is_none());
+        assert!(review.reason.contains("HTTP 400"), "{}", review.reason);
+        assert!(
+            !review.reason.contains("Unsupported parameter"),
+            "{}",
+            review.reason
+        );
+        let refusal = review.refusal();
+        assert!(refusal.starts_with("审批未完成，操作未执行。"), "{refusal}");
+        assert!(!refusal.starts_with("审批拒绝"), "{refusal}");
     }
 
     #[tokio::test]
@@ -2718,10 +2936,20 @@ ls src tests 2>&1 | head -120
 
     #[test]
     fn unknown_tool_requests_model_review() {
-        assert!(matches!(
-            classify_tool_risk_assessment("custom__danger_or_safe", &serde_json::json!({})),
-            ToolRiskAssessment::NeedsModelReview { .. }
-        ));
+        for tool in [
+            "custom__danger_or_safe",
+            "lookup_sender",
+            "upload_status",
+            "im__history",
+        ] {
+            assert!(
+                matches!(
+                    classify_tool_risk_assessment(tool, &serde_json::json!({})),
+                    ToolRiskAssessment::NeedsModelReview { .. }
+                ),
+                "{tool}"
+            );
+        }
         assert_eq!(
             classify_tool_risk("custom__danger_or_safe", &serde_json::json!({})),
             ToolRiskLevel::Risky
@@ -2740,16 +2968,20 @@ ls src tests 2>&1 | head -120
     }
 
     #[tokio::test]
-    async fn session_modes_auto_run_only_safe_calls_without_similarity() {
+    async fn forwarded_approvals_respect_the_target_session_mode() {
         let manager = ToolApprovalManager::new();
-        for policy in [ApprovalSessionPolicy::Smart, ApprovalSessionPolicy::Strict] {
+        for policy in [
+            ApprovalSessionPolicy::Smart,
+            ApprovalSessionPolicy::Strict,
+            ApprovalSessionPolicy::AllowAll,
+        ] {
             manager.set_session_policy("target-session", policy).await;
             for risk in [ToolRiskLevel::Safe, ToolRiskLevel::Risky] {
                 let request = forwarded_shell("test", risk);
                 let (wait, _) = manager.start_request(request).await;
                 assert_eq!(
                     matches!(wait, ApprovalWait::Pending(_)),
-                    risk == ToolRiskLevel::Risky
+                    risk == ToolRiskLevel::Risky && policy != ApprovalSessionPolicy::AllowAll
                 );
             }
         }
@@ -2759,12 +2991,29 @@ ls src tests 2>&1 | head -120
         );
         for legacy in [
             "allow_risk_level_session",
-            "always_allow_same_command",
             "allow_same_command_session",
         ] {
             assert!(
                 serde_json::from_value::<ToolApprovalDecision>(serde_json::json!(legacy)).is_err()
             );
         }
+        // A standing exact-command grant is decodable, but only offered when
+        // the operation was verified against its exact arguments.
+        let grant = serde_json::from_value::<ToolApprovalDecision>(serde_json::json!(
+            "always_allow_same_command"
+        ))
+        .unwrap();
+        assert_eq!(grant, ToolApprovalDecision::AlwaysAllowSameCommand);
+        assert!(forwarded_shell("test", ToolRiskLevel::Risky).supports_decision(grant));
+        let mut human = forwarded_shell("test", ToolRiskLevel::Risky);
+        human.review = Some(review_failure("manual decision required"));
+        assert!(!human.supports_decision(grant));
+        let mut unverified = forwarded_shell("test", ToolRiskLevel::Risky);
+        unverified.command_key = None;
+        assert!(!unverified.supports_decision(grant));
+        let (resolution, _) = manager
+            .finish_request(&forwarded_shell("test", ToolRiskLevel::Risky), grant)
+            .await;
+        assert_eq!(resolution, ApprovalResolution::Approved);
     }
 }

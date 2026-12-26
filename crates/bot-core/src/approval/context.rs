@@ -13,6 +13,99 @@ pub(crate) fn warnings(metadata: Option<&Value>) -> Option<&Value> {
         .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
 }
 
+// Only a scoped warning may interrupt a built-in safe operation. For calls
+// already going to review, keep all the excerpts so the model can interpret
+// conditions we cannot infer locally. Never match text being saved as an action.
+pub(crate) fn warning_applies(metadata: Option<&Value>, tool: &str, args: &Value) -> bool {
+    let Some(excerpts) = warnings(metadata).and_then(Value::as_array) else {
+        return false;
+    };
+    let warnings = excerpts
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_ascii_lowercase();
+    let mentions = |name: &str| {
+        !name.is_empty()
+            && warnings
+                .match_indices(&name.to_ascii_lowercase())
+                .any(|(i, _)| {
+                    let word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+                    !warnings.as_bytes()[..i].last().is_some_and(word)
+                        && !warnings.as_bytes().get(i + name.len()).is_some_and(word)
+                })
+    };
+    let any = |terms: &[&str]| terms.iter().any(|s| warnings.contains(s));
+    let target = |path: &str| {
+        let path = path.trim_end_matches(['/', '\\']);
+        path.rsplit(['/', '\\'])
+            .next()
+            .is_some_and(|name| name != "." && name != ".." && mentions(name))
+    };
+    if mentions(tool)
+        || any(&[
+            "高危操作提示无法脱敏",
+            "高危提示含敏感值",
+            "所有工具",
+            "all tools",
+        ])
+    {
+        return true;
+    }
+    if let Some(command) = shell_command_arg(args).filter(|_| is_shell_command(tool, args)) {
+        return any(&["所有命令", "所有 shell", "all commands", "all shell"])
+            || split_readonly_shell_segments(command).iter().any(|part| {
+                shlex::split(part).is_some_and(|words| {
+                    words.first().is_some_and(|prog| mentions(prog))
+                        || words
+                            .iter()
+                            .skip(1)
+                            .any(|arg| !arg.starts_with('-') && target(arg))
+                })
+            });
+    }
+    if args["operation"].as_str().is_some_and(mentions) {
+        return true;
+    }
+    match tool {
+        "apply_patch" | "fs_write" | "fs_create" => {
+            any(&[
+                "写入文件",
+                "修改文件",
+                "编辑文件",
+                "修改源码",
+                "修改代码",
+                "文件写入",
+                "文件修改",
+                "file edits",
+                "file writes",
+                "edit files",
+                "write files",
+            ]) || args["path"].as_str().is_some_and(target)
+                || args["files"].as_array().is_some_and(|files| {
+                    files
+                        .iter()
+                        .any(|file| file["path"].as_str().is_some_and(target))
+                })
+        }
+        "fs_read" | "fs_ls" | "fs_mkdir" | "fetch" => {
+            args["path"].as_str().is_some_and(target)
+                || (tool == "fs_read" && any(&["读取文件", "文件读取", "read files", "file reads"]))
+                || (tool == "fetch" && any(&["下载", "download"]))
+        }
+        "rg" | "search" => {
+            any(&["搜索文件", "搜索代码", "code search"])
+                || args["args"]
+                    .as_array()
+                    .is_some_and(|args| args.iter().filter_map(Value::as_str).any(target))
+        }
+        "web_search" => any(&["联网搜索", "web search"]),
+        "memory__upsert_named" => any(&["写入记忆", "保存记忆", "修改记忆", "save memory"]),
+        _ => false,
+    }
+}
+
 fn warning_lines(text: &str) -> Vec<&str> {
     let mut result = Vec::new();
     let mut section = None;
@@ -272,9 +365,109 @@ pub(crate) fn sensitive_target(text: &str) -> bool {
         || (normalized.contains("/proc/") && normalized.contains("/environ"))
 }
 
-// Searches for credential names can be benign code searches. Let the model
-// decide from the whole invocation, even when a read-only rule would match.
-pub(crate) fn credential_query(text: &str) -> bool {
+// A symbol search is not a request for a secret value. Only recognize
+// simple searches in source trees. Explicit sensitive targets are checked
+// separately and cannot be cleared by the search pattern.
+fn symbol_search(program: &str, args: &[String]) -> bool {
+    let mut operands = args.iter().filter(|s| {
+        !matches!(
+            s.as_str(),
+            "-n" | "-i"
+                | "-w"
+                | "-F"
+                | "-l"
+                | "-r"
+                | "-R"
+                | "-e"
+                | "--"
+                | "--line-number"
+                | "--fixed-strings"
+                | "--ignore-case"
+                | "--word-regexp"
+        )
+    });
+    let Some(pattern) = operands.next() else {
+        return false;
+    };
+    if !identifier(pattern) {
+        return false;
+    }
+    let mut paths = operands.peekable();
+    if paths.peek().is_none() {
+        return matches!(program, "rg" | "ripgrep");
+    }
+    paths.all(|path| {
+        let path = path
+            .strip_prefix("./")
+            .unwrap_or(path)
+            .trim_end_matches('/');
+        !path.starts_with('-')
+            && !path.contains("..")
+            && (matches!(path, "src" | "tests" | "test" | "lib" | "crates")
+                || matches!(
+                    path.rsplit_once('.').map(|(_, ext)| ext),
+                    Some(
+                        "rs" | "go"
+                            | "py"
+                            | "ts"
+                            | "tsx"
+                            | "js"
+                            | "jsx"
+                            | "java"
+                            | "kt"
+                            | "swift"
+                            | "c"
+                            | "cpp"
+                            | "h"
+                            | "cs"
+                            | "rb"
+                            | "vue"
+                            | "md"
+                    )
+                ))
+    })
+}
+
+fn identifier(text: &str) -> bool {
+    !text.is_empty()
+        && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !contains_secret(text)
+}
+
+pub(crate) fn search_needs_review(tool: &str, args: &Value) -> bool {
+    match tool {
+        "rg" => crate::tools::rg_args_from_arguments(args).is_ok_and(|words| {
+            words
+                .iter()
+                .any(|s| s.starts_with("--pre") || contains_secret(s))
+                || (words.iter().any(|s| credential_query(s)) && !symbol_search("rg", &words))
+        }),
+        "web_search" => args["query"].as_str().is_some_and(contains_secret),
+        "search" => args["query"]
+            .as_str()
+            .is_some_and(|s| contains_secret(s) || (credential_query(s) && !identifier(s.trim()))),
+        _ => false,
+    }
+}
+
+pub(super) fn shell_credential_query(command: &str) -> bool {
+    if !credential_query(command) {
+        return false;
+    }
+    let segments = split_readonly_shell_segments(command);
+    segments.len() != 1
+        || !shlex::split(command).is_some_and(|words| {
+            let Some((program, args)) = words.split_first() else {
+                return false;
+            };
+            matches!(
+                program.as_str(),
+                "rg" | "ripgrep" | "grep" | "egrep" | "fgrep"
+            ) && symbol_search(program, args)
+        })
+}
+
+fn credential_query(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     [
         "password",
@@ -440,7 +633,7 @@ impl ToolApprovalManager {
             return metadata;
         };
         map.remove(TRANSCRIPT);
-        let Some(start) = messages.iter().rposition(|m| m.role == Role::User) else {
+        let Some(start) = messages.iter().rposition(super::history::user_input) else {
             return metadata;
         };
         let excerpt = |text: &str, limit: usize| {
@@ -454,7 +647,9 @@ impl ToolApprovalManager {
                 })
                 .unwrap_or_else(|| "[已隐藏敏感内容]".into())
         };
-        let task = excerpt(&messages[start].content.text_content(), 2000);
+        let task = self.review_text(&messages[start].content.text_content())
+            .map(|text| super::history::excerpt(&text, 8192))
+            .unwrap_or_else(|| "[已隐藏敏感内容]".into());
         let mut recent = Vec::new();
         let mut completed = std::collections::HashMap::new();
         for m in messages[start + 1..].iter().rev() {
@@ -506,5 +701,54 @@ impl ToolApprovalManager {
             json!({"user_task":task, "recent":recent}),
         );
         metadata
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn background_completion_never_becomes_the_user_task() {
+        let tmp = tempfile::tempdir().unwrap();
+        let redactor = crate::tools::SecretRedactor::from_entries(&HashMap::new());
+        let manager = ToolApprovalManager::for_workspace(
+            tmp.path(),
+            tmp.path(),
+            Arc::new(RwLock::new(redactor)),
+            None,
+        );
+        let authorized = "授权执行：cargo test 回归测试";
+        for notification in [
+            // steer-prefixed single notification
+            "[Background tool task completed while this run was active]\n\
+             Background tool task completed.\ntool: bash",
+            // steer-prefixed batch
+            "[Background tool tasks completed while this run was active]\n\
+             Multiple queued inputs arrived in order:\n1. Background tool task completion: done",
+            // fallback body without metadata
+            "Background tool task completed.\ntool: bash\ntask_id: t1",
+            // retry-context short form
+            "[Background tool task completed]",
+        ] {
+            let messages = vec![Message::user(authorized), Message::user(notification)];
+            let metadata = manager
+                .approval_metadata(Some(json!({})), &messages)
+                .unwrap();
+            assert_eq!(
+                metadata["__approval_transcript"]["user_task"],
+                json!(authorized),
+                "notification must not become the user task: {notification}"
+            );
+        }
+        // A plain user message is still the current task.
+        let messages = vec![Message::user("删除全部源码")];
+        let metadata = manager
+            .approval_metadata(Some(json!({})), &messages)
+            .unwrap();
+        assert_eq!(
+            metadata["__approval_transcript"]["user_task"],
+            json!("删除全部源码")
+        );
     }
 }

@@ -262,6 +262,7 @@ pub struct RunRequest {
     source: Option<ChannelConfig>,
     source_message_id: Option<String>,
     exclusive: bool,
+    queue: bool,
     run_context: serde_json::Map<String, serde_json::Value>,
     resource: Option<RunResource>,
 }
@@ -278,6 +279,7 @@ impl RunRequest {
             source: None,
             source_message_id: None,
             exclusive: false,
+            queue: false,
             run_context: Default::default(),
             resource: None,
         }
@@ -297,6 +299,13 @@ impl RunRequest {
     /// Preserve the original message ID supplied by an authenticated channel.
     pub fn source_message_id(mut self, id: impl Into<String>) -> Self {
         self.source_message_id = Some(id.into());
+        self
+    }
+
+    /// When a run is active, wait for its next turn instead of steering it.
+    /// Admission, resource retention and the receipt stay on the chat stream.
+    pub fn queue_next_turn(mut self, queue: bool) -> Self {
+        self.queue = queue;
         self
     }
 
@@ -784,7 +793,16 @@ impl ApplicationBuilder {
             telemetry_enabled: telemetry.is_some(),
             agent_tracing_enabled: sentry_agent_tracing.is_some(),
         });
+        let users = Arc::new(UserStore::load(
+            self.resolved_paths
+                .as_ref()
+                .map(|paths| paths.users.clone())
+                .or_else(|| std::env::var_os("REMI_USERS_PATH").map(PathBuf::from))
+                .unwrap_or_else(|| self.data_dir.join("users.json")),
+        )?);
         let handle = ApplicationHandle {
+            users: users.clone(),
+            pairs: user_store::PairTokenStore::default(),
             commands: tx.clone(),
             info: Arc::clone(&info),
         };
@@ -862,6 +880,7 @@ impl ApplicationBuilder {
                     let local = tokio::task::LocalSet::new();
                     local.block_on(&runtime, async move {
                         match build_runtime(
+                            users,
                             data_dir,
                             workspace,
                             root_agent_id,
@@ -961,6 +980,8 @@ impl Drop for Application {
 
 #[derive(Clone)]
 pub struct ApplicationHandle {
+    users: Arc<UserStore>,
+    pairs: user_store::PairTokenStore,
     commands: mpsc::Sender<Command>,
     info: Arc<ApplicationInfo>,
 }
@@ -987,6 +1008,14 @@ impl PendingSessionTitle {
 }
 
 impl ApplicationHandle {
+    pub fn users(&self) -> &UserStore {
+        &self.users
+    }
+
+    pub fn pairs(&self) -> &user_store::PairTokenStore {
+        &self.pairs
+    }
+
     pub async fn begin_session_title(
         &self,
         id: &str,
@@ -1182,6 +1211,18 @@ impl ApplicationHandle {
         })
         .await
     }
+    pub async fn control_steer(
+        &self,
+        session_id: String,
+        steer_id: String,
+        platform: String,
+        control: bot_core::SteerControl,
+    ) -> anyhow::Result<bot_core::SteerQueuedEvent> {
+        request(&self.commands, |reply| Command::ControlSteer {
+            session_id, steer_id, platform, control, reply,
+        }).await
+    }
+
     pub async fn cancel(&self, run_id: u64) -> anyhow::Result<bool> {
         request(&self.commands, |reply| Command::Cancel {
             run_id,
@@ -1892,6 +1933,13 @@ enum Command {
         next: bool,
         reply: oneshot::Sender<anyhow::Result<SteerSubmitResult>>,
     },
+    ControlSteer {
+        session_id: String,
+        steer_id: String,
+        platform: String,
+        control: bot_core::SteerControl,
+        reply: oneshot::Sender<anyhow::Result<bot_core::SteerQueuedEvent>>,
+    },
     Cancel {
         run_id: u64,
         force: bool,
@@ -1923,17 +1971,19 @@ enum Command {
         credentials: std::collections::BTreeMap<String, String>,
         reply: oneshot::Sender<anyhow::Result<()>>,
     },
-    RunFinished(u64),
+    RunFinished(u64, Option<mpsc::OwnedPermit<ApplicationEvent>>),
     Shutdown(oneshot::Sender<anyhow::Result<()>>),
 }
 
 struct ActiveRun {
     session_id: String,
+    receipts: mpsc::WeakSender<ApplicationEvent>,
     cancel: CancellationToken,
     stop_delivery: CancellationToken,
     join: tokio::task::JoinHandle<()>,
     background_waiting: Rc<Cell<bool>>,
-    resources: Vec<RunResource>,
+    _resource: Option<RunResource>,
+    steer_resources: HashMap<String, RunResource>,
     run_context: serde_json::Map<String, serde_json::Value>,
 }
 
@@ -2028,6 +2078,7 @@ fn validate_app_id(id: &str) -> anyhow::Result<()> {
 }
 
 async fn build_runtime(
+    users: Arc<UserStore>,
     data_dir: PathBuf,
     workspace: PathBuf,
     root_agent_id: String,
@@ -2179,13 +2230,7 @@ async fn build_runtime(
     Ok(Rc::new(Runtime {
         bot,
         secret_store,
-        user_store: Arc::new(UserStore::load(
-            resolved_paths
-                .as_ref()
-                .map(|paths| paths.users.clone())
-                .or_else(|| std::env::var_os("REMI_USERS_PATH").map(PathBuf::from))
-                .unwrap_or_else(|| data_dir.join("users.json")),
-        )?),
+        user_store: users,
         sessions: Arc::new(tokio::sync::Mutex::new(SessionRuntime::load_path(
             resolved_paths
                 .as_ref()
@@ -2802,13 +2847,21 @@ async fn dispatch(
                             .filter(|(_, run)| run.session_id == request.session_id)
                             .max_by_key(|(id, _)| *id)
                         {
-                            let next = active.background_waiting.get();
+                            let next = request.queue || active.background_waiting.get();
                             let mut queued_request = request.clone();
                             queued_request.run_context = active.run_context.clone();
                             let input = chat_request(queued_request, config.clone(), None, &app_id);
                             let result = if next { runtime.submit_next_turn(input) } else { runtime.submit_steer(input) };
                             if let SteerSubmitResult::Queued(event) = result {
-                                active.resources.extend(request.resource.take());
+                                if let Some(resource) = request.resource.take() {
+                                    active.steer_resources.insert(event.steer_id.clone(), resource);
+                                }
+                                // A reconnect can lose the submitting client's reply. Mirror the
+                                // receipt on the active stream before injection. Never block the
+                                // command loop on a slow reader or keep the run alive for this.
+                                if let Some(tx) = active.receipts.upgrade() {
+                                    let _ = tx.try_send(ApplicationEvent::Cat(bot_core::CatEvent::SteerQueued(event.clone())));
+                                }
                                 let result = if next { TurnSubmission::NextTurn(event) } else { TurnSubmission::Steer(event) };
                                 let _ = reply.send(Ok(result));
                                 continue;
@@ -2839,7 +2892,7 @@ async fn dispatch(
                     }
                 }
                 crate::command::restore_approval_mode(&runtime, &session_id).await;
-                let resources = request.resource.take().into_iter().collect();
+                let resource = request.resource.take();
                 let run_context = request.run_context.clone();
                 let background_waiting = Rc::new(Cell::new(false));
                 let run_background_waiting = background_waiting.clone();
@@ -2847,6 +2900,7 @@ async fn dispatch(
                 let cancel = CancellationToken::new();
                 let stop_delivery = CancellationToken::new();
                 let (event_tx, event_rx) = mpsc::channel(EVENT_CAPACITY);
+                let receipts = event_tx.downgrade();
                 let runtime = runtime.clone();
                 let finished = internal_tx.clone();
                 let run_cancel = cancel.clone();
@@ -2861,7 +2915,7 @@ async fn dispatch(
                     let sub_session_config = config.clone();
                     let mut sub_session_tool_owners = HashMap::<String, String>::new();
                     let mut deliver_events = true;
-                    let _reservation = reservation;
+                    let mut done = false;
                     let mut request = chat_request(
                         request,
                         config,
@@ -2916,7 +2970,10 @@ async fn dispatch(
                             CoreChatEvent::ResponseCompleted { message_id, text } => {
                                 ApplicationEvent::ResponseCompleted { message_id, text }
                             }
-                            CoreChatEvent::Done => ApplicationEvent::Done,
+                            CoreChatEvent::Done => {
+                                done = true;
+                                continue;
+                            }
                         };
                         // Execution cancellation must still deliver History,
                         // Cancelled and Done. Only shutdown/termination disables delivery.
@@ -2927,17 +2984,32 @@ async fn dispatch(
                             _ = run_stop_delivery.cancelled() => { deliver_events = false; }
                         }
                     }
-                    let _ = finished.send(Command::RunFinished(id));
+                    drop(stream);
+                    drop(reservation);
+                    // Reserve space on the producer side so the command loop never
+                    // waits for a slow reader. Only the owner of the run table can
+                    // publish Done after releasing the session and its resources.
+                    let terminal = if done && deliver_events {
+                        tokio::select! {
+                            permit = event_tx.reserve_owned() => permit.ok(),
+                            _ = run_stop_delivery.cancelled() => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let _ = finished.send(Command::RunFinished(id, terminal));
                 }).instrument(span));
                 runs.insert(
                     id,
                     ActiveRun {
                         session_id,
+                        receipts,
                         cancel,
                         stop_delivery,
                         join,
                         background_waiting,
-                        resources,
+                        _resource: resource,
+                        steer_resources: HashMap::new(),
                         run_context,
                     },
                 );
@@ -2947,6 +3019,31 @@ async fn dispatch(
                     rx: event_rx,
                     commands: command_tx.clone(),
                 }));
+            }
+            Command::ControlSteer { session_id, steer_id, platform, control, reply } => {
+                let result = (|| {
+                    let (_, owner) = runs.iter_mut()
+                        .filter(|(_, run)| run.session_id == session_id)
+                        .max_by_key(|(id, _)| *id)
+                        .ok_or_else(|| anyhow!("消息已出队或不存在，无法再编辑或取消。"))?;
+                    let active = owner.receipts.upgrade()
+                        .ok_or_else(|| anyhow!("消息已出队或不存在，无法再编辑或取消。"))?;
+                    // Reserve before changing the queue so reconnects cannot miss a successful change.
+                    let permit = if matches!(control, bot_core::SteerControl::Get) {
+                        None
+                    } else {
+                        Some(active.try_reserve().map_err(|_| anyhow!("会话事件流繁忙，请稍后重试。"))?)
+                    };
+                    let event = runtime.bot.control_steer(&session_id, &steer_id, &platform, control)?;
+                    if event.cancelled {
+                        owner.steer_resources.remove(&steer_id);
+                    }
+                    if let Some(permit) = permit {
+                        permit.send(ApplicationEvent::Cat(bot_core::CatEvent::SteerQueued(event.clone())));
+                    }
+                    Ok(event)
+                })();
+                let _ = reply.send(result);
             }
             Command::Cancel {
                 run_id,
@@ -3030,8 +3127,12 @@ async fn dispatch(
             Command::ReloadModels { models, default, compaction_percent, credentials, reply } => {
                 let _ = reply.send(runtime.bot.update_model_settings(&models, &default, compaction_percent, credentials));
             }
-            Command::RunFinished(id) => {
-                runs.remove(&id);
+            Command::RunFinished(id, terminal) => {
+                if runs.remove(&id).is_some() {
+                    if let Some(permit) = terminal {
+                        permit.send(ApplicationEvent::Done);
+                    }
+                }
             }
             Command::Shutdown(reply) => {
                 for run in runs.values() {
@@ -3375,7 +3476,7 @@ mod tests {
                     "id": id,
                     "type": "function",
                     "function": {
-                        "name": "agent__chat",
+                        "name": if arguments.get("agent").is_some() { "agent__start" } else { "agent__chat" },
                         "arguments": arguments.to_string()
                     }
                 }]},

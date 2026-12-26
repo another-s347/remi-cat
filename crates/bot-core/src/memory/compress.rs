@@ -283,7 +283,8 @@ async fn collect_compression_output(
                 saw_done = true;
                 break;
             }
-            ChatResponseChunk::Usage { .. } => {}
+            ChatResponseChunk::ModelRetry(_) => {}
+            ChatResponseChunk::Usage { .. } | ChatResponseChunk::ProviderState { .. } => {}
         }
     }
 

@@ -28,7 +28,14 @@ struct Check {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CheckRequest {
-    inspect: Check,
+    inspect: Inspection,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Inspection {
+    File(Check),
+    History(history::Lookup),
 }
 
 #[derive(Serialize)]
@@ -185,6 +192,8 @@ pub(super) struct Investigation<'a> {
     targets: Vec<Target>,
     observations: Vec<Value>,
     checks: Vec<Check>,
+    history: Option<Value>,
+    lookups: Vec<history::Lookup>,
     script_hash: Option<String>,
 }
 
@@ -236,8 +245,13 @@ impl<'a> Investigation<'a> {
     }
 
     pub fn state(&self) -> Value {
-        json!({"targets":self.targets, "observations":self.observations,
-               "remaining": MAX_CHECKS as usize - self.checks.len()})
+        json!({
+            "targets": self.targets,
+            "observations": self.observations,
+            "remaining": MAX_CHECKS as usize - self.checks.len(),
+            "history": self.history,
+            "history_remaining": self.history.as_ref().map_or(0, |_| history::MAX_LOOKUPS - self.lookups.len()),
+        })
     }
 
     async fn inspect(
@@ -248,7 +262,7 @@ impl<'a> Investigation<'a> {
         let Some(target) = self.targets.get(check.target) else {
             return Err(review_failure("调查目标未包含在本次操作中，需人工确认。"));
         };
-        if meter.checks >= MAX_CHECKS
+        if self.checks.len() >= MAX_CHECKS as usize
             || self.checks.contains(&check)
             || (check.operation == Operation::ReadScript && !target.script)
         {
@@ -351,7 +365,17 @@ impl ModelApprovalReviewer {
         manager: Option<&ToolApprovalManager>,
         meter: &mut ApprovalMeter,
     ) -> Result<ToolRiskReview, ToolRiskReview> {
+        // Only the executor of a local tool owns its desktop output.
+        let allow_hidden = match manager {
+            Some(manager) if !matches!(request.tool_name.as_str(), "desktop_operation" | "acp_bash") =>
+                manager.session_policy(&request.session_id).await == ApprovalSessionPolicy::Smart,
+            _ => false,
+        };
         let mut investigation = Investigation::new(manager, request, metadata);
+        // History is independent of local filesystem access (desktop actions,
+        // SSH and ACP may have no sandbox or verifiable local paths).
+        let history = self.history.view(manager);
+        investigation.history = history.as_ref().map(history::View::overview);
         // The script is essential evidence, including for choice-only models.
         if investigation.targets.first().is_some_and(|t| t.script) {
             investigation
@@ -369,9 +393,10 @@ impl ModelApprovalReviewer {
             let mut review = match &self.backend {
                 ApprovalReviewerBackend::Chat(profile) => {
                     let system = format!(
-                        "{}\n{}\n{}",
+                        "{}\n{}\n{}\n{}",
                         prompts::RISK_POLICY,
                         prompts::RISK_OUTPUT,
+                        if allow_hidden { prompts::HIDDEN_OUTPUT } else { "" },
                         prompts::INVESTIGATION
                     );
                     let prompt = approval_review_prompt(request, metadata, &investigation.state());
@@ -380,7 +405,21 @@ impl ModelApprovalReviewer {
                     if value.get("inspect").is_some() {
                         let action = serde_json::from_value::<CheckRequest>(value)
                             .map_err(|_| review_failure("审批调查请求格式无效，需人工确认。"))?;
-                        investigation.inspect(action.inspect, meter).await?;
+                        match action.inspect {
+                            Inspection::File(check) => investigation.inspect(check, meter).await?,
+                            Inspection::History(lookup) => {
+                                if investigation.lookups.len() >= history::MAX_LOOKUPS
+                                    || investigation.lookups.contains(&lookup)
+                                {
+                                    return Err(review_failure("审批历史回查重复或超出次数限制。"));
+                                }
+                                meter.checks += 1;
+                                let result = history.as_ref().and_then(|view| view.lookup(&lookup))
+                                    .ok_or_else(|| review_failure("无法在当前会话核实指定的历史消息。"))?;
+                                investigation.observations.push(json!({"check":lookup,"result":result}));
+                                investigation.lookups.push(lookup);
+                            }
+                        }
                         continue;
                     }
                     parse_review_json(&text)
@@ -395,11 +434,15 @@ impl ModelApprovalReviewer {
                         request,
                         metadata,
                         &investigation.state(),
+                        allow_hidden,
                     )
                     .await
                 }
             };
-            if !investigation.checks.is_empty() {
+            if !allow_hidden && review.decision == Some(ModelDecision::AllowRedacted) {
+                return Err(review_failure("当前审批不支持隐藏工具结果，需人工核对。"));
+            }
+            if !investigation.checks.is_empty() || !investigation.lookups.is_empty() {
                 review.evidence_key = Some(command_key("inspection", &investigation.state()));
             }
             review.script_hash = investigation.script_hash;

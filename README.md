@@ -90,16 +90,19 @@ with any chat model. Search calls are billed separately by DeepSeek.
 
 ### Tool approvals
 
-Use `/permissions status` to see the current session policy. In the default
-`/permissions smart` mode you can deny a request, allow it once, or approve
-similar commands for this session when the runtime has verified the request.
-`/permissions strict` asks about each risky operation. Both modes allow safe
-operations automatically.
+Use `/permissions status` to see the current session policy. All three
+modes allow safe operations automatically.
 
-The runtime checks the tool, target, workspace and other execution context
-before comparing a new operation with an explicit approval. Only approvals
-from the current session are used. Restarting clears these examples. Legacy
-grants based on risk level or saved commands no longer authorize operations.
+- `/permissions smart` (default) applies the reviewer's explicit approval
+  or denial. It asks you if the reviewer is uncertain, unavailable, or
+  takes more than 10 seconds across all investigation steps.
+- `/permissions strict` asks you to decide each risky operation and shows
+  the reviewer's recommendation when available.
+- `/permissions allow-all` automatically approves tool and desktop
+  operations in this session without calling the reviewer. Leaving the
+  sandbox still requires manual confirmation.
+
+Execution restrictions remain in effect in every mode.
 
 ## Run
 

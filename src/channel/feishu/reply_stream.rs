@@ -62,6 +62,7 @@ pub(super) struct FeishuReplyStream {
     gateway: FeishuGateway,
     chat_id: String,
     parent_message_id: String,
+    pub(super) in_thread: bool,
     thread_id: String,
     run_id: String,
     pending_final_text: String,
@@ -87,6 +88,7 @@ impl FeishuReplyStream {
     pub(super) fn new(gateway: FeishuGateway, chat_id: String, parent_message_id: String) -> Self {
         Self {
             gateway,
+            in_thread: false,
             chat_id: chat_id.clone(),
             thread_id: chat_id,
             parent_message_id,
@@ -308,7 +310,7 @@ impl FeishuReplyStream {
         }
         match self
             .gateway
-            .create_cot(&self.chat_id, &self.parent_message_id)
+            .create_cot_for_reply(&self.chat_id, &self.parent_message_id, self.in_thread)
             .await
         {
             Ok(cot) => {
@@ -509,7 +511,28 @@ impl FeishuReplyStream {
         self.close_active_narrative().await;
     }
 
-    async fn finish_run(&mut self, status: &str) {
+    pub(super) fn controls(&self) -> impl Iterator<Item = (&str, &str, &str)> {
+        self.approval_cards.iter().map(|(id, card)| ("approval", id.as_str(), card.as_str()))
+            .chain(self.question_cards.iter().map(|(id, card)| ("question", id.as_str(), card.as_str())))
+    }
+
+    pub(super) async fn expire_controls(&mut self) {
+        for (_, id) in self.approval_cards.drain().chain(self.question_cards.drain()) {
+            let card = super::actions::build_tool_approval_notice_card("此请求已结束。");
+            if let Err(err) = self.gateway.update_card_raw(&id, card).await {
+                warn!("expire Feishu control failed: {err:#}");
+            }
+        }
+    }
+
+    pub(super) async fn external_response(&mut self) {
+        self.pending_final_text.clear();
+        self.final_output_committed = true;
+        self.close_active_narrative().await;
+    }
+
+    pub(super) async fn finish_run(&mut self, status: &str) {
+        self.close_active_narrative().await;
         if self.cot.is_none() || self.cot_completed {
             return;
         }
@@ -528,7 +551,7 @@ impl FeishuReplyStream {
         self.complete_run("done").await;
     }
 
-    async fn fail_run(&mut self, code: &str, message: &str) {
+    pub(super) async fn fail_run(&mut self, code: &str, message: &str) {
         self.close_active_narrative().await;
         if self.cot.is_none() || self.cot_completed {
             return;
@@ -687,6 +710,9 @@ impl FeishuReplyStream {
     }
 
     async fn send_interactive_card(&self, card: serde_json::Value) -> anyhow::Result<String> {
+        if self.in_thread {
+            return self.gateway.reply_card_raw_in_thread(&self.parent_message_id, card).await;
+        }
         self.gateway
             .reply_card_raw(&self.parent_message_id, card)
             .await
@@ -835,6 +861,7 @@ fn tool_approval_decision_value(decision: ToolApprovalDecision) -> &'static str 
     match decision {
         ToolApprovalDecision::Deny => "deny",
         ToolApprovalDecision::AllowOnce => "allow_once",
+        ToolApprovalDecision::AlwaysAllowSameCommand => "always_allow_same_command",
         ToolApprovalDecision::AllowSimilarSession => "allow_similar_session",
     }
 }

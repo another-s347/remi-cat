@@ -176,7 +176,7 @@ struct RunArgs {
     )]
     wait_background_tasks: bool,
 
-    #[arg(long, value_parser = ["smart", "strict"], help = "Set the session approval mode for risky operations")]
+    #[arg(long, value_parser = ["smart", "strict", "allow-all"], help = "Set the session approval mode for risky operations")]
     permissions: Option<String>,
 }
 
@@ -592,7 +592,7 @@ struct LocalChatArgs {
         help = "When MESSAGE is provided, wait for background tool tasks to finish before exiting"
     )]
     wait_background_tasks: bool,
-    #[arg(long, value_parser = ["smart", "strict"], help = "Set the session approval mode for risky operations")]
+    #[arg(long, value_parser = ["smart", "strict", "allow-all"], help = "Set the session approval mode for risky operations")]
     permissions: Option<String>,
     #[arg(trailing_var_arg = true, value_name = "MESSAGE")]
     message: Vec<String>,
@@ -607,7 +607,7 @@ struct PromptArgs {
         help = "Wait for background tool tasks to finish before exiting"
     )]
     wait_background_tasks: bool,
-    #[arg(long, value_parser = ["smart", "strict"], help = "Set the session approval mode for risky operations")]
+    #[arg(long, value_parser = ["smart", "strict", "allow-all"], help = "Set the session approval mode for risky operations")]
     permissions: Option<String>,
     #[arg(required = true, trailing_var_arg = true, value_name = "PROMPT")]
     prompt: Vec<String>,
@@ -1333,8 +1333,8 @@ impl CliConfig {
                 }
                 "--permissions" => {
                     let value = next_arg(args, i)?;
-                    if !matches!(value.as_str(), "smart" | "strict") {
-                        anyhow::bail!("--permissions must be smart or strict");
+                    if !matches!(value.as_str(), "smart" | "strict" | "allow-all") {
+                        anyhow::bail!("--permissions must be smart, strict or allow-all");
                     }
                     permissions = Some(value);
                     i += 1;

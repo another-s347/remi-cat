@@ -90,7 +90,7 @@ fn log_preview(value: &str, max_chars: usize) -> String {
     out.replace('\n', "\\n")
 }
 
-fn detect_inline_image_media_type(path: &str, bytes: &[u8]) -> Option<&'static str> {
+pub(crate) fn detect_inline_image_media_type(path: &str, bytes: &[u8]) -> Option<&'static str> {
     detect_inline_image_media_type_from_magic(bytes)
         .or_else(|| detect_inline_image_media_type_from_extension(path))
 }
@@ -863,15 +863,30 @@ async fn apply_patch_to_sandbox(
                         continue;
                     }
                     let count = content.matches(&hunk.old).count();
-                    if count == 0 {
-                        anyhow::bail!("update hunk did not match {path}");
-                    }
                     if count > 1 {
                         anyhow::bail!(
                             "update hunk matched {count} times in {path}; add more context"
                         );
                     }
-                    content = content.replacen(&hunk.old, &hunk.new, 1);
+                    if count == 1 {
+                        content = content.replacen(&hunk.old, &hunk.new, 1);
+                        continue;
+                    }
+                    // Retry tolerating CRLF vs LF and trailing whitespace:
+                    // invisible differences are the usual cause of a failed
+                    // hunk after the file moved on from the read copy.
+                    if let Some(updated) = fuzzy_replace(&content, &hunk.old, &hunk.new) {
+                        content = updated;
+                        continue;
+                    }
+                    let anchor = hunk
+                        .old
+                        .lines()
+                        .find(|line| !line.trim().is_empty())
+                        .unwrap_or("");
+                    anyhow::bail!(
+                        "update hunk did not match {path}; expected block starts {anchor:?}. Re-read the file and retry with fresh context"
+                    );
                 }
                 staged.insert(path.clone(), Some(content));
             }
@@ -915,6 +930,54 @@ async fn apply_patch_to_sandbox(
     }
 
     Ok(summary)
+}
+
+/// Replace `old` with `new` in `content`, tolerating CRLF vs LF and trailing
+/// whitespace differences. Returns `None` unless the fuzzy match is unique.
+fn fuzzy_replace(content: &str, old: &str, new: &str) -> Option<String> {
+    let target: Vec<String> = old.lines().map(|line| line.trim_end().to_string()).collect();
+    if target.is_empty() {
+        return None;
+    }
+    let crlf = content.contains("\r\n");
+    let lines: Vec<&str> = content.split_inclusive('\n').collect();
+    let trimmed: Vec<String> = lines
+        .iter()
+        .map(|line| {
+            line.trim_end_matches('\n')
+                .trim_end_matches('\r')
+                .trim_end()
+                .to_string()
+        })
+        .collect();
+    let mut found: Option<usize> = None;
+    let mut i = 0;
+    while i + target.len() <= trimmed.len() {
+        if trimmed[i..i + target.len()] == target[..] {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(i);
+            i += target.len();
+        } else {
+            i += 1;
+        }
+    }
+    let start = found?;
+    let mut out = String::with_capacity(content.len());
+    for (idx, line) in lines.iter().enumerate() {
+        if idx == start {
+            let mut block = new.to_string();
+            if crlf {
+                block = block.replace('\n', "\r\n");
+            }
+            out.push_str(&block);
+        }
+        if idx < start || idx >= start + target.len() {
+            out.push_str(line);
+        }
+    }
+    Some(out)
 }
 
 fn patch_op_path(op: &ParsedPatchOp) -> &str {
@@ -2777,6 +2840,17 @@ deleted file mode 100644
         let _ = tokio::fs::remove_dir_all(root).await;
     }
 
+    #[test]
+    fn fuzzy_replace_tolerates_crlf_and_trailing_whitespace() {
+        use super::fuzzy_replace;
+        let content = "alpha  \r\nbeta\r\ngamma\r\n";
+        let out = fuzzy_replace(content, "alpha\nbeta\n", "ALPHA\nBETA\n").unwrap();
+        assert_eq!(out, "ALPHA\r\nBETA\r\ngamma\r\n");
+        // Ambiguous fuzzy matches must be refused, not guessed.
+        assert!(fuzzy_replace("q\nw\nq\nw\n", "q\nw\n", "z\n").is_none());
+        // No match at all is still an error upstream.
+        assert!(fuzzy_replace(content, "delta\n", "x\n").is_none());
+    }
     #[test]
     fn apply_patch_accepts_unprefixed_blank_context_lines() {
         let patch = r#"--- a/note.txt

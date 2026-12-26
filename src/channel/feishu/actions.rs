@@ -8,13 +8,15 @@ use tracing::warn;
 
 use crate::core::Runtime;
 
-pub(super) async fn process_feishu_card_action(
-    runtime: Rc<Runtime>,
-    gateway: FeishuGateway,
-    card_message_id: String,
-    action_value: serde_json::Value,
-    user_open_id: String,
-) -> anyhow::Result<()> {
+pub enum FeishuCardAction {
+    Question(UserQuestionResponse),
+    Approval { id: String, decision: ToolApprovalDecision },
+}
+
+pub fn parse_feishu_card_action(
+    action_value: &serde_json::Value,
+    user_open_id: &str,
+) -> anyhow::Result<Option<FeishuCardAction>> {
     let action = action_value
         .get("action")
         .and_then(|value| value.as_str())
@@ -58,29 +60,10 @@ pub(super) async fn process_feishu_card_action(
             answered_at: None,
             source: Some(format!("feishu:{user_open_id}")),
         };
-        let resolved = runtime
-            .bot
-            .user_question_manager()
-            .answer(question_id, response)
-            .await;
-        if resolved.is_none() {
-            warn!(
-                question_id,
-                user = %user_open_id,
-                "user question card action did not match a pending request"
-            );
-            gateway
-                .update_card_raw(
-                    &card_message_id,
-                    build_tool_approval_notice_card("Question is no longer pending."),
-                )
-                .await
-                .ok();
-        }
-        return Ok(());
+        return Ok(Some(FeishuCardAction::Question(response)));
     }
     if action != "approval_decide" {
-        return Ok(());
+        return Ok(None);
     }
     let approval_id = action_value
         .get("approval_id")
@@ -91,15 +74,55 @@ pub(super) async fn process_feishu_card_action(
         .and_then(|value| value.as_str())
         .and_then(parse_tool_approval_decision)
         .context("invalid approval decision")?;
+    Ok(Some(FeishuCardAction::Approval { id: approval_id.to_owned(), decision }))
+}
+
+pub(super) async fn process_feishu_card_action(
+    runtime: Rc<Runtime>,
+    gateway: FeishuGateway,
+    card_message_id: String,
+    action_value: serde_json::Value,
+    user_open_id: String,
+) -> anyhow::Result<()> {
+    let Some(action) = parse_feishu_card_action(&action_value, &user_open_id)? else {
+        return Ok(());
+    };
+    let (approval_id, decision) = match action {
+        FeishuCardAction::Approval { id, decision } => (id, decision),
+        FeishuCardAction::Question(response) => {
+            let question_id = response.question_id.clone();
+            let resolved = runtime
+                .bot
+                .user_question_manager()
+                .answer(&question_id, response)
+                .await;
+            if resolved.is_none() {
+                warn!(
+                    question_id,
+                    user = %user_open_id,
+                    "user question card action did not match a pending request"
+                );
+                gateway
+                    .update_card_raw(
+                        &card_message_id,
+                        build_tool_approval_notice_card("Question is no longer pending."),
+                    )
+                    .await
+                    .ok();
+            }
+            return Ok(());
+        }
+    };
     let resolved = runtime
         .bot
         .approval_manager()
-        .decide(approval_id, decision)
+        .decide(&approval_id, decision)
         .await;
     if let Some(request) = resolved {
         let decision_value = match decision {
             ToolApprovalDecision::Deny => "deny",
             ToolApprovalDecision::AllowOnce => "allow_once",
+            ToolApprovalDecision::AlwaysAllowSameCommand => "always_allow_same_command",
             ToolApprovalDecision::AllowSimilarSession => "allow_similar_session",
         };
         if let Err(err) = gateway
@@ -125,6 +148,7 @@ fn parse_tool_approval_decision(value: &str) -> Option<ToolApprovalDecision> {
     match value {
         "deny" => Some(ToolApprovalDecision::Deny),
         "allow_once" => Some(ToolApprovalDecision::AllowOnce),
+        "always_allow_same_command" => Some(ToolApprovalDecision::AlwaysAllowSameCommand),
         "allow_similar_session" => Some(ToolApprovalDecision::AllowSimilarSession),
         _ => None,
     }
@@ -157,7 +181,7 @@ fn build_user_question_answer_text(
     }
 }
 
-fn build_tool_approval_notice_card(message: &str) -> serde_json::Value {
+pub(super) fn build_tool_approval_notice_card(message: &str) -> serde_json::Value {
     serde_json::json!({
         "schema": "2.0",
         "config": { "width_mode": "compact" },

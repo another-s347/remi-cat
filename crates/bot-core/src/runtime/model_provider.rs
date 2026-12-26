@@ -13,7 +13,7 @@ use super::{sentry_tracer, AgentTracingOptions, DEFAULT_AUTO_COMPRESS_CONTEXT_PE
 
 #[derive(Clone)]
 pub(crate) enum ProviderClient {
-    ChatGpt {
+    Responses {
         client: crate::chatgpt::ChatGptResponsesClient,
         supports_multimodal: bool,
         trace: Option<crate::local_trace::LocalTraceRecorder>,
@@ -34,7 +34,7 @@ impl ProviderClient {
     pub(super) fn with_local_trace(mut self, data_dir: &std::path::Path) -> Self {
         let recorder = Some(crate::local_trace::LocalTraceRecorder::new(data_dir));
         match &mut self {
-            Self::ChatGpt { trace, .. } | Self::OpenAI { trace, .. } | Self::MiMo { trace, .. } => *trace = recorder,
+            Self::Responses { trace, .. } | Self::OpenAI { trace, .. } | Self::MiMo { trace, .. } => *trace = recorder,
         }
         self
     }
@@ -56,11 +56,18 @@ impl Agent for ProviderClient {
             // Tool authority belongs to the Host. Agent-loop metadata also reaches
             // provider requests, so remove private scope only from this owned copy.
             req.metadata = req.metadata.as_ref().and_then(model_visible_metadata);
+            let responses = matches!(self, Self::Responses { .. });
             for message in &mut req.messages {
-                message.metadata = message.metadata.as_ref().and_then(model_visible_metadata);
+                if responses {
+                    if let Some(meta) = message.metadata.as_mut().and_then(serde_json::Value::as_object_mut) {
+                        meta.remove("host_context");
+                    }
+                } else {
+                    message.metadata = message.metadata.as_ref().and_then(model_visible_metadata);
+                }
             }
             let supports_multimodal = match self {
-                Self::ChatGpt {
+                Self::Responses {
                     supports_multimodal,
                     ..
                 }
@@ -73,12 +80,11 @@ impl Agent for ProviderClient {
                     ..
                 } => *supports_multimodal,
             };
-            let subscription = matches!(self, Self::ChatGpt { .. });
             // MiMoClient already adapts rich tool results at its wire boundary.
             if supports_multimodal && !matches!(self, Self::MiMo { .. }) {
                 separate_tool_images(&mut req.messages);
             }
-            if subscription {
+            if responses {
                 if !supports_multimodal {
                     for message in &mut req.messages {
                         if message.role == Role::Tool && message.content.is_multimodal() {
@@ -92,13 +98,13 @@ impl Agent for ProviderClient {
                             match part {
                                 ContentPart::Text { .. } => {},
                                 ContentPart::ImageUrl { .. } | ContentPart::ImageBase64 { .. } if supports_multimodal => {},
-                                _ => return Err(AgentError::other("ChatGPT model/profile does not support this input type; only text and enabled user images are accepted")),
+                                _ => return Err(AgentError::other("Responses model/profile does not support this input type; only text and enabled user images are accepted")),
                             }
                         }
                     }
                 }
             }
-            if !supports_multimodal && !subscription {
+            if !supports_multimodal && !responses {
                 let lowered_messages = lower_messages_for_text_model(&mut req.messages);
                 if lowered_messages > 0 {
                     tracing::info!(
@@ -109,13 +115,14 @@ impl Agent for ProviderClient {
                 }
             }
             let trace = match self {
-                Self::ChatGpt { trace, .. } | Self::OpenAI { trace, .. } | Self::MiMo { trace, .. } => trace,
+                Self::Responses { trace, .. } | Self::OpenAI { trace, .. } | Self::MiMo { trace, .. } => trace,
             };
             if let Some(trace) = trace {
                 trace.record_actual_request(&ctx.run_id().0, &req);
             }
+            inline_local_images(&mut req.messages);
             match self {
-                Self::ChatGpt { client, .. } => client.chat(ctx, req).await,
+                Self::Responses { client, .. } => client.chat(ctx, req).await,
                 Self::OpenAI { client, .. } => client.chat(ctx, req).await.map(|stream| {
                     Box::pin(stream.filter_map(|chunk| async { valid_tool_call_chunk(chunk) }))
                         as Pin<Box<dyn Stream<Item = ChatResponseChunk> + '_>>
@@ -133,6 +140,7 @@ pub fn model_visible_metadata(metadata: &serde_json::Value) -> Option<serde_json
     let mut value = metadata.clone();
     if let Some(object) = value.as_object_mut() {
         object.remove("host_context");
+        object.remove("provider_state");
         if object.is_empty() { return None; }
     }
     Some(value)
@@ -269,6 +277,71 @@ fn lower_content_part_to_text(part: &ContentPart) -> String {
             }
         }
     }
+}
+
+const MAX_INLINE_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+
+/// Local image references (plain paths or `file:` URLs) stay references in
+/// messages, history and traces; only the outbound provider request carries
+/// bytes. Remote and `data:` URLs pass through untouched.
+fn inline_local_images(messages: &mut [Message]) {
+    for message in messages {
+        let Content::Parts(parts) = &mut message.content else {
+            continue;
+        };
+        for part in parts {
+            let ContentPart::ImageUrl { image_url } = part else {
+                continue;
+            };
+            let url = image_url.url.trim();
+            if url.is_empty() || url.starts_with("data:") || remote_image_url(url) {
+                continue;
+            }
+            *part = match read_local_image(url) {
+                Ok((media_type, data)) => ContentPart::image_base64(media_type, data),
+                Err(error) => {
+                    tracing::warn!(%url, %error, "local image reference is unavailable");
+                    ContentPart::text(format!("[image unavailable: {url}]"))
+                }
+            };
+        }
+    }
+}
+
+fn remote_image_url(url: &str) -> bool {
+    url.split_once(':')
+        .is_some_and(|(scheme, _)| matches!(scheme, "http" | "https"))
+}
+
+fn read_local_image(source: &str) -> anyhow::Result<(&'static str, String)> {
+    use base64::Engine as _;
+    let path = match source.strip_prefix("file://") {
+        Some(rest) => std::path::PathBuf::from(percent_decode(rest)),
+        None => std::path::PathBuf::from(source),
+    };
+    let bytes = std::fs::read(&path)?;
+    anyhow::ensure!(bytes.len() <= MAX_INLINE_IMAGE_BYTES, "image is larger than 20 MB");
+    let media_type = crate::tools::detect_inline_image_media_type(source, &bytes)
+        .ok_or_else(|| anyhow::anyhow!("unsupported or invalid image data"))?;
+    Ok((media_type, base64::engine::general_purpose::STANDARD.encode(&bytes)))
+}
+
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let Ok(byte) = u8::from_str_radix(&value[index + 1..index + 3], 16) {
+                out.push(byte);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 pub(super) type InnerAgent = AgentLoop<ProviderClient>;
@@ -445,12 +518,14 @@ pub(crate) fn build_provider_client_with_auth(
     base_url: Option<String>,
     auth_data_dir: &std::path::Path,
 ) -> ProviderClient {
-    if profile.provider.as_deref() == Some("chatgpt") {
-        return ProviderClient::ChatGpt {
-            client: crate::chatgpt::ChatGptResponsesClient::new(
-                crate::chatgpt::ChatGptAuthManager::new(auth_data_dir),
-            )
-            .with_profile(profile),
+    if let Some(client) = crate::chatgpt::ChatGptResponsesClient::for_profile(
+        profile,
+        api_key,
+        auth_data_dir,
+        base_url.as_deref(),
+    ) {
+        return ProviderClient::Responses {
+            client,
             supports_multimodal: profile.supports_images,
             trace: None,
         };
@@ -528,6 +603,7 @@ pub(super) fn context_percent_tokens(profile: &ModelProfileConfig, percent: usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
     #[test]
     fn screenshot_follows_whole_tool_batch_on_text_only_tool_protocols() {
         let mut messages = vec![
@@ -550,8 +626,57 @@ mod tests {
         assert_eq!(messages[3].content.text_content(), "next");
     }
     #[test]
+    fn local_image_references_expand_only_at_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let pixel = dir.path().join("pixel.png");
+        std::fs::write(&pixel, b"\x89PNG\r\n\x1a\npayload").unwrap();
+        let mut messages = vec![Message::user_content(Content::parts(vec![
+            ContentPart::text("look"),
+            ContentPart::image_url(pixel.to_string_lossy()),
+            ContentPart::image_url("file://".to_string() + &pixel.to_string_lossy()),
+            ContentPart::image_url("https://example.test/pic.png"),
+            ContentPart::image_url("data:image/png;base64,YWJj"),
+        ]))];
+        inline_local_images(&mut messages);
+        let Content::Parts(parts) = &messages[0].content else {
+            panic!("expected parts");
+        };
+        let expected = base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\npayload");
+        for index in [1, 2] {
+            assert!(
+                matches!(&parts[index], ContentPart::ImageBase64 { media_type, data }
+                    if media_type == "image/png" && data == &expected),
+                "{:?}",
+                parts[index]
+            );
+        }
+        assert!(matches!(&parts[3], ContentPart::ImageUrl { image_url } if image_url.url.starts_with("https://")));
+        assert!(matches!(&parts[4], ContentPart::ImageUrl { image_url } if image_url.url.starts_with("data:")));
+        assert!(matches!(&parts[0], ContentPart::Text { text } if text == "look"));
+    }
+    #[test]
+    fn broken_local_image_references_become_placeholders() {
+        let mut messages = vec![Message::user_content(Content::parts(vec![
+            ContentPart::image_url("/nonexistent/pic.png"),
+            ContentPart::image_url("[[blob:gone.png]]"),
+        ]))];
+        inline_local_images(&mut messages);
+        let Content::Parts(parts) = &messages[0].content else {
+            panic!("expected parts");
+        };
+        assert!(matches!(&parts[0], ContentPart::Text { text } if text == "[image unavailable: /nonexistent/pic.png]"));
+        assert!(matches!(&parts[1], ContentPart::Text { text } if text == "[image unavailable: [[blob:gone.png]]]"));
+        let mut plain = vec![Message::user("no images")];
+        inline_local_images(&mut plain);
+        assert_eq!(plain[0].content.text_content(), "no images");
+    }
+    #[test]
     fn host_context_is_not_provider_metadata() {
-        let private = serde_json::json!({"host_context":{"binding":"private"},"thread_id":"public-thread"});
+        let private = serde_json::json!({
+            "host_context":{"binding":"private"},
+            "provider_state":{"openai_responses":{"reasoning_items":["opaque"]}},
+            "thread_id":"public-thread"
+        });
         assert_eq!(model_visible_metadata(&private), Some(serde_json::json!({"thread_id":"public-thread"})));
         assert_eq!(private["host_context"]["binding"], "private");
         assert_eq!(model_visible_metadata(&serde_json::json!({"host_context":{}})), None);

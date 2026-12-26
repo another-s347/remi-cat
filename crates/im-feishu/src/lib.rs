@@ -346,6 +346,13 @@ impl FeishuGateway {
         }
     }
 
+    #[cfg(feature = "test-server")]
+    pub fn test_messages(port: u16) -> Self {
+        let mut gateway = Self::new("fixture", "fixture");
+        gateway.client.message_server = Some(format!("http://127.0.0.1:{port}"));
+        gateway
+    }
+
     pub async fn create_session_group(&self, name: &str, uuid: &str) -> Result<String> {
         let response = self.client.im_api_request(
             reqwest::Method::POST,
@@ -872,8 +879,14 @@ impl FeishuGateway {
     }
 
     pub async fn create_cot(&self, chat_id: &str, origin_message_id: &str) -> Result<CotMessage> {
+        self.create_cot_for_reply(chat_id, origin_message_id, false).await
+    }
+
+    pub async fn create_cot_for_reply(
+        &self, chat_id: &str, origin_message_id: &str, in_thread: bool,
+    ) -> Result<CotMessage> {
         self.client
-            .create_cot(chat_id, origin_message_id, false)
+            .create_cot(chat_id, origin_message_id, in_thread)
             .await
     }
 

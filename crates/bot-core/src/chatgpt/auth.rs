@@ -1,4 +1,4 @@
-use super::{API_BASE, USAGE_URL};
+use super::{secrets, API_BASE, USAGE_URL};
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use fs2::FileExt;
@@ -36,12 +36,52 @@ struct Record {
     access_token: Option<String>,
     refresh_token: Option<String>,
     id_token: Option<String>,
+    #[serde(default)]
+    secrets: SecretBackend,
     expires_at: u64,
     scopes: Vec<String>,
     #[serde(default)]
     needs_login: bool,
     #[serde(default)]
     generation: u64,
+}
+
+#[derive(Default, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum SecretBackend {
+    /// Tokens live inside `credentials.json` (legacy installs and hosts
+    /// without a working credential store).
+    #[default]
+    File,
+    /// Tokens live in the system credential store; the JSON file keeps only
+    /// non-sensitive registration metadata.
+    Keyring,
+}
+
+impl Record {
+    fn has_tokens(&self) -> bool {
+        self.access_token.is_some() || self.refresh_token.is_some() || self.id_token.is_some()
+    }
+    fn take_secrets(&self) -> secrets::TokenSecrets {
+        secrets::TokenSecrets {
+            access_token: self.access_token.clone(),
+            refresh_token: self.refresh_token.clone(),
+            id_token: self.id_token.clone(),
+            generation: self.generation,
+        }
+    }
+    fn apply_secrets(&mut self, secret: &secrets::TokenSecrets) {
+        self.access_token = secret.access_token.clone();
+        self.refresh_token = secret.refresh_token.clone();
+        self.id_token = secret.id_token.clone();
+        self.generation = self.generation.max(secret.generation);
+        self.secrets = SecretBackend::Keyring;
+    }
+    fn strip_tokens(&mut self) {
+        self.access_token = None;
+        self.refresh_token = None;
+        self.id_token = None;
+    }
 }
 
 #[derive(Serialize)]
@@ -141,6 +181,43 @@ impl ChatGptAuthManager {
         format!("{ISSUER}{path}")
     }
     fn load(&self) -> Result<Record> {
+        self.load_inner(true)
+    }
+    fn load_inner(&self, use_keyring: bool) -> Result<Record> {
+        let mut record = self.read_record()?;
+        let file_tokens = record.has_tokens();
+        let secret_state = if use_keyring { secrets::load(&self.root) } else { None };
+        match secret_state {
+            // The keychain entry carries its own generation, so a stale
+            // metadata file (for example after a tolerated write failure)
+            // can never shadow the newer tokens.
+            Some(secret) if secret.generation >= record.generation => {
+                record.apply_secrets(&secret);
+                if file_tokens {
+                    // Stale plaintext copy left behind by a legacy install or
+                    // a deferred metadata write; drop it.
+                    let mut stripped = record.clone();
+                    stripped.strip_tokens();
+                    let _ = self.write_record(&stripped);
+                }
+            }
+            _ => {
+                if use_keyring && file_tokens {
+                    // Legacy plaintext install, or a stale keychain blob:
+                    // the file is authoritative, move its secrets into the
+                    // keychain and strip the plaintext copy.
+                    if secrets::store(&self.root, &record.take_secrets()) {
+                        record.secrets = SecretBackend::Keyring;
+                        let mut stripped = record.clone();
+                        stripped.strip_tokens();
+                        let _ = self.write_record(&stripped);
+                    }
+                }
+            }
+        }
+        Ok(record)
+    }
+    fn read_record(&self) -> Result<Record> {
         let path = self.root.join("credentials.json");
         if let Ok(meta) = fs::symlink_metadata(&path) {
             ensure!(
@@ -166,6 +243,36 @@ impl ChatGptAuthManager {
         }
     }
     fn save(&self, record: &Record) -> Result<()> {
+        self.save_inner(record, true).1
+    }
+    /// A successful token refresh must not fail an in-flight chat when only
+    /// the metadata cache could not be rewritten: the secrets themselves are
+    /// already safe in the keychain and the metadata self-heals on the next
+    /// save. Without the keychain the file holds the tokens and stays strict.
+    fn save_refresh(&self, record: &Record) -> Result<()> {
+        match self.save_inner(record, true) {
+            (true, Err(e)) => {
+                tracing::warn!("ChatGPT credential metadata update deferred: {e:#}");
+                Ok(())
+            }
+            (_, result) => result,
+        }
+    }
+    /// Returns whether the secrets reached the system credential store plus
+    /// the metadata file write result. With the keychain available the JSON
+    /// file never contains tokens again.
+    fn save_inner(&self, record: &Record, use_keyring: bool) -> (bool, Result<()>) {
+        let in_keyring = use_keyring && secrets::store(&self.root, &record.take_secrets());
+        let mut stored = record.clone();
+        if in_keyring {
+            stored.strip_tokens();
+            stored.secrets = SecretBackend::Keyring;
+        } else {
+            stored.secrets = SecretBackend::File;
+        }
+        (in_keyring, self.write_record(&stored))
+    }
+    fn write_record(&self, record: &Record) -> Result<()> {
         secure_dir(&self.root)?;
         let path = self.root.join("credentials.json");
         let temp = self.root.join(format!("{}.tmp", uuid::Uuid::new_v4()));
@@ -511,7 +618,7 @@ impl ChatGptAuthManager {
                     r.id_token = None;
                     r.needs_login = true;
                     r.generation += 1;
-                    self.save(&r)?;
+                    self.save_refresh(&r)?;
                 }
                 return Err(e);
             }
@@ -524,7 +631,7 @@ impl ChatGptAuthManager {
             );
         }
         apply_tokens(&mut r, tokens, false)?;
-        self.save(&r)?;
+        self.save_refresh(&r)?;
         ensure!(
             r.scopes.iter().any(|s| s == DIRECT),
             "ChatGPT plan permission removed"
@@ -743,39 +850,47 @@ fn private_file(path: &Path, create_new: bool) -> Result<File> {
     }
     Ok(file)
 }
+/// MoveFileExW needs an explicit verbatim path for deeply nested profiles.
+#[cfg(windows)]
+fn verbatim_path_string(path: &Path) -> String {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut text = absolute.as_os_str().to_string_lossy().replace('/', "\\");
+    if !text.starts_with("\\\\?\\") {
+        if let Some(rest) = text.strip_prefix("\\\\") {
+            // UNC: \\server\share -> \\?\UNC\server\share
+            text = format!("\\\\?\\UNC\\{rest}");
+        } else {
+            text = format!("\\\\?\\{text}");
+        }
+    }
+    text
+}
 fn atomic_replace(source: &Path, dest: &Path) -> Result<()> {
     #[cfg(not(windows))]
-    fs::rename(source, dest)?;
+    fs::rename(source, dest).with_context(|| {
+        format!(
+            "ChatGPT credential replacement failed ({} -> {})",
+            source.display(),
+            dest.display()
+        )
+    })?;
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
         #[link(name = "kernel32")]
         unsafe extern "system" {
             fn MoveFileExW(a: *const u16, b: *const u16, flags: u32) -> i32;
         }
-        let a: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
-        let b: Vec<u16> = dest.as_os_str().encode_wide().chain(Some(0)).collect();
+        let a: Vec<u16> = verbatim_path_string(source).encode_utf16().chain(Some(0)).collect();
+        let b: Vec<u16> = verbatim_path_string(dest).encode_utf16().chain(Some(0)).collect();
         ensure!(
             unsafe { MoveFileExW(a.as_ptr(), b.as_ptr(), 9) } != 0,
-            "atomic ChatGPT credential replacement failed"
+            "atomic ChatGPT credential replacement failed ({} -> {}): {}",
+            source.display(),
+            dest.display(),
+            std::io::Error::last_os_error()
         );
     }
     Ok(())
-}
-
-pub(super) fn write_private_json(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-    let result = (|| -> Result<()> {
-        let mut f = private_file(&tmp, true)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        drop(f);
-        atomic_replace(&tmp, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(tmp);
-    }
-    result
 }
 
 #[cfg(test)]
@@ -1114,5 +1229,132 @@ mod tests {
             Some("new-client")
         );
         h.abort();
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn keychain_holds_tokens_while_file_stays_metadata_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = ChatGptAuthManager::new(dir.path());
+        let record = Record {
+            host_id: "host".into(),
+            access_token: Some("secret-access".into()),
+            refresh_token: Some("secret-refresh".into()),
+            id_token: Some("secret-id".into()),
+            expires_at: now() + 3600,
+            scopes: vec![DIRECT.into()],
+            ..Default::default()
+        };
+        auth.save(&record).unwrap();
+        let raw = fs::read_to_string(auth.root.join("credentials.json")).unwrap();
+        for token in ["secret-access", "secret-refresh", "secret-id"] {
+            assert!(!raw.contains(token), "token leaked into {raw}");
+        }
+        let loaded = ChatGptAuthManager::new(dir.path()).load().unwrap();
+        assert_eq!(loaded.access_token.as_deref(), Some("secret-access"));
+        assert_eq!(loaded.refresh_token.as_deref(), Some("secret-refresh"));
+        assert_eq!(loaded.id_token.as_deref(), Some("secret-id"));
+        assert_eq!(loaded.scopes, vec![DIRECT.to_string()]);
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn legacy_plaintext_credentials_migrate_into_the_keychain() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = ChatGptAuthManager::new(dir.path());
+        secure_dir(&auth.root).unwrap();
+        let legacy = serde_json::json!({
+            "host_id": "host",
+            "access_token": "legacy-access",
+            "refresh_token": "legacy-refresh",
+            "expires_at": now() + 3600,
+            "scopes": [DIRECT],
+        });
+        let mut file = private_file(&auth.root.join("credentials.json"), true).unwrap();
+        file.write_all(legacy.to_string().as_bytes()).unwrap();
+        drop(file);
+        let loaded = auth.load().unwrap();
+        assert_eq!(loaded.access_token.as_deref(), Some("legacy-access"));
+        assert_eq!(loaded.refresh_token.as_deref(), Some("legacy-refresh"));
+        let raw = fs::read_to_string(auth.root.join("credentials.json")).unwrap();
+        assert!(!raw.contains("legacy-access"), "migration kept {raw}");
+        assert!(!raw.contains("legacy-refresh"));
+        let again = ChatGptAuthManager::new(dir.path()).load().unwrap();
+        assert_eq!(again.refresh_token.as_deref(), Some("legacy-refresh"));
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn newer_keychain_generation_beats_stale_file_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = ChatGptAuthManager::new(dir.path());
+        let fresh = Record {
+            host_id: "host".into(),
+            access_token: Some("fresh-access".into()),
+            refresh_token: Some("fresh-refresh".into()),
+            generation: 2,
+            ..Default::default()
+        };
+        auth.save(&fresh).unwrap();
+        // Simulate a deferred metadata write: the file stayed on the
+        // pre-refresh copy while the keychain already advanced.
+        let mut stale = fresh.clone();
+        stale.generation = 1;
+        stale.access_token = Some("stale-access".into());
+        stale.refresh_token = Some("stale-refresh".into());
+        stale.secrets = SecretBackend::File;
+        auth.write_record(&stale).unwrap();
+        let loaded = auth.load().unwrap();
+        assert_eq!(loaded.access_token.as_deref(), Some("fresh-access"));
+        assert_eq!(loaded.refresh_token.as_deref(), Some("fresh-refresh"));
+        assert_eq!(loaded.generation, 2);
+    }
+    #[test]
+    fn keychain_unavailable_falls_back_to_private_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = ChatGptAuthManager::new(dir.path());
+        let record = Record {
+            host_id: "host".into(),
+            access_token: Some("file-access".into()),
+            refresh_token: Some("file-refresh".into()),
+            expires_at: now() + 3600,
+            scopes: vec![DIRECT.into()],
+            ..Default::default()
+        };
+        let (in_keyring, result) = auth.save_inner(&record, false);
+        assert!(!in_keyring);
+        result.unwrap();
+        let raw = fs::read_to_string(auth.root.join("credentials.json")).unwrap();
+        assert!(raw.contains("file-access"));
+        let loaded = auth.load_inner(false).unwrap();
+        assert_eq!(loaded.access_token.as_deref(), Some("file-access"));
+        assert_eq!(loaded.refresh_token.as_deref(), Some("file-refresh"));
+    }
+    #[cfg(windows)]
+    #[test]
+    fn credential_files_survive_long_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        // A deeply nested profile can still exceed MAX_PATH.
+        let mut deep = dir.path().to_path_buf();
+        for _ in 0..3 {
+            deep.push("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+        }
+        fs::create_dir_all(&deep).unwrap();
+        let auth = ChatGptAuthManager::new(&deep);
+        auth.write_record(&Record::default()).unwrap();
+        auth.read_record().unwrap();
+        assert!(auth.root.join("credentials.json").is_file());
+        let leftovers: Vec<_> = fs::read_dir(&auth.root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().map(|x| x == "tmp").unwrap_or(false))
+            .collect();
+        assert!(leftovers.is_empty(), "temporary files left behind: {leftovers:?}");
+    }
+    #[cfg(windows)]
+    #[test]
+    fn verbatim_paths_settle_separators() {
+        let mixed = Path::new("auth/openai/responses").join("0123456789abcdef");
+        let text = verbatim_path_string(&mixed);
+        assert!(text.starts_with("\\\\?\\"));
+        assert!(!text.contains('/'));
+        assert!(text.ends_with("auth\\openai\\responses\\0123456789abcdef"));
     }
 }

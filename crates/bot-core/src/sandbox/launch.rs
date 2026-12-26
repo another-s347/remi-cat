@@ -13,7 +13,7 @@ pub struct ShellLaunch {
     pub args: Vec<String>,
 }
 
-type Launcher = fn(&Path, Option<&Path>, &str, Vec<String>) -> Result<ShellLaunch>;
+type Launcher = fn(&Path, Option<&Path>, &[PathBuf], &str, Vec<String>) -> Result<ShellLaunch>;
 static LAUNCHER: OnceLock<Launcher> = OnceLock::new();
 
 pub fn set_shell_launcher(launcher: Launcher) {
@@ -60,6 +60,42 @@ pub fn shell_grant(metadata: Option<&Value>, tool: &str, args: &Value) -> Result
     Ok(Some(access.root().to_owned()))
 }
 
+/// Extra writes belong to one approved invocation. They cannot grant a
+/// workspace, disable the sandbox, or override the host's protected paths.
+pub fn shell_write_dirs(
+    metadata: Option<&Value>,
+    tool: &str,
+    args: &Value,
+) -> Result<Vec<PathBuf>> {
+    let Some(dirs) = args.get("write_dirs") else {
+        return Ok(Vec::new());
+    };
+    let dirs = dirs
+        .as_array()
+        .context("write_dirs must be an array of absolute directories")?;
+    if dirs.is_empty() || crate::approval::workspace_local(tool, args, metadata) {
+        return Ok(Vec::new());
+    }
+    ensure!(
+        execution_metadata(metadata).is_some()
+            && metadata
+                .is_some_and(|m| m[REVIEWED][crate::approval::command_key(tool, args)] == true),
+        "额外写入目录尚未审批，请重新提交命令及 write_dirs"
+    );
+    dirs.iter()
+        .map(|value| {
+            let path = PathBuf::from(value.as_str().context("invalid write_dirs entry")?);
+            let absolute =
+                path.is_absolute() || (cfg!(windows) && tool == "bash" && path.starts_with("/"));
+            ensure!(
+                absolute && path.parent().is_some(),
+                "write_dirs 需要现有目录的绝对路径，不能授权根目录"
+            );
+            Ok(path)
+        })
+        .collect()
+}
+
 pub(crate) fn for_shell(
     default: &Arc<dyn Sandbox>,
     metadata: Option<&Value>,
@@ -82,8 +118,9 @@ pub(crate) fn for_shell(
     {
         return Ok(permit.shell(cwd)?);
     }
+    let dirs = shell_write_dirs(metadata, tool, args)?;
     default
-        .for_workspace(cwd, grant)
+        .for_workspace(cwd, grant, dirs)
         .context("host does not provide a protected shell")
 }
 
@@ -91,6 +128,7 @@ pub(super) fn plan(
     permit: Option<&super::HostShellPermit>,
     cwd: &Path,
     grant: Option<&Path>,
+    write_dirs: &[PathBuf],
     command: &str,
     shell: &str,
     args: Vec<String>,
@@ -106,9 +144,12 @@ pub(super) fn plan(
     if let Some(launch) = LAUNCHER.get() {
         let mut argv = vec![shell.to_owned()];
         argv.extend(args);
-        return launch(cwd, grant, command, argv);
+        return launch(cwd, grant, write_dirs, command, argv);
     }
-    ensure!(grant.is_none(), "MXC launcher unavailable");
+    ensure!(
+        grant.is_none() && write_dirs.is_empty(),
+        "MXC launcher unavailable"
+    );
     Ok(ShellLaunch {
         executable: shell.into(),
         args,
@@ -119,6 +160,30 @@ pub(super) fn plan(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn additional_writes_require_review_of_the_exact_directories() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let work = root.path().join("project");
+        std::fs::create_dir(&work)?;
+        let ctx = bot_runtime_core::ToolContext::default();
+        ctx.update(|s| {
+            s.metadata = Some(json!({"host_context":{"desktopExecution":{
+                "workspace":work, "profileWorkspace":work, "shellBackend":"wsl_bash"
+            }}}))
+        });
+        let request = |dir: &Path| json!({"command":"./build", "write_dirs":[dir]});
+        let granted = |args: &Value| shell_write_dirs(ctx.fork().metadata().as_ref(), "bash", args);
+        let local = request(&work);
+        let external = request(root.path());
+        assert!(granted(&local)?.is_empty());
+        assert!(granted(&external).is_err());
+        bind_reviewed(&ctx, "bash", &external);
+        assert_eq!(granted(&external)?, vec![root.path().to_owned()]);
+        assert!(granted(&request(&root.path().join("other"))).is_err());
+        assert!(granted(&json!({"command":"./other","write_dirs":[root.path()]})).is_err());
+        Ok(())
+    }
 
     #[test]
     fn reviewed_grant_is_bound_to_the_exact_command_and_tool() -> Result<()> {

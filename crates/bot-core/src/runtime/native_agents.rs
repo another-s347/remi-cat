@@ -60,6 +60,9 @@ pub(super) fn register(
         let f = def.function;
         if allowed(&f.name) {
             let id = f.name.strip_prefix("agent__").expect("delegate name");
+            if f.name == delegate_tool_name(&deps.active_agent_id) {
+                continue;
+            }
             let description = f
                 .description
                 .split(". Every call must choose")
@@ -182,7 +185,11 @@ impl Router {
             .context("missing backend result")?
             .1?)
     }
-    async fn agents(&self, ctx: &ToolContext) -> anyhow::Result<Vec<Value>> {
+    async fn agents(
+        &self,
+        ctx: &ToolContext,
+        project: &mut Option<Value>,
+    ) -> anyhow::Result<Vec<Value>> {
         let mut items = self.local.clone();
         if self.backends.contains("agent__discover") {
             let mut cursor = Value::Null;
@@ -200,6 +207,9 @@ impl Router {
                         if data["success"] == false {
                             anyhow::bail!("{}", data["message"].as_str().or_else(|| data["error"].as_str())
                                 .unwrap_or("Could not load the agent list. Check the Desktop connection and retry."));
+                        }
+                        if project.is_none() && data["project"].is_object() {
+                            *project = Some(data["project"].clone());
                         }
                         items.extend(
                             data["agents"]
@@ -303,7 +313,21 @@ impl Router {
     ) -> anyhow::Result<BoxedToolResult> {
         let dir = self.directory(&ctx);
         let discover = name == "agent__discover";
-        let chat = name == "agent__chat";
+        args.validate(name)?;
+        let send = matches!(name, "agent__start" | "agent__chat");
+        if let Some(id) = &args.session {
+            let metadata = ctx.metadata();
+            let thread =
+                crate::agent::outer_thread_id_from_metadata(&ctx.thread_id().0, metadata.as_ref());
+            let raw = id.strip_prefix("project:").unwrap_or(id);
+            ensure!(
+                raw != thread && raw != ctx.thread_id().0,
+                session_lookup_error(true)
+            );
+        }
+        if args.scope == Some(SessionScope::Project) && !self.backends.contains(name) {
+            return Ok(output(page(vec![], &args, "sessions")?));
+        }
         // A host can supply the same collaboration API for additional agents.
         // Only native sessions are persisted by this backend.
         if self.backends.contains(name) {
@@ -314,33 +338,44 @@ impl Router {
             let host_session = args.session.as_deref().is_some_and(|id| {
                 Uuid::parse_str(id).is_ok() && !dir.join(format!("{id}.json")).exists()
             });
-            if host_agent || host_session {
+            if host_agent
+                || host_session
+                || args.scope == Some(SessionScope::Project)
+                || args
+                    .session
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("project:") || id.starts_with("env:"))
+            {
                 return self.call(name, serde_json::to_value(args)?, &ctx).await;
             }
         }
         let session = args
             .session
             .as_deref()
-            .map(|id| {
-                let thread = crate::agent::outer_thread_id_from_metadata(
-                    &ctx.thread_id().0,
-                    ctx.metadata().as_ref(),
-                );
-                ensure!(id != thread, session_lookup_error(true));
-                self.read(&dir, id)
-            })
+            .map(|id| self.read(&dir, id))
             .transpose()?;
         let agent = args
             .agent
             .as_deref()
             .or_else(|| session.as_ref().map(|s| s.agent.as_str()));
+        ensure!(
+            !agent
+                .and_then(|id| id.strip_prefix("local:"))
+                .is_some_and(|id| delegate_tool_name(id) == delegate_tool_name(&self.owner)),
+            "Cannot delegate to yourself."
+        );
+        let mut project = None;
         let items = if agent.is_some_and(|id| id.starts_with("local:") || id.starts_with("acp:")) {
             self.local.clone()
         } else {
-            self.agents(&ctx).await?
+            self.agents(&ctx, &mut project).await?
         };
         let Some(agent) = agent else {
-            return Ok(output(page(items, &args, "agents")?));
+            let mut result = page(items, &args, "agents")?;
+            if let Some(project) = project {
+                result["project"] = project;
+            }
+            return Ok(output(result));
         };
         let item = items
             .iter()
@@ -370,7 +405,7 @@ impl Router {
             rows.sort_by(|a, b| b["updated_at"].as_str().cmp(&a["updated_at"].as_str()));
             return Ok(output(page(rows, &args, "sessions")?));
         }
-        if !chat {
+        if !send {
             if let Some(row) = session {
                 let mut info = row.summary();
                 let mut history =
@@ -387,7 +422,7 @@ impl Router {
             }
             let mut capabilities = vec!["discover_sessions", "inspect_session"];
             if !agent.starts_with("profile:") || self.backends.contains("external_agent_ask") {
-                capabilities.push("chat");
+                capabilities.extend(["start", "chat"]);
             }
             details["capabilities"] = json!(capabilities);
             return Ok(output(details));
@@ -395,14 +430,18 @@ impl Router {
         let message = args.message.unwrap();
         let agent = agent.to_owned();
         let acp = agent.starts_with("acp:");
-        let mut row = session.unwrap_or_else(|| Session {
-            id: format!("{}{}", if acp { "acp-" } else { "" }, Uuid::new_v4()),
-            agent: agent.clone(),
-            backend_session: None,
-            updated_at: String::new(),
-            messages: Vec::new(),
-            status: String::new(),
-        });
+        let mut row = match session {
+            Some(row) => row,
+            None if name == "agent__start" => Session {
+                id: format!("{}{}", if acp { "acp-" } else { "" }, Uuid::new_v4()),
+                agent: agent.clone(),
+                backend_session: None,
+                updated_at: String::new(),
+                messages: Vec::new(),
+                status: String::new(),
+            },
+            None => anyhow::bail!("agent__chat requires an existing session."),
+        };
         std::fs::create_dir_all(&dir)?;
         let guard = match lock(&dir, &row.id) {
             Ok(guard) => guard,
@@ -439,7 +478,7 @@ impl Router {
         } else if let Some(id) = agent.strip_prefix("acp:") {
             ensure!(
                 row.messages.is_empty() || row.backend_session.is_some(),
-                "The previous connection did not establish an ACP session. Check connectivity and start a new session with agent__chat using agent."
+                "The previous connection did not establish an ACP session. Check connectivity and start a new session with agent__start."
             );
             (
                 id.into(),
@@ -552,9 +591,17 @@ impl Tool for AgentTool {
     async fn execute(
         &self,
         args: Value,
-        _: Option<ResumePayload>,
+        resume: Option<ResumePayload>,
         ctx: ToolContext,
     ) -> Result<ToolResult<impl Stream<Item = ToolOutput> + 'static>, AgentError> {
+        // A host collaboration tool may have suspended on a client capability.
+        // Never route a resume through discovery or start a second delegation.
+        if let Some(payload) = resume {
+            let call = ParsedToolCall { id: payload.interrupt_id.0.clone(), name: self.0.into(), arguments: args };
+            let resumes = HashMap::from([(call.id.clone(), payload)]);
+            return self.1.backends.execute_parallel(&[call], &resumes, &ctx).await
+                .pop().ok_or_else(|| AgentError::ToolNotFound(self.0.into()))?.1;
+        }
         let result = match Args::parse(self.0, args) {
             Ok(args) => self.1.execute(self.0, args, ctx).await,
             Err(error) => Err(error),
@@ -631,7 +678,8 @@ mod tests {
                     parameters_schema(name),
                     move |input, _, _| async move {
                         let response = match name {
-                            "agent__discover" => json!({"agents":[{"id":"profile:writer"}]}),
+                            "agent__discover" if input["scope"] == "project" => json!({"sessions":[{"id":"project:peer"}]}),
+                            "agent__discover" => json!({"agents":[{"id":"profile:writer"}],"project":{"profile":"default","sessions":[{"id":"project:peer"}]}}),
                             "agent__inspect" => json!({"id":input["session"]}),
                             _ => json!({"session":session,"message":input["message"]}),
                         };
@@ -648,10 +696,15 @@ mod tests {
             catalog["agents"],
             json!([{"id":"local:worker"},{"id":"profile:writer"}])
         );
+        assert_eq!(catalog["project"]["profile"], "default");
+        let scoped = invoke(&router, &ctx, 0, json!({"scope":"project"})).await?;
+        assert_eq!(catalog["project"]["sessions"], scoped["sessions"]);
+        let peer = invoke(&router, &ctx, 1, json!({"session":"project:peer"})).await?;
+        assert_eq!(peer["id"], "project:peer");
         let first = invoke(
             &router,
             &ctx,
-            2,
+            3,
             json!({"agent":"profile:writer","message":"one"}),
         )
         .await?;
@@ -673,11 +726,11 @@ mod tests {
             .await
             .unwrap();
         let agent = &catalog["agents"][0]["id"];
-        let first = invoke(&router, &ctx, 2, json!({"agent":agent,"message":"one"}))
+        let first = invoke(&router, &ctx, 3, json!({"agent":agent,"message":"one"}))
             .await
             .unwrap();
         let session = &first["session"];
-        let second = invoke(&router, &ctx, 2, json!({"agent":agent,"message":"two"}))
+        let second = invoke(&router, &ctx, 3, json!({"agent":agent,"message":"two"}))
             .await
             .unwrap();
         assert_ne!(session, &second["session"]);
@@ -754,7 +807,7 @@ mod tests {
         let input = json!({"agent":"profile:@writer","message":"first"});
         let pending = router
             .execute(
-                NAMES[2],
+                NAMES[3],
                 serde_json::from_value(input).unwrap(),
                 ctx.clone(),
             )
@@ -810,7 +863,7 @@ mod tests {
                 "scope=recent",
             ),
             (
-                "agent__chat",
+                "agent__start",
                 json!({"agent":"local:worker"}),
                 "non-empty message",
             ),
@@ -861,6 +914,29 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn self_and_missing_sessions_never_start_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = ToolContext::default();
+        let router = fixture(tmp.path());
+        for (op, args) in [
+            (3, json!({"agent":"local:parent","message":"self"})),
+            (2, json!({"agent":"profile:@writer","message":"implicit"})),
+            (2, json!({"session":ctx.thread_id().0,"message":"self"})),
+            (
+                2,
+                json!({"session":format!("project:{}",ctx.thread_id().0),"message":"self"}),
+            ),
+        ] {
+            assert!(invoke(&router, &ctx, op, args).await.is_err());
+        }
+        assert!(!router.directory(&ctx).exists());
+        let peers = invoke(&router, &ctx, 0, json!({"scope":"project"}))
+            .await
+            .unwrap();
+        assert_eq!(peers["sessions"], json!([]));
     }
 
     #[test]

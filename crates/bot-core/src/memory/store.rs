@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use chrono::{DateTime, Utc};
-use remi_agentloop::prelude::{AgentError, Message, Role};
+use remi_agentloop::prelude::{AgentError, Content, ContentPart, Message, Role};
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
@@ -83,6 +83,10 @@ pub struct ThreadHistoryMessage {
     pub sender_username: Option<String>,
     pub role: String,
     pub text: String,
+    /// Image content parts flattened to URLs (data: or remote) so interface
+    /// layers can show attachments that `text` drops.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
     pub timestamp: Option<String>,
     pub tool_call_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -97,6 +101,25 @@ pub struct ThreadHistoryMessage {
 }
 
 const FORK_BACKGROUND_TASKS_KEY: &str = "fork_background_tasks";
+
+/// Image content parts flattened to display URLs so interface layers can show
+/// attachments that `text_content` drops.
+fn content_image_urls(content: &Content) -> Vec<String> {
+    let parts = match content {
+        Content::Text(_) => return Vec::new(),
+        Content::Parts(parts) => parts,
+    };
+    parts
+        .iter()
+        .filter_map(|part| match part {
+            ContentPart::ImageBase64 { media_type, data } => {
+                Some(format!("data:{media_type};base64,{data}"))
+            }
+            ContentPart::ImageUrl { image_url } => Some(image_url.url.clone()),
+            _ => None,
+        })
+        .collect()
+}
 
 // ── MemoryStore ───────────────────────────────────────────────────────────────
 
@@ -165,20 +188,30 @@ fn thread_lock(key: String) -> Arc<tokio::sync::Mutex<()>> {
 }
 
 pub(crate) fn is_background_completion(message: &Message) -> bool {
-    matches!(message.role, Role::User)
-        && (message.metadata.as_ref().is_some_and(|metadata| {
-            metadata
-                .get("background_tool_task")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false)
-        }) || message
-            .content
-            .text_content()
-            .starts_with("[Background tool task completed while this run was active]")
-            || message
-                .content
-                .text_content()
-                .starts_with("[Background tool tasks completed while this run was active]"))
+    if !matches!(message.role, Role::User) {
+        return false;
+    }
+    if message.metadata.as_ref().is_some_and(|metadata| {
+        metadata
+            .get("background_tool_task")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    }) {
+        return true;
+    }
+    // Every machine-generated completion shape, including the fallback body
+    // which is not steer-prefixed and may have lost its metadata after a
+    // ledger reload. Otherwise the notification becomes the current user task
+    // and hides the real user's authorization from command review.
+    let text = message.content.text_content();
+    [
+        "[Background tool task completed while this run was active]",
+        "[Background tool tasks completed while this run was active]",
+        "[Background tool task completed]",
+        "Background tool task completed.",
+    ]
+    .iter()
+    .any(|prefix| text.starts_with(prefix))
 }
 
 fn message_forkability(messages: &[Message], index: usize) -> (bool, Option<String>) {
@@ -685,6 +718,18 @@ impl MemoryStore {
         thread_id: &str,
         user_budget: u32,
     ) -> Result<MemoryContext, AgentError> {
+        self.load_context_and_ledger(thread_id, user_budget)
+            .await
+            .map(|(context, _)| context)
+    }
+
+    // The turn driver can project a private review snapshot from the same ledger
+    // used for compaction, without a second read, recovery, or model-supplied ID.
+    pub(crate) async fn load_context_and_ledger(
+        &self,
+        thread_id: &str,
+        user_budget: u32,
+    ) -> Result<(MemoryContext, Vec<Message>), AgentError> {
         self.recover_turns(thread_id).await?;
         self.migrate_legacy_raw_archives(thread_id).await?;
         // Attempt promotion first; ignore errors so a failing LLM call
@@ -747,7 +792,7 @@ impl MemoryStore {
             }
             None => None,
         };
-        Ok(MemoryContext {
+        let context = MemoryContext {
             agent_md,
             soul_md,
             long_term,
@@ -756,7 +801,8 @@ impl MemoryStore {
             retained_user_inputs,
             latest_summary,
             user_state,
-        })
+        };
+        Ok((context, ledger))
     }
 
     async fn migrate_legacy_raw_archives(&self, thread_id: &str) -> Result<(), AgentError> {
@@ -855,6 +901,7 @@ impl MemoryStore {
                                 .unwrap_or_else(|| tool_success(&text)),
                             elapsed_ms.unwrap_or(0),
                         );
+                        pretty.output_hidden = message.metadata.as_ref().is_some_and(|m| m["output_hidden"] == true);
                         if let Some(raw) = message.metadata.as_ref().and_then(|m| m.get("partial_arguments")) {
                             pretty.request = raw.clone();
                         }
@@ -906,6 +953,7 @@ impl MemoryStore {
                     }
                     .to_string(),
                     text,
+                    images: content_image_urls(&message.content),
                     timestamp: message
                         .metadata
                         .as_ref()
@@ -2485,6 +2533,7 @@ mod tests {
             log.observe(&CatEvent::Text("回复".into()), &mut partial);
             log.observe(
                 &CatEvent::ToolCall {
+                    output_hidden: true,
                     id: "c".into(),
                     name: "bash".into(),
                     args: json!({"command":"echo hello"}),
@@ -2520,6 +2569,7 @@ mod tests {
         assert_eq!(rows[1].interruption.as_deref(), Some("disconnected"));
         assert_eq!(rows[2].tool_call_id.as_deref(), Some("c"));
         assert!(rows[2].text.contains("hello"));
+        assert!(rows[2].pretty.as_ref().unwrap().output_hidden);
         assert_eq!(
             test_store(dir.path().to_owned())
                 .thread_history("s")
@@ -2854,6 +2904,32 @@ mod tests {
         let (_, retained) = visible_ledger_messages(&ledger, Some(2), 64, false);
         assert_eq!(retained.len(), 1);
         assert_eq!(retained[0].id, ledger[0].id);
+    }
+
+    #[tokio::test]
+    async fn provider_state_survives_session_reload_but_not_public_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path().to_owned());
+        let mut reply = Message::assistant("");
+        reply.tool_calls = Some(vec![ToolCallMessage {
+            id: "call-1".into(),
+            call_type: "function".into(),
+            function: FunctionCall { name: "read".into(), arguments: "{}".into() },
+        }]);
+        let state = json!({"openai_responses":{"reasoning_items":[{"encrypted_content":"private-continuation"}]}});
+        reply.metadata = Some(json!({"provider_state":state}));
+        store.save_turn("session", vec![
+            Message::user("read"), reply, Message::tool_result("call-1", "ok"),
+            Message::assistant("done"),
+        ]).await.unwrap();
+        drop(store);
+
+        let reopened = test_store(dir.path().to_owned());
+        let ctx = reopened.load_context("session").await.unwrap();
+        let msg = ctx.short_term.iter().find(|m| m.tool_calls.is_some()).unwrap();
+        assert_eq!(msg.metadata.as_ref().unwrap()["provider_state"], state);
+        let public = reopened.thread_history("session").await;
+        assert!(!serde_json::to_string(&public).unwrap().contains("private-continuation"));
     }
 
     #[test]

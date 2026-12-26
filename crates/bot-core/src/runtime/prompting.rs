@@ -804,6 +804,8 @@ mod tests {
             "agent__discover",
             "agent__inspect",
             "agent__chat",
+            "agent__start",
+            "scope=project",
             "scope=recent",
             "new session",
             "follow-ups",

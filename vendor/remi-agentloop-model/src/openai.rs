@@ -475,8 +475,13 @@ fn message_to_openai_json(message: &Message) -> JsonValue {
             JsonValue::String(tool_call_id.clone()),
         );
     }
-    if let Some(name) = &message.name {
-        out.insert("name".to_string(), JsonValue::String(name.clone()));
+    // Normalize Desktop/IM display names only on the wire, including replayed history.
+    if let Some(name) = message.name.as_deref().filter(|name| !name.is_empty()) {
+        let participant = name.replace(
+            |c: char| c.is_whitespace() || matches!(c, '<' | '|' | '\\' | '/' | '>'),
+            "_",
+        );
+        out.insert("name".to_string(), JsonValue::String(participant));
     }
     if let Some(reasoning_content) = &message.reasoning_content {
         out.insert(
@@ -512,9 +517,6 @@ fn model_request_body(req: &ModelRequest) -> Result<Vec<u8>, AgentError> {
     if let Some(temperature) = req.temperature {
         body.insert("temperature".to_string(), json!(temperature));
     }
-    if let Some(max_tokens) = req.max_tokens {
-        body.insert("max_tokens".to_string(), json!(max_tokens));
-    }
     body.insert("stream".to_string(), JsonValue::Bool(req.stream));
     if let Some(stream_options) = &req.stream_options {
         body.insert(
@@ -528,6 +530,25 @@ fn model_request_body(req: &ModelRequest) -> Result<Vec<u8>, AgentError> {
         body.insert("metadata".to_string(), metadata.clone());
     }
     body.extend(req.extra_body.clone());
+
+    // OpenAI reasoning models reject max_tokens. Keep the legacy field for
+    // compatible providers, and never send both when a profile overrides it.
+    let limit = body
+        .remove("max_tokens")
+        .or_else(|| req.max_tokens.map(JsonValue::from));
+    if let Some(limit) = limit.filter(|_| !body.contains_key("max_completion_tokens")) {
+        let model = body["model"].as_str().unwrap_or(&req.model);
+        let openai = model
+            .strip_prefix("gpt-")
+            .or_else(|| model.strip_prefix('o'))
+            .is_some_and(|suffix| suffix.starts_with(|c: char| c.is_ascii_digit()));
+        let key = if openai {
+            "max_completion_tokens"
+        } else {
+            "max_tokens"
+        };
+        body.insert(key.to_string(), limit);
+    }
 
     serde_json::to_vec(&JsonValue::Object(body))
         .map_err(|e| AgentError::model(format!("failed to serialize chat request body: {e}")))
@@ -599,6 +620,7 @@ impl<T: HttpTransport> Agent for OpenAIClient<T> {
                                 if retries_used < policy.max_retries {
                                     let delay = policy.delay_for_retry(retries_used, None);
                                     retries_used += 1;
+                                    yield ChatResponseChunk::ModelRetry(remi_core::types::ModelRetry::new(retries_used, policy.max_retries, delay, "network"));
                                     if !delay.is_zero() {
                                         Delay::new(delay).await;
                                     }
@@ -626,6 +648,8 @@ impl<T: HttpTransport> Agent for OpenAIClient<T> {
                                 if retries_used < policy.max_retries {
                                     let delay = policy.delay_for_retry(retries_used, retry_after);
                                     retries_used += 1;
+                                    let reason = if status == 429 { "rate_limit" } else { "server" };
+                                    yield ChatResponseChunk::ModelRetry(remi_core::types::ModelRetry::new(retries_used, policy.max_retries, delay, reason));
                                     if !delay.is_zero() {
                                         Delay::new(delay).await;
                                     }
@@ -770,6 +794,7 @@ impl<T: HttpTransport> Agent for OpenAIClient<T> {
                             if retries_used < policy.max_retries {
                                 let delay = policy.delay_for_retry(retries_used, None);
                                 retries_used += 1;
+                                yield ChatResponseChunk::ModelRetry(remi_core::types::ModelRetry::new(retries_used, policy.max_retries, delay, "network"));
                                 if !delay.is_zero() {
                                     Delay::new(delay).await;
                                 }
@@ -860,6 +885,84 @@ mod tests {
                 })
             }
         }
+    }
+
+    #[test]
+    fn completion_limits_follow_the_model_and_preserve_explicit_overrides() {
+        let mut req = request();
+        let serialize = |req: &ModelRequest| {
+            serde_json::from_slice::<JsonValue>(&model_request_body(req).unwrap()).unwrap()
+        };
+        req.max_tokens = Some(128000);
+        for model in [
+            "gpt-6.3-astra",
+            "gpt-6.2-sol",
+            "gpt-5-mini",
+            "o3",
+            "o4-mini",
+        ] {
+            req.model = model.into();
+            let body = serialize(&req);
+            assert_eq!(body["max_completion_tokens"], 128000, "{model}");
+            assert!(body.get("max_tokens").is_none());
+        }
+        req.extra_body.insert("max_tokens".into(), json!(100));
+        assert_eq!(serialize(&req)["max_completion_tokens"], 100);
+        req.extra_body
+            .insert("max_completion_tokens".into(), json!(200));
+        let body = serialize(&req);
+        assert_eq!(body["max_completion_tokens"], 200);
+        assert!(body.get("max_tokens").is_none());
+        req.extra_body.clear();
+        req.max_tokens = None;
+        let body = serialize(&req);
+        assert!(body.get("max_completion_tokens").is_none() && body.get("max_tokens").is_none());
+        req.max_tokens = Some(512);
+        for model in [
+            "deepseek-flash",
+            "mimo-v2.6-pro",
+            "glm-5.2",
+            "kimi-k3.1-pro",
+        ] {
+            req.model = model.into();
+            let body = serialize(&req);
+            assert_eq!(body["max_tokens"], 512);
+            assert!(body.get("max_completion_tokens").is_none());
+        }
+    }
+
+    #[test]
+    fn message_names_are_checked_on_the_wire_for_current_and_prior_turns() {
+        let mut req = request();
+        req.messages = vec![Message::system("context"); 6];
+        req.messages
+            .push(Message::user_with_id("hello", "Desktop Us"));
+        req.messages
+            .push(Message::user_with_id("next", "合法-user_1"));
+        let body: JsonValue = serde_json::from_slice(&model_request_body(&req).unwrap()).unwrap();
+        let messages = &body["messages"];
+        assert_eq!(
+            messages[6],
+            json!({"role":"user","content":"hello","name":"Desktop_Us"})
+        );
+        assert_eq!(messages[7]["name"], "合法-user_1");
+        assert_eq!(req.messages[6].name.as_deref(), Some("Desktop Us"));
+        for name in [
+            "a b",
+            "a\tb",
+            "a\nb",
+            "a\u{3000}b",
+            "a<b",
+            "a>b",
+            "a|b",
+            "a/b",
+            "a\\b",
+        ] {
+            let msg = Message::user_with_id("hi", name);
+            assert_eq!(message_to_openai_json(&msg)["name"], "a_b", "{name:?}");
+        }
+        let empty = Message::user_with_id("hi", "");
+        assert!(message_to_openai_json(&empty).get("name").is_none());
     }
 
     fn request() -> ModelRequest {

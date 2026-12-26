@@ -1,5 +1,5 @@
 //! Final output shared by the desktop outbox, proactive sends and live replies.
-use super::{card_content, decode_message_response, ensure_ok, FEISHU_BASE};
+use super::{card_content, decode_message_response, ensure_ok};
 use crate::FeishuGateway;
 use anyhow::{ensure, Context, Result};
 use pulldown_cmark::{Event, Options, Parser};
@@ -53,7 +53,7 @@ impl FeishuGateway {
                     let response = self
                         .client
                         .http
-                        .post(format!("{FEISHU_BASE}/im/v1/{path}"))
+                        .post(format!("{}/im/v1/{path}", self.client.message_api()))
                         .bearer_auth(self.client.token().await)
                         .json(&body)
                         .send()

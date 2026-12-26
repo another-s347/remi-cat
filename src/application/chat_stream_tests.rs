@@ -70,7 +70,9 @@ async fn application_chat_streams_concurrent_sessions_and_acknowledges_steer() {
                     .find(|message| message["role"] == "user")
                     .unwrap()["content"]
                     .to_string();
-                let text = if user.contains("STEER_A") {
+                let text = if user.contains("QUEUE_A") {
+                    "answer-queued"
+                } else if user.contains("STEER_A") {
                     "answer-a-steered"
                 } else if user.contains("PROMPT_A") {
                     request_started.notify_one();
@@ -126,6 +128,11 @@ async fn application_chat_streams_concurrent_sessions_and_acknowledges_steer() {
         Some(ChatResponse::Steer(receipt)) if receipt.session_id == a.id));
     assert!(next_chat_response(&mut steer).await.is_none());
 
+    let mut queued = std::pin::pin!(handle.chat(RunRequest::text(&a.id, "QUEUE_A").queue_next_turn(true)));
+    assert!(matches!(next_chat_response(&mut queued).await,
+        Some(ChatResponse::NextTurn(receipt)) if receipt.session_id == a.id));
+    assert!(next_chat_response(&mut queued).await.is_none());
+
     let mut second = std::pin::pin!(handle.chat(RunRequest::text(&b.id, "PROMPT_B")));
     let Some(ChatResponse::Started(second_control)) = next_chat_response(&mut second).await else {
         panic!("other session did not start a run");
@@ -153,6 +160,9 @@ async fn application_chat_streams_concurrent_sessions_and_acknowledges_steer() {
         }
     }
     assert_eq!(second_completion, Some(ChatCompletion::Completed));
+    let active = handle.active_runs().await.unwrap();
+    assert!(active.iter().all(|run| run.id != second_control.id()));
+    assert!(active.iter().any(|run| run.id == first_control.id()));
     assert!(
         saw_answer,
         "another session must complete while the first is waiting"

@@ -24,6 +24,8 @@ pub struct PrettyToolCall {
     pub elapsed_ms: Option<u64>,
     pub request: Value,
     pub response: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub output_hidden: bool,
 }
 
 impl PrettyToolCall {
@@ -38,6 +40,7 @@ impl PrettyToolCall {
             elapsed_ms: None,
             request: args.clone(),
             response: None,
+            output_hidden: false,
         }
     }
 
@@ -70,6 +73,7 @@ impl PrettyToolCall {
             elapsed_ms: Some(elapsed_ms),
             request: args.clone(),
             response: Some(result.to_string()),
+            output_hidden: false,
         }
     }
 }
@@ -240,6 +244,7 @@ fn describe_started(name: &str, args: &Value) -> (String, String) {
         ),
         "agent__discover" => ("查找 Agent 或会话".into(), "正在查找".into()),
         "agent__inspect" => ("查看 Agent 或会话".into(), "正在读取".into()),
+        "agent__start" => ("新建 Agent 会话".into(), "等待回复".into()),
         "agent__chat" => ("与 Agent 对话".into(), "等待回复".into()),
         value if value.starts_with("agent__") => {
             let agent = value.strip_prefix("agent__").unwrap_or(value);

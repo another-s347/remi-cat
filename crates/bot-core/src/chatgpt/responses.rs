@@ -5,6 +5,7 @@ use remi_agentloop::prelude::{
     Agent, AgentError, ChatCtx, ChatResponseChunk, Content, ContentPart, Message, ModelRequest,
 };
 use serde_json::{json, Value};
+use remi_agentloop::types::ModelRetry;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
@@ -16,8 +17,29 @@ const NAMESPACE: &str = "remi_cat";
 const MAX_EVENT: usize = 8 * 1024 * 1024;
 
 #[derive(Clone)]
+enum ResponsesAuth {
+    Subscription(ChatGptAuthManager),
+    ApiKey {
+        key: String,
+        state_root: std::path::PathBuf,
+    },
+}
+
+impl ResponsesAuth {
+    async fn access_grant(&self) -> Result<(String, std::path::PathBuf)> {
+        match self {
+            Self::Subscription(manager) => manager.access_grant().await,
+            Self::ApiKey { key, state_root } => {
+                ensure!(!key.trim().is_empty(), "OPENAI_API_KEY must be set");
+                Ok((key.clone(), state_root.clone()))
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct ChatGptResponsesClient {
-    auth: ChatGptAuthManager,
+    auth: ResponsesAuth,
     client: reqwest::Client,
     configuration_error: Option<String>,
     #[cfg(test)]
@@ -25,6 +47,39 @@ pub struct ChatGptResponsesClient {
 }
 impl ChatGptResponsesClient {
     pub fn new(auth: ChatGptAuthManager) -> Self {
+        Self::with_auth(ResponsesAuth::Subscription(auth))
+    }
+
+    pub(crate) fn for_profile(
+        profile: &crate::ModelProfileConfig,
+        api_key: &str,
+        data_dir: &std::path::Path,
+        base_url: Option<&str>,
+    ) -> Option<Self> {
+        let client = if profile.provider.as_deref() == Some("chatgpt") {
+            Self::new(ChatGptAuthManager::new(data_dir))
+        } else if profile.uses_openai_responses()
+            && base_url.is_none_or(|url| url.trim().trim_end_matches('/') == API_BASE)
+        {
+            Self::with_api_key(api_key, data_dir)
+        } else {
+            return None;
+        };
+        Some(client.with_profile(profile))
+    }
+
+    fn with_api_key(key: &str, data_dir: &std::path::Path) -> Self {
+        // Continuations are scoped to a credential and model, never shared with OAuth.
+        let state_root = data_dir
+            .join("auth/openai/responses")
+            .join(format!("{:x}", Sha256::digest(key.as_bytes())));
+        Self::with_auth(ResponsesAuth::ApiKey {
+            key: key.to_owned(),
+            state_root,
+        })
+    }
+
+    fn with_auth(auth: ResponsesAuth) -> Self {
         Self {
             auth,
             configuration_error: None,
@@ -81,7 +136,7 @@ impl ChatGptResponsesClient {
         }
         ensure!(
             done && !text.trim().is_empty(),
-            "ChatGPT inference did not complete with visible text"
+            "Responses inference did not complete with visible text"
         );
         Ok(text)
     }
@@ -118,90 +173,118 @@ impl ChatGptResponsesClient {
         if let Some(error) = &self.configuration_error {
             return Err(AgentError::other(error.clone()));
         }
-        let (body, names) = request_body(&req).map_err(agent_error)?;
+        let provider = match &self.auth {
+            ResponsesAuth::Subscription(_) => "chatgpt",
+            ResponsesAuth::ApiKey { .. } => "openai",
+        };
         let model = req.model.clone();
         let cancellation = ctx.runtime().cancellation();
         let stream = async_stream::stream! {
-            let mut response = None;
-            let mut state_dir = None;
-            for attempt in 0..3 {
-                if ctx.is_cancelled() { yield ChatResponseChunk::Error(AgentError::other("ChatGPT request cancelled")); return; }
+            let policy = req.rate_limit_retry.clone().unwrap_or_else(|| remi_agentloop::prelude::RateLimitRetryPolicy {
+                initial_delay_ms: 2_000, max_delay_ms: 16_000, ..Default::default()
+            });
+            let mut pending: Option<ModelRetry> = None;
+            // One budget per model call, even if errors alternate between HTTP and SSE.
+            'attempt: for attempt in 0..=policy.max_retries.max(2) {
+                if let Some(retry) = pending.take() {
+                    let delay = Duration::from_millis(retry.delay_ms);
+                    yield ChatResponseChunk::ModelRetry(retry);
+                    tokio::select! {
+                        _ = cancellation.cancelled() => {
+                            yield ChatResponseChunk::Error(AgentError::other("Responses request cancelled"));
+                            return;
+                        },
+                        _ = tokio::time::sleep(delay) => {},
+                    }
+                }
+                if ctx.is_cancelled() { yield ChatResponseChunk::Error(AgentError::other("Responses request cancelled")); return; }
                 let (token, root) = match self.auth.access_grant().await {
                     Ok(grant) => grant,
                     Err(e) => { yield ChatResponseChunk::Error(agent_error(e)); return; }
                 };
-                let dir = root.join(format!("{:x}", Sha256::digest(model.as_bytes())));
-                let mut request_body = body.clone();
-                // Bind opaque continuation state to the same locked authorization snapshot as the token.
-                if let Err(e) = restore_reasoning(&mut request_body, &dir) { yield ChatResponseChunk::Error(agent_error(e)); return; }
-                state_dir = Some(dir);
-                let meter = crate::usage::Attempt::new("chatgpt", &model, req.metadata.as_ref());
+                let scope = ContinuationScope::new(provider, &model, &root);
+                // Use the same authorization snapshot for the token and continuation.
+                let (mut request_body, names) = match request_body(&req, Some(&scope)) {
+                    Ok(built) => built,
+                    Err(e) => { yield ChatResponseChunk::Error(agent_error(e)); return; }
+                };
+                if let (ResponsesAuth::ApiKey { .. }, Some(limit)) = (&self.auth, req.max_tokens) {
+                    request_body["max_output_tokens"] = json!(limit);
+                }
+                let mut meter = crate::usage::Attempt::new(provider, &model, req.metadata.as_ref());
                 let result = tokio::select! {
-                    _ = cancellation.cancelled() => { yield ChatResponseChunk::Error(AgentError::other("ChatGPT request cancelled")); return; },
+                    _ = cancellation.cancelled() => { yield ChatResponseChunk::Error(AgentError::other("Responses request cancelled")); return; },
                     v = tokio::time::timeout(Duration::from_secs(60), self.client.post(self.endpoint()).bearer_auth(token).json(&request_body).send()) => v,
                 };
-                match result {
-                    Ok(Ok(r)) if r.status().is_success() => { response = Some((r, meter)); break; }
+                let response = match result {
+                    Ok(Ok(r)) if r.status().is_success() => r,
                     Ok(Ok(r)) => {
                         let status = r.status();
-                        let delay = retry_delay(attempt, r.headers());
+                        let headers = r.headers().clone();
                         let request_id = r.headers().get("x-request-id").and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
                         let value = match tokio::time::timeout(Duration::from_secs(15), r.json::<Value>()).await { Ok(Ok(v)) => v, _ => Value::Null };
                         drop(meter);
                         let error = api_error(status.as_u16(), &value, &request_id);
-                        if attempt < 2 && matches!(status.as_u16(), 500 | 502 | 503 | 504 | 520) && !is_terminal_code(error_code(&value)) {
-                            if let Some(delay) = delay {
-                                tokio::select! {
-                                    _ = cancellation.cancelled() => { yield ChatResponseChunk::Error(AgentError::other("ChatGPT request cancelled")); return; },
-                                    _ = tokio::time::sleep(delay) => {},
-                                }
-                                continue;
+                        let code = error_code(&value);
+                        if !is_terminal_code(code) {
+                            if status.as_u16() == 429 || code == "rate_limit_exceeded" {
+                                pending = rate_limit_retry(attempt, &policy, &headers);
+                            } else if attempt < 2 && matches!(status.as_u16(), 500 | 502 | 503 | 504 | 520) {
+                                pending = retry_delay(attempt as u32, &headers)
+                                    .map(|delay| ModelRetry::new(attempt + 1, 2, delay, "server"));
                             }
+                            if pending.is_some() { continue; }
                         }
                         yield ChatResponseChunk::Error(error); return;
                     }
                     _ if attempt < 2 => {
                         drop(meter);
-                        tokio::select! {
-                            _ = cancellation.cancelled() => { yield ChatResponseChunk::Error(AgentError::other("ChatGPT request cancelled")); return; },
-                            _ = tokio::time::sleep(Duration::from_secs(1 << attempt)) => {},
-                        }
+                        pending = Some(ModelRetry::new(attempt + 1, 2, Duration::from_secs(1 << attempt), "network"));
+                        continue;
                     }
-                    _ => { yield ChatResponseChunk::Error(AgentError::other("ChatGPT request transport failed before stream opened")); return; }
-                }
-            }
-            let Some((response, mut meter)) = response else { return; };
-            let Some(state_dir) = state_dir else { return; };
-            let mut bytes = response.bytes_stream();
-            let mut decoder = SseDecoder::default();
-            let mut events = ResponseEvents::new(names);
-            loop {
-                let next = tokio::select! {
-                    v = tokio::time::timeout(Duration::from_secs(90), bytes.next()) => Some(v),
-                    _ = cancellation.cancelled() => None,
+                    _ => { yield ChatResponseChunk::Error(AgentError::other("Responses request transport failed before stream opened")); return; }
                 };
-                let chunk = match next {
-                    None => { yield ChatResponseChunk::Error(AgentError::other("ChatGPT stream cancelled")); return; }
-                    Some(Ok(Some(Ok(chunk)))) => chunk,
-                    Some(Ok(None)) => { yield ChatResponseChunk::Error(AgentError::other("ChatGPT stream ended without response.completed")); return; }
-                    _ => { yield ChatResponseChunk::Error(AgentError::other("ChatGPT stream interrupted or timed out")); return; }
-                };
-                let frames = match decoder.push(&chunk) { Ok(v) => v, Err(e) => { yield ChatResponseChunk::Error(agent_error(e)); return; } };
-                for frame in frames {
-                    let chunks = events.accept(&frame);
-                    if let Some(counts) = events.usage {
-                        meter.counts = counts;
-                    }
-                    let chunks = match chunks { Ok(v) => v, Err(e) => { yield ChatResponseChunk::Error(agent_error(e)); return; } };
-                    for chunk in chunks {
-                        if matches!(chunk, ChatResponseChunk::Done) {
-                            if ctx.is_cancelled() { yield ChatResponseChunk::Error(AgentError::other("ChatGPT stream cancelled")); return; }
-                            if let Err(e) = save_reasoning(&state_dir, &events.reasoning, &events.call_ids) { yield ChatResponseChunk::Error(agent_error(e)); return; }
-                            yield chunk; return;
+                let headers = response.headers().clone();
+                let mut emitted = false;
+                let mut bytes = response.bytes_stream();
+                let mut decoder = SseDecoder::default();
+                let mut events = ResponseEvents::new(names);
+                loop {
+                    let next = tokio::select! {
+                        v = tokio::time::timeout(Duration::from_secs(90), bytes.next()) => Some(v),
+                        _ = cancellation.cancelled() => None,
+                    };
+                    let chunk = match next {
+                        None => { yield ChatResponseChunk::Error(AgentError::other("Responses stream cancelled")); return; }
+                        Some(Ok(Some(Ok(chunk)))) => chunk,
+                        Some(Ok(None)) => { yield ChatResponseChunk::Error(AgentError::other("Responses stream ended without response.completed")); return; }
+                        _ => { yield ChatResponseChunk::Error(AgentError::other("Responses stream interrupted or timed out")); return; }
+                    };
+                    let frames = match decoder.push(&chunk) { Ok(v) => v, Err(e) => { yield ChatResponseChunk::Error(agent_error(e)); return; } };
+                    for frame in frames {
+                        let chunks = events.accept(&frame);
+                        if let Some(counts) = events.usage {
+                            meter.counts = counts;
                         }
-                        let failed = matches!(chunk, ChatResponseChunk::Error(_));
-                        yield chunk;
-                        if failed { return; }
+                        let chunks = match chunks { Ok(v) => v, Err(e) => { yield ChatResponseChunk::Error(agent_error(e)); return; } };
+                        // Never replay a streamed answer or an already announced tool call.
+                        if events.rate_limited && !emitted {
+                            pending = rate_limit_retry(attempt, &policy, &headers);
+                            if pending.is_some() { continue 'attempt; }
+                        }
+                        for chunk in chunks {
+                            emitted |= matches!(chunk, ChatResponseChunk::Delta { .. } | ChatResponseChunk::ReasoningDelta { .. } | ChatResponseChunk::ToolCallStart { .. } | ChatResponseChunk::ToolCallDelta { .. });
+                            if matches!(chunk, ChatResponseChunk::Done) {
+                                if ctx.is_cancelled() { yield ChatResponseChunk::Error(AgentError::other("Responses stream cancelled")); return; }
+                                if !events.call_ids.is_empty() && !events.reasoning.is_empty() {
+                                    yield scope.chunk(std::mem::take(&mut events.reasoning));
+                                }
+                                yield chunk; return;
+                            }
+                            let failed = matches!(chunk, ChatResponseChunk::Error(_));
+                            yield chunk;
+                            if failed { return; }
+                        }
                     }
                 }
             }
@@ -215,9 +298,28 @@ fn agent_error(e: anyhow::Error) -> AgentError {
 
 /// Do not retry sooner than the server requests, or keep a turn waiting indefinitely.
 /// Returning None leaves long Retry-After responses to the user instead of shortening them.
+fn rate_limit_retry(
+    attempt: usize,
+    policy: &remi_agentloop::prelude::RateLimitRetryPolicy,
+    headers: &reqwest::header::HeaderMap,
+) -> Option<ModelRetry> {
+    if attempt >= policy.max_retries {
+        return None;
+    }
+    let delay = policy.delay_for_retry(attempt, Some(retry_after(headers)));
+    (delay <= Duration::from_secs(60)).then(|| {
+        ModelRetry::new(attempt + 1, policy.max_retries, delay, "rate_limit")
+    })
+}
+
 fn retry_delay(attempt: u32, headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     let backoff = Duration::from_secs(1 << attempt.min(2));
-    let requested = headers
+    let delay = retry_after(headers).max(backoff);
+    (delay <= Duration::from_secs(60)).then_some(delay)
+}
+
+fn retry_after(headers: &reqwest::header::HeaderMap) -> Duration {
+    headers
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| {
@@ -232,9 +334,7 @@ fn retry_delay(attempt: u32, headers: &reqwest::header::HeaderMap) -> Option<Dur
                     })
                 })
         })
-        .unwrap_or_default();
-    let delay = requested.max(backoff);
-    (delay <= Duration::from_secs(60)).then_some(delay)
+        .unwrap_or_default()
 }
 
 fn wire_name(name: &str) -> String {
@@ -252,9 +352,13 @@ fn wire_name(name: &str) -> String {
         )
     }
 }
-fn request_body(req: &ModelRequest) -> Result<(Value, HashMap<String, String>)> {
+fn request_body(
+    req: &ModelRequest,
+    scope: Option<&ContinuationScope>,
+) -> Result<(Value, HashMap<String, String>)> {
     let mut input = Vec::new();
     let mut names = HashMap::new();
+    let mut seen = HashSet::new();
     for message in &req.messages {
         let role = serde_json::to_value(&message.role)?;
         let role = role.as_str().context("invalid role")?;
@@ -277,6 +381,10 @@ fn request_body(req: &ModelRequest) -> Result<(Value, HashMap<String, String>)> 
             input.push(json!({"role":role,"content":content}));
         }
         if let Some(calls) = &message.tool_calls {
+            ensure!(role == "assistant", "only assistant messages can call tools");
+            if let Some(scope) = scope {
+                scope.append_reasoning(message, &mut input, &mut seen);
+            }
             for call in calls {
                 ensure!(!call.id.is_empty(), "tool call has empty call ID");
                 let name = wire_name(&call.function.name);
@@ -290,7 +398,7 @@ fn request_body(req: &ModelRequest) -> Result<(Value, HashMap<String, String>)> 
         for tool in tools {
             ensure!(
                 tool.tool_type == "function",
-                "ChatGPT supports only local function tools"
+                "Responses supports only local function tools"
             );
             let f = &tool.function;
             let name = wire_name(&f.name);
@@ -319,7 +427,7 @@ fn request_body(req: &ModelRequest) -> Result<(Value, HashMap<String, String>)> 
                 );
                 body["reasoning"] = value.clone();
             }
-            _ => bail!("unsupported ChatGPT request option: {key}"),
+            _ => bail!("unsupported Responses request option: {key}"),
         }
     }
     Ok((body, names))
@@ -331,7 +439,7 @@ fn text_content(content: &Content) -> Result<String> {
             .iter()
             .map(|p| match p {
                 ContentPart::Text { text } => Ok(text.clone()),
-                _ => bail!("non-text tool output is unsupported by ChatGPT adapter"),
+                _ => bail!("non-text tool output is unsupported by Responses adapter"),
             })
             .collect::<Result<Vec<_>>>()
             .map(|p| p.join("\n")),
@@ -357,7 +465,7 @@ fn response_content(content: &Content, assistant: bool) -> Result<Vec<Value>> {
         ContentPart::Text { text } => Ok(json!({"type":text_type,"text":text})),
         ContentPart::ImageUrl { image_url } if !assistant => Ok(json!({"type":"input_image","image_url":image_url.url,"detail":"auto"})),
         ContentPart::ImageBase64 { media_type, data } if !assistant => Ok(json!({"type":"input_image","image_url":format!("data:{media_type};base64,{data}"),"detail":"auto"})),
-        _ => bail!("unsupported ChatGPT input: only text and user images are supported"),
+        _ => bail!("unsupported Responses input: only text and user images are supported"),
     }).collect()
 }
 #[derive(Default)]
@@ -370,7 +478,7 @@ impl SseDecoder {
         self.bytes.extend_from_slice(bytes);
         ensure!(
             self.bytes.len() + self.data.iter().map(String::len).sum::<usize>() <= MAX_EVENT,
-            "ChatGPT SSE event exceeds size limit"
+            "Responses SSE event exceeds size limit"
         );
         let mut frames = Vec::new();
         let mut consumed = 0;
@@ -398,6 +506,7 @@ struct Call {
     arguments: String,
 }
 struct ResponseEvents {
+    rate_limited: bool,
     usage: Option<crate::usage::Counts>,
     names: HashMap<String, String>,
     calls: HashMap<usize, Call>,
@@ -408,6 +517,7 @@ struct ResponseEvents {
 impl ResponseEvents {
     fn new(names: HashMap<String, String>) -> Self {
         Self {
+            rate_limited: false,
             names,
             usage: None,
             calls: HashMap::new(),
@@ -419,9 +529,9 @@ impl ResponseEvents {
     fn accept(&mut self, frame: &str) -> Result<Vec<ChatResponseChunk>> {
         ensure!(
             frame != "[DONE]",
-            "ChatGPT stream has no response.completed"
+            "Responses stream has no response.completed"
         );
-        let v: Value = serde_json::from_str(frame).context("invalid ChatGPT SSE JSON")?;
+        let v: Value = serde_json::from_str(frame).context("invalid Responses SSE JSON")?;
         let mut chunks = Vec::new();
         if v["response"]["usage"].is_object() {
             self.usage.get_or_insert_with(Default::default).update(&v["response"]["usage"]);
@@ -611,8 +721,11 @@ impl ResponseEvents {
                 chunks.push(ChatResponseChunk::Done);
             }
             "response.failed" | "response.incomplete" | "error" => {
+                let error = if v["response"].is_object() { &v["response"] } else { &v };
+                self.rate_limited = v["type"] != "response.incomplete"
+                    && error_code(error) == "rate_limit_exceeded";
                 let detail = if v["type"] == "response.incomplete" {
-                    "ChatGPT response incomplete".into()
+                    "Responses API returned an incomplete response".into()
                 } else {
                     api_error(
                         0,
@@ -647,6 +760,9 @@ fn is_terminal_code(code: &str) -> bool {
     matches!(
         code,
         "subscription_sharing_user_not_eligible"
+            | "insufficient_quota"
+            | "billing_hard_limit_reached"
+            | "invalid_api_key"
             | "subscription_sharing_usage_limit_exceeded"
             | "subscription_sharing_unsupported_capability"
             | "subscription_sharing_route_not_supported"
@@ -656,6 +772,7 @@ fn is_terminal_code(code: &str) -> bool {
 fn api_error(status: u16, v: &Value, request_id: &str) -> AgentError {
     let code = error_code(v);
     let advice = match code {
+        "rate_limit_exceeded" => "模型请求被限流，请稍后再试",
         "subscription_sharing_usage_limit_exceeded" => {
             "ChatGPT usage limit reached; review https://chatgpt.com/settings/usage"
         }
@@ -667,11 +784,12 @@ fn api_error(status: u16, v: &Value, request_id: &str) -> AgentError {
         }
         "subscription_sharing_route_not_supported" => "ChatGPT route not supported",
         "subscription_sharing_invalid_user" => "ChatGPT authorization invalid; log in again",
-        _ => "ChatGPT request failed; no alternate billing path was used",
+        _ => "Responses request failed; no alternate billing path was used",
     };
     // Keep machine code/request ID, but do not log arbitrary server bodies.
+    let source = if status == 0 { "Responses stream".into() } else { format!("HTTP {status}") };
     AgentError::other(format!(
-        "{advice} (HTTP {status}; code={}; request_id={})",
+        "{advice} ({source}; code={}; request_id={})",
         safe_label(code),
         safe_label(request_id)
     ))
@@ -682,46 +800,63 @@ fn safe_label(s: &str) -> String {
         .take(160)
         .collect()
 }
-fn state_file(dir: &std::path::Path, id: &str) -> std::path::PathBuf {
-    dir.join(format!("{:x}.json", Sha256::digest(id.as_bytes())))
+// The last root component is the existing credential/account fingerprint.
+// Never serialize the key, profile directory, or account identifiers.
+struct ContinuationScope {
+    binding: String,
+    legacy_dir: std::path::PathBuf,
 }
-fn restore_reasoning(body: &mut Value, dir: &std::path::Path) -> Result<()> {
-    let original = body["input"].as_array().context("input array missing")?;
-    let mut input = Vec::new();
-    let mut seen = HashSet::new();
-    for item in original {
-        if item["type"] == "function_call" {
-            let path = state_file(dir, item["call_id"].as_str().context("call ID missing")?);
-            match std::fs::read(path) {
-                Ok(bytes) => {
-                    let reasoning: Vec<Value> = serde_json::from_slice(&bytes)
-                        .context("invalid saved Responses reasoning")?;
-                    for r in reasoning {
-                        if let Some(id) = r["id"].as_str() {
-                            if seen.insert(id.to_owned()) {
-                                input.push(r);
-                            }
-                        }
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-            }
+
+impl ContinuationScope {
+    fn new(provider: &str, model: &str, root: &std::path::Path) -> Self {
+        let identity = root.file_name().expect("credential fingerprint").as_encoded_bytes();
+        let digest = Sha256::new().chain_update(provider).chain_update([0])
+            .chain_update(identity).chain_update([0]).chain_update(model);
+        Self {
+            binding: format!("{:x}", digest.finalize()),
+            legacy_dir: root.join(format!("{:x}", Sha256::digest(model.as_bytes()))),
         }
-        input.push(item.clone());
     }
-    body["input"] = Value::Array(input);
-    Ok(())
-}
-fn save_reasoning(dir: &std::path::Path, reasoning: &[Value], calls: &[String]) -> Result<()> {
-    if reasoning.is_empty() || calls.is_empty() {
-        return Ok(());
+
+    fn chunk(&self, items: Vec<Value>) -> ChatResponseChunk {
+        ChatResponseChunk::ProviderState {
+            namespace: "openai_responses".into(),
+            value: json!({"version":1,"binding":self.binding,"reasoning_items":items}),
+        }
     }
-    super::auth::secure_dir(dir)?;
-    for id in calls {
-        super::auth::write_private_json(&state_file(dir, id), &serde_json::to_vec(reasoning)?)?;
+
+    // Older sessions used one file per call. Read only when the message has no
+    // inline state. A mismatched account/model must never fall back to disk.
+    fn legacy(&self, id: &str) -> Option<Vec<Value>> {
+        let file = self.legacy_dir.join(format!("{:x}.json", Sha256::digest(id.as_bytes())));
+        serde_json::from_slice(&std::fs::read(file).ok()?).ok()
     }
-    Ok(())
+
+    fn append_reasoning(&self, message: &Message, input: &mut Vec<Value>, seen: &mut HashSet<String>) {
+        let Some(calls) = message.tool_calls.as_ref().filter(|calls| !calls.is_empty()) else {
+            return;
+        };
+        let mut append = |items: &[Value]| {
+            for item in items {
+                if item["type"] == "reasoning"
+                    && item["id"].as_str().is_none_or(|id| seen.insert(id.to_owned()))
+                {
+                    input.push(item.clone());
+                }
+            }
+        };
+        if let Some(state) = message.metadata.as_ref().and_then(|m| m.get("provider_state")) {
+            let v = &state["openai_responses"];
+            if v["version"] == 1 && v["binding"] == self.binding {
+                if let Some(items) = v["reasoning_items"].as_array() {
+                    append(items);
+                }
+            }
+        } else if let Some(items) = calls.iter().find_map(|call| self.legacy(&call.id)) {
+            // Old parallel calls each held a copy of the same response.
+            append(&items);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -795,7 +930,7 @@ mod tests {
             .push(Message::tool_result("call-1", "file contents"));
         req.extra_body
             .insert("reasoning".into(), json!({"effort":"high"}));
-        let (body, names) = request_body(&req).unwrap();
+        let (body, names) = request_body(&req, None).unwrap();
         assert_eq!(body["input"][0]["role"], "developer");
         assert_eq!(body["input"][2]["namespace"], NAMESPACE);
         assert_eq!(body["input"][3]["call_id"], "call-1");
@@ -820,7 +955,7 @@ mod tests {
             data: "aGVsbG8=".into(),
         }]);
         req.messages.push(image);
-        let (body, _) = request_body(&req).unwrap();
+        let (body, _) = request_body(&req, None).unwrap();
         assert_eq!(body["input"][4]["content"][0]["type"], "input_image");
         for key in [
             "temperature",
@@ -831,7 +966,7 @@ mod tests {
             "previous_response_id",
         ] {
             req.extra_body.insert(key.into(), json!(true));
-            assert!(request_body(&req).is_err());
+            assert!(request_body(&req, None).is_err());
             req.extra_body.remove(key);
         }
         let alias = wire_name("invalid/name.with.dots");
@@ -957,6 +1092,14 @@ mod tests {
             )
                 .into_response();
         }
+        if mode == 9 && request_number == 1 {
+            return (axum::http::StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({"error":{"code":"rate_limit_exceeded"}}))).into_response();
+        }
+        if mode == 10 {
+            return (axum::http::StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({"error":{"code":"insufficient_quota"}}))).into_response();
+        }
         let events = if state.mode.load(Ordering::SeqCst) == 3 && request_number == 1 {
             let call = json!({"type":"function_call","call_id":"call-1","name":"read_file","namespace":NAMESPACE,"arguments":"{\"path\":\"test.txt\"}"});
             let reasoning = json!({"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"opaque-test-state"});
@@ -964,6 +1107,15 @@ mod tests {
                 json!({"type":"response.output_item.added","output_index":1,"item":call}),
                 json!({"type":"response.output_item.done","output_index":0,"item":reasoning}),
                 json!({"type":"response.completed","response":{"status":"completed","output":[reasoning,call]}}),
+            ]
+        } else if mode == 9 && request_number == 2 {
+            vec![json!({"type":"response.failed","response":{"error":{"code":"rate_limit_exceeded"}}})]
+        } else if mode == 11 {
+            vec![json!({"type":"error","code":"rate_limit_exceeded"})]
+        } else if mode == 12 {
+            vec![
+                json!({"type":"response.output_text.delta","delta":"partial"}),
+                json!({"type":"error","code":"rate_limit_exceeded"}),
             ]
         } else if state.mode.load(Ordering::SeqCst) == 1 {
             vec![json!({"type":"response.output_text.delta","delta":"partial"})]
@@ -999,6 +1151,73 @@ mod tests {
         client.endpoint = Some(endpoint_url);
         (dir, client, state, h)
     }
+    #[tokio::test]
+    async fn api_key_responses_keep_tools_and_output_limit_without_subscription() {
+        let (dir, subscription, state, h) = server().await;
+        let ResponsesAuth::Subscription(auth) = &subscription.auth else {
+            unreachable!()
+        };
+        auth.logout().await.unwrap();
+        for model in ["gpt-6.3-astra", "gpt-6.2-sol"] {
+            let profile: crate::ModelProfileConfig = serde_json::from_value(json!({
+                "id":"api","name":"api","model":model,"provider":"openai",
+                "base_url":API_BASE,"max_output_tokens":100,"context_tokens":64000,
+                "supports_images":true,"overflow_bytes":4096,
+            }))
+            .unwrap();
+            let mut provider = crate::runtime::model_provider::build_provider_client_with_auth(
+                "test-access",
+                &profile,
+                profile.base_url.clone(),
+                dir.path(),
+            );
+            let crate::runtime::model_provider::ProviderClient::Responses { client, .. } =
+                &mut provider
+            else {
+                panic!("expected Responses with API key");
+            };
+            assert!(matches!(client.auth, ResponsesAuth::ApiKey { .. }));
+            client.endpoint = subscription.endpoint.clone();
+            let mut req = request();
+            req.model = model.into();
+            req.tools = Some(vec![tool()]);
+            req.extra_body = profile
+                .merged_extra_options(None, Some(crate::model_profile::ReasoningEffort::High))
+                .unwrap();
+            let mut stream = provider.chat(ChatCtx::default(), req).await.unwrap();
+            let mut done = false;
+            while let Some(chunk) = stream.next().await {
+                match chunk {
+                    ChatResponseChunk::Done => done = true,
+                    ChatResponseChunk::Error(e) => panic!("{e}"),
+                    _ => {}
+                }
+            }
+            assert!(done);
+            let requests = state.requests.lock().await;
+            let body = requests.last().unwrap();
+            assert_eq!(body["model"], model);
+            assert_eq!(body["max_output_tokens"], 100);
+            assert!(
+                body.get("max_tokens").is_none() && body.get("max_completion_tokens").is_none()
+            );
+            assert_eq!(body["reasoning"]["effort"], "high");
+            assert_eq!(body["tools"][0]["tools"][0]["name"], "read_file");
+            assert_eq!(body["store"], false);
+            let proxy = crate::runtime::model_provider::build_provider_client_with_auth(
+                "proxy-key",
+                &profile,
+                Some("https://proxy.invalid/v1".into()),
+                dir.path(),
+            );
+            assert!(matches!(
+                proxy,
+                crate::runtime::model_provider::ProviderClient::OpenAI { .. }
+            ));
+        }
+        h.abort();
+    }
+
     #[tokio::test]
     async fn http_520_retries_before_stream_and_recovers() {
         let (_dir, client, state, h) = server().await;
@@ -1047,6 +1266,53 @@ mod tests {
         h.abort();
     }
     #[tokio::test]
+    async fn rate_limits_retry_in_stream_without_replaying_output() {
+        let (dir, mock, state, h) = server().await;
+        let mut client = ChatGptResponsesClient::with_api_key("test-access", dir.path());
+        client.endpoint = mock.endpoint.clone();
+        // HTTP 429 → SSE response.failed → success; quota and partial answers must not replay.
+        for (mode, retries, success) in [(9, 2, true), (10, 0, false), (11, 2, false), (12, 0, false)] {
+            state.mode.store(mode, Ordering::SeqCst);
+            state.requests.lock().await.clear();
+            let mut req = request();
+            req.rate_limit_retry = Some(remi_agentloop::prelude::RateLimitRetryPolicy {
+                max_retries: 2, initial_delay_ms: 1, ..Default::default()
+            });
+            let mut stream = client.chat(ChatCtx::default(), req).await.unwrap();
+            let mut attempts = vec![];
+            let mut text = String::new();
+            let mut terminal = vec![];
+            while let Some(chunk) = stream.next().await {
+                match chunk {
+                    ChatResponseChunk::ModelRetry(info) => {
+                        assert_eq!(info.reason, "rate_limit");
+                        assert_eq!(info.max_retries, 2);
+                        assert_eq!(info.delay_ms, 1 << attempts.len());
+                        attempts.push(info.attempt);
+                    }
+                    ChatResponseChunk::Delta { content, .. } => text.push_str(&content),
+                    ChatResponseChunk::Done => terminal.push(true),
+                    ChatResponseChunk::Error(error) => {
+                        if mode == 11 {
+                            assert!(error.to_string().contains("rate_limit_exceeded"));
+                        }
+                        terminal.push(false);
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(attempts, (1..=retries).collect::<Vec<_>>());
+            assert_eq!(terminal, vec![success]);
+            if success { assert_eq!(text, "hello"); }
+            if mode == 12 { assert_eq!(text, "partial"); }
+            let requests = state.requests.lock().await;
+            assert_eq!(requests.len(), retries + 1);
+            assert!(requests.iter().all(|r| r == &requests[0]));
+        }
+        h.abort();
+    }
+
+    #[tokio::test]
     async fn cancellation_interrupts_retry_after_without_another_request() {
         let (_dir, client, state, h) = server().await;
         state.mode.store(7, Ordering::SeqCst);
@@ -1060,7 +1326,11 @@ mod tests {
             ctx.cancel();
         };
         let (_, chunk) = tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::join!(cancel, stream.next())
+            tokio::join!(cancel, async {
+                assert!(matches!(stream.next().await, Some(ChatResponseChunk::ModelRetry(info))
+                    if info.attempt == 1 && info.delay_ms == 60_000));
+                stream.next().await
+            })
         })
         .await
         .unwrap();
@@ -1125,7 +1395,10 @@ mod tests {
         ));
         drop(stream);
         assert_eq!(state.requests.lock().await.len(), 3);
-        client.auth.logout().await.unwrap();
+        let ResponsesAuth::Subscription(auth) = &client.auth else {
+            panic!("expected subscription")
+        };
+        auth.logout().await.unwrap();
         assert!(client
             .complete_text("test", "system", "hello", Default::default())
             .await
@@ -1136,13 +1409,38 @@ mod tests {
     #[test]
     fn encrypted_reasoning_replays_once_before_parallel_tool_calls_after_restart() {
         let dir = tempfile::tempdir().unwrap();
-        let reasoning =
-            vec![json!({"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"opaque"})];
-        save_reasoning(dir.path(), &reasoning, &["call-1".into(), "call-2".into()]).unwrap();
-        let mut body = json!({"input":[{"type":"function_call","call_id":"call-1"},{"type":"function_call","call_id":"call-2"}]});
-        restore_reasoning(&mut body, dir.path()).unwrap();
-        assert_eq!(body["input"].as_array().unwrap().len(), 3);
-        assert_eq!(body["input"][0]["encrypted_content"], "opaque");
+        let root = dir.path().join("account");
+        let scope = ContinuationScope::new("openai", "model", &root);
+        let item = json!({"type":"reasoning","id":"rs_1","encrypted_content":"opaque"});
+        let ChatResponseChunk::ProviderState { value, .. } = scope.chunk(vec![item.clone()]) else { unreachable!() };
+        let mut msg = call_message();
+        let calls = msg.tool_calls.as_mut().unwrap();
+        let mut second = calls[0].clone();
+        second.id = "call-2".into();
+        calls.push(second);
+        msg.metadata = Some(json!({"provider_state":{"openai_responses":value}}));
+        let mut req = request();
+        req.messages = serde_json::from_slice(&serde_json::to_vec(&vec![msg]).unwrap()).unwrap();
+        let (body, _) = request_body(&req, None).unwrap();
+        let (restored, _) = request_body(&req, Some(&scope)).unwrap();
+        assert_eq!(restored["input"].as_array().unwrap().len(), 3);
+        assert_eq!(restored["input"][0], item);
+        assert!(!root.exists());
+        for other in [
+            ContinuationScope::new("chatgpt", "model", &root),
+            ContinuationScope::new("openai", "other", &root),
+            ContinuationScope::new("openai", "model", &dir.path().join("other")),
+        ] {
+            let (isolated, _) = request_body(&req, Some(&other)).unwrap();
+            assert_eq!(isolated, body);
+        }
+        // Pre-migration files are read-only compatibility input, not a write target.
+        std::fs::create_dir_all(&scope.legacy_dir).unwrap();
+        let path = scope.legacy_dir.join(format!("{:x}.json", Sha256::digest(b"call-1")));
+        std::fs::write(path, json!([item]).to_string()).unwrap();
+        req.messages[0].metadata = None;
+        let (legacy, _) = request_body(&req, Some(&scope)).unwrap();
+        assert_eq!(legacy, restored);
     }
     #[tokio::test]
     async fn provider_rejects_custom_endpoint_before_network() {
@@ -1278,12 +1576,30 @@ mod tests {
     }
     #[tokio::test]
     async fn agent_loop_executes_tool_and_returns_result_with_reasoning_then_resumes() {
+        check_tool_continuation(false).await;
+    }
+
+    #[tokio::test]
+    async fn api_key_tool_continuation_needs_no_writable_auth_directory() {
+        check_tool_continuation(true).await;
+    }
+
+    async fn check_tool_continuation(api_key: bool) {
         use remi_agentloop::prelude::{AgentBuilder, AgentConfig, LoopInput};
         use remi_agentloop::types::AgentEvent;
-        let (dir, client, state, h) = server().await;
+        let (dir, mut client, state, h) = server().await;
+        if api_key {
+            // A regular file in place of the directory makes all old sidecar writes fail,
+            // even when the test runs as an administrator.
+            let blocker = dir.path().join("auth/openai");
+            std::fs::write(&blocker, b"not a directory").unwrap();
+            let mut api = ChatGptResponsesClient::with_api_key("test-access", dir.path());
+            api.endpoint = client.endpoint.clone();
+            client = api;
+        }
         state.mode.store(3, Ordering::SeqCst);
         std::fs::write(dir.path().join("test.txt"), "real fixture contents").unwrap();
-        let model = crate::runtime::model_provider::ProviderClient::ChatGpt {
+        let model = crate::runtime::model_provider::ProviderClient::Responses {
             client: client.clone(),
             supports_multimodal: true,
             trace: None,
@@ -1301,8 +1617,14 @@ mod tests {
             .unwrap();
         let mut done = false;
         let mut text = String::new();
+        let mut saved = None;
         while let Some(event) = stream.next().await {
             match event {
+                AgentEvent::Checkpoint(checkpoint) => {
+                    if let Some(msg) = checkpoint.state.messages.iter().find(|m| m.tool_calls.is_some()) {
+                        saved = Some(serde_json::to_vec(msg).unwrap());
+                    }
+                }
                 AgentEvent::TextDelta(t) => text.push_str(&t),
                 AgentEvent::Done => done = true,
                 AgentEvent::Error(e) => panic!("agent error: {e}"),
@@ -1321,13 +1643,21 @@ mod tests {
             .iter()
             .any(|i| i["encrypted_content"] == "opaque-test-state"));
         drop(requests);
-        // A new client reconstructs protocol state from disk and replays the tool pair.
-        let mut restarted = ChatGptResponsesClient::new(ChatGptAuthManager::new(dir.path()));
+        // Restart with only a serialized session message; no per-call files.
+        assert!(!dir.path().join("auth/chatgpt/responses").exists());
+        let saved: Message = serde_json::from_slice(&saved.unwrap()).unwrap();
+        assert!(!serde_json::to_string(&saved).unwrap().contains("test-access"));
+        let mut restarted = if api_key {
+            assert_eq!(std::fs::read(dir.path().join("auth/openai")).unwrap(), b"not a directory");
+            ChatGptResponsesClient::with_api_key("test-access", dir.path())
+        } else {
+            ChatGptResponsesClient::new(ChatGptAuthManager::new(dir.path()))
+        };
         restarted.endpoint = client.endpoint.clone();
         let mut req = request();
         req.tools = Some(vec![tool()]);
         req.messages.extend([
-            call_message(),
+            saved,
             Message::tool_result("call-1", "real fixture contents"),
             Message::user("what did you read?"),
         ]);

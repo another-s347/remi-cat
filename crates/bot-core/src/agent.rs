@@ -143,16 +143,6 @@ fn log_tool_call_finished(
     }
 }
 
-fn is_denied_approval_event(event: &CatEvent) -> bool {
-    matches!(
-        event,
-        CatEvent::ToolApprovalResolved {
-            decision: ToolApprovalDecision::Deny,
-            ..
-        }
-    )
-}
-
 /// Track interrupts per tool, before forwarding them to the UI. A batch may
 /// contain multiple approvals/questions; resolving one must not resume the
 /// timeout while another is still waiting for the user.
@@ -296,6 +286,16 @@ where
         &'a self,
         input: LoopInput,
         tool_allowlist_override: Option<Vec<String>>,
+        options: CoreStreamOptions,
+    ) -> impl Stream<Item = CatEvent> + 'a {
+        self.stream_with_review_history(input, tool_allowlist_override, Default::default(), options)
+    }
+
+    pub(crate) fn stream_with_review_history<'a>(
+        &'a self,
+        input: LoopInput,
+        tool_allowlist_override: Option<Vec<String>>,
+        mut history: crate::approval::history::History,
         options: CoreStreamOptions,
     ) -> impl Stream<Item = CatEvent> + 'a {
         let data_dir = self.data_dir.clone();
@@ -465,6 +465,7 @@ where
                                 }
                             }
                         }
+                        CoreDriveEvent::ModelRetry(info) => yield CatEvent::ModelRetry(info),
                         CoreDriveEvent::Thinking(content) => {
                             yield CatEvent::Thinking(content);
                         }
@@ -522,26 +523,33 @@ where
                                 }
                             }
 
-                            if !local.is_empty() {
-                                let names: Vec<&str> = local.iter().map(|t| t.name.as_str()).collect();
-                                debug!(tools = ?names, "agent: dispatching local tools");
-                            }
-                            if !dynamic.is_empty() {
-                                let names: Vec<&str> = dynamic.iter().map(|t| t.name.as_str()).collect();
-                                debug!(tools = ?names, "agent: dispatching dynamic tools");
-                            }
-
                             let tool_ctx =
                                 tool_ctx_from_state_with_cancel(&state, cancel_signal.clone());
                             crate::tools::set_fs_read_output_budget(&tool_ctx, overflow_bytes);
                             self.approval_manager.attach_skill_warnings(&tool_ctx, &state.messages);
                             let approval_metadata = self.approval_manager.approval_metadata(tool_ctx.metadata(), &state.messages);
+                            let approval_reviewer = approval_reviewer.as_ref().map(|base| {
+                                history.update(&state.messages);
+                                Arc::new(base.with_history(history.clone()))
+                            });
                             let mut all_outcomes: Vec<ToolCallOutcome> = completed_results;
                             let mut context_operation: Option<ContextOperation> = None;
 
-                            if !local.is_empty() {
-                                let mut approved_local = Vec::new();
-                                for original_tc in &local {
+                            // Keep local tools first. Both registries share the approval,
+                            // suspension, cancellation and result collection lifecycle.
+                            enum Batch { Local, Dynamic }
+                            for (batch, calls) in [(Batch::Local, local), (Batch::Dynamic, dynamic)] {
+                                if calls.is_empty() {
+                                    continue;
+                                }
+                                let (kind, registry, model_tools) = match batch {
+                                    Batch::Local => ("local", self.local_tools.as_ref(), self.model_tools.as_ref()),
+                                    Batch::Dynamic => ("dynamic", &dynamic_tools, None),
+                                };
+                                debug!(tool_kind = kind, tools = ?calls.iter().map(|t| &t.name).collect::<Vec<_>>(), "agent: dispatching tools");
+                                let mut approved = Vec::new();
+                                let mut hidden_outputs = HashSet::new();
+                                for original_tc in &calls {
                                     let mut tc = original_tc.clone();
                                     let hook_context = hook_context_from_state(
                                         &state,
@@ -568,6 +576,7 @@ where
                                         yield CatEvent::ToolCallResult {
                                             id: tc.id.clone(),
                                             background_task_id: None,
+                                            output_hidden: false,
                                             name: tc.name.clone(),
                                             args: tc.arguments.clone(),
                                             result: result.clone(),
@@ -594,14 +603,8 @@ where
                                             .approval_manager
                                             .start_reviewed_request(approval_request.clone())
                                             .await;
-                                        let mut user_interrupted_by_approval_deny = false;
+                                        let mut denial_message = None;
                                         let approval_resolution = match wait {
-                                            ApprovalWait::Immediate(ApprovalResolution::Denied) => {
-                                                let (event, outcome) = denied_tool_result(&approval_request);
-                                                yield event;
-                                                all_outcomes.push(outcome);
-                                                continue;
-                                            }
                                             ApprovalWait::Immediate(resolution) => {
                                                 tracing::info!(
                                                     thread_id = %state.thread_id.0,
@@ -617,6 +620,7 @@ where
                                                 let decision = if let Some(decision) = permission_hook_decision(
                                                     &hook_manager, &hook_context, &tc,
                                                 ).await {
+                                                    denial_message = Some("权限钩子拒绝了此次工具调用，操作未执行。请勿绕过限制。");
                                                     decision
                                                 } else {
                                                     for event in approval_events {
@@ -644,7 +648,7 @@ where
                                                         yield CatEvent::Cancelled;
                                                         return;
                                                     };
-                                                    user_interrupted_by_approval_deny = decision == ToolApprovalDecision::Deny;
+                                                    denial_message = Some(crate::approval::USER_TOOL_DENIAL);
                                                     tracing::info!(
                                                         thread_id = %state.thread_id.0,
                                                         run_id = %state.run_id.0,
@@ -666,62 +670,56 @@ where
                                                 resolution
                                             }
                                         };
-                                        if approval_resolution != ApprovalResolution::Approved {
-                                            tracing::info!(
-                                                thread_id = %state.thread_id.0,
-                                                run_id = %state.run_id.0,
-                                                tool_call_id = %tc.id,
-                                                tool_name = %tc.name,
-                                                "tool_approval.denied_abort"
-                                            );
-                                            if user_interrupted_by_approval_deny {
-                                                yield CatEvent::UserInterrupted {
-                                                    reason: "tool approval denied by user".to_string(),
-                                                };
-                                            }
-                                            yield CatEvent::Done;
-                                            return;
+                                        if approval_resolution == ApprovalResolution::ApprovedHidden {
+                                            hidden_outputs.insert(tc.id.clone());
+                                        }
+                                        if approval_resolution == ApprovalResolution::Denied {
+                                            let (event, outcome) = denied_tool_result(&approval_request, denial_message);
+                                            yield event;
+                                            all_outcomes.push(outcome);
+                                            continue;
                                         }
                                         crate::approval::investigation::bind_script(&tool_ctx, &approval_request);
                                         crate::sandbox::bind_reviewed(&tool_ctx, &tc.name, &tc.arguments);
                                     }
                                     log_tool_call_started(
-                                        "local",
+                                        kind,
                                         &state.thread_id.0,
                                         &state.run_id.0,
                                         &tc,
                                     );
                                     yield CatEvent::ToolCall {
+                                        output_hidden: hidden_outputs.contains(&tc.id),
                                         id: tc.id.clone(),
                                         name: tc.name.clone(),
                                         args: tc.arguments.clone(),
                                     };
-                                    approved_local.push(tc.clone());
+                                    approved.push(tc.clone());
                                 }
 
                                 let resume_map = HashMap::new();
-                                let tool_names: HashMap<String, String> = approved_local
+                                let tool_names: HashMap<String, String> = approved
                                     .iter()
                                     .map(|tc| (tc.id.clone(), tc.name.clone()))
                                     .collect();
-                                let started_at: HashMap<String, Instant> = approved_local
+                                let started_at: HashMap<String, Instant> = approved
                                     .iter()
                                     .map(|tc| (tc.id.clone(), Instant::now()))
                                     .collect();
                                 tracing::info!(
                                     thread_id = %state.thread_id.0,
                                     run_id = %state.run_id.0,
-                                    tool_kind = "local",
-                                    requested_count = local.len(),
-                                    approved_count = approved_local.len(),
-                                    tool_names = %approved_local.iter().map(|tc| tc.name.as_str()).collect::<Vec<_>>().join(","),
+                                    tool_kind = kind,
+                                    requested_count = calls.len(),
+                                    approved_count = approved.len(),
+                                    tool_names = %approved.iter().map(|tc| tc.name.as_str()).collect::<Vec<_>>().join(","),
                                     "tool_batch.execute_start"
                                 );
                                 let batch_started = Instant::now();
                                 let execute_fut = execute_runtime_tools(
-                                    &self.local_tools,
-                                    self.model_tools.as_ref(),
-                                    &approved_local,
+                                    registry,
+                                    model_tools,
+                                    &approved,
                                     &resume_map,
                                     &tool_ctx,
                                 );
@@ -737,15 +735,15 @@ where
                                             tracing::info!(
                                                 thread_id = %state.thread_id.0,
                                                 run_id = %state.run_id.0,
-                                                tool_kind = "local",
-                                                approved_count = approved_local.len(),
+                                                tool_kind = kind,
+                                                approved_count = approved.len(),
                                                 elapsed_ms = batch_started.elapsed().as_millis() as u64,
                                                 "tool_batch.cancelled"
                                             );
                                             state.user_state = tool_ctx.user_state();
                                             complete_interrupted_tool_results(
                                                 &mut state,
-                                                &approved_local,
+                                                &approved,
                                                 &mut all_outcomes,
                                             );
                                             yield CatEvent::History(
@@ -763,419 +761,26 @@ where
                                 tracing::info!(
                                     thread_id = %state.thread_id.0,
                                     run_id = %state.run_id.0,
-                                    tool_kind = "local",
-                                    approved_count = approved_local.len(),
+                                    tool_kind = kind,
+                                    approved_count = approved.len(),
                                     elapsed_ms = batch_started.elapsed().as_millis() as u64,
                                     "tool_batch.execute_returned"
                                 );
 
-                                let (side_tx, mut side_rx) = mpsc::unbounded_channel();
-                                let task_thread_id = outer_thread_id_from_metadata(
-                                    &state.thread_id.0,
-                                    state.config.metadata.as_ref(),
-                                );
-                                let mut pending_results = collect_tool_result_futures_with_timeout(
-                                    results,
-                                    &approved_local,
-                                    &tool_names,
-                                    &data_dir,
-                                    overflow_bytes,
-                                    Some(side_tx),
-                                    Arc::clone(&self.tool_tasks),
-                                    task_thread_id.clone(),
-                                    state.run_id.0.clone(),
-                                    metadata_string(state.config.metadata.as_ref(), "app_id"),
-                                    task_cancellations,
-                                    tool_foreground_timeout(options.async_agent),
-                                    options.async_agent,
-                                );
-                                let mut completed_contents: HashMap<String, Content> = HashMap::new();
-                                let mut forward_background_side_events = false;
-                                while !pending_results.is_empty() {
-                                    tokio::select! {
-                                        Some(side_event) = side_rx.recv() => {
-                                            let denied = is_denied_approval_event(&side_event);
-                                            yield side_event;
-                                            if denied {
-                                                tracing::info!(
-                                                    thread_id = %state.thread_id.0,
-                                                    run_id = %state.run_id.0,
-                                                    tool_kind = "local",
-                                                    "tool_approval.denied_side_event_abort"
-                                                );
-                                                yield CatEvent::Done;
-                                                return;
-                                            }
-                                        }
-                                        Some(outcome) = pending_results.next() => {
-                                            let (call_id, mut collected, timed_out_task_id) = match outcome {
-                                                ForegroundToolOutcome::Completed { call_id, collected } => (call_id, collected, None),
-                                                ForegroundToolOutcome::TimedOut { call_id, task_id } => {
-                                                    let tc = approved_local.iter().find(|t| t.id == call_id).unwrap();
-                                                    forward_background_side_events = options.async_agent;
-                                                    let collected = if options.async_agent {
-                                                        background_task_tool_result(&task_id, &tc.name)
-                                                    } else {
-                                                        manual_task_tool_result(&task_id, &tc.name)
-                                                    };
-                                                    (call_id, collected, Some(task_id))
-                                                }
-                                            };
-                                            let tc = approved_local.iter().find(|t| t.id == call_id).unwrap();
-                                            let elapsed_ms = started_at
-                                                .get(&call_id)
-                                                .map(|instant| instant.elapsed().as_millis() as u64)
-                                                .unwrap_or(0);
-                                            let hook_context = hook_context_from_state(
-                                                &state,
-                                                &workspace_root,
-                                            );
-                                            let post_hook = if timed_out_task_id.is_none() {
-                                                hook_manager
-                                                .run_tool(
-                                                    HookEventName::PostToolUse,
-                                                    &hook_context,
-                                                    &tool_hook_context(
-                                                        tc,
-                                                        Some(serde_json::Value::String(collected.preview.clone())),
-                                                    ),
-                                                )
-                                                .await
-                                            } else {
-                                                Default::default()
-                                            };
-                                            if post_hook.blocked {
-                                                let blocked = post_hook
-                                                    .reason
-                                                    .unwrap_or_else(|| "error: tool result blocked by hook".to_string());
-                                                collected = CollectedToolResult::text(blocked);
-                                            }
-                                            let success = crate::tool_pretty::tool_success(&collected.preview) && !post_hook.blocked;
-                                            log_tool_call_finished(
-                                                "local",
-                                                &state.thread_id.0,
-                                                &state.run_id.0,
-                                                tc,
-                                                &collected,
-                                                success,
-                                                elapsed_ms,
-                                            );
-
-                                            yield CatEvent::ToolCallResult {
-                                                id: call_id.clone(),
-                                                background_task_id: timed_out_task_id,
-                                                name: tc.name.clone(),
-                                                args: tc.arguments.clone(),
-                                                result: collected.preview.clone(),
-                                                success,
-                                                elapsed_ms,
-                                            };
-
-                                            for side_ev in make_side_events(tc, &collected.preview) {
-                                                yield side_ev;
-                                            }
-                                            for side_ev in collected.side_events.clone() {
-                                                yield side_ev;
-                                            }
-
-                                            if let Some(operation) = collected.context_operation.take() {
-                                                if context_operation.replace(operation).is_some() {
-                                                    yield CatEvent::Error(AgentError::other(
-                                                        "multiple context operations in one tool batch are not allowed"
-                                                    ));
-                                                    return;
-                                                }
-                                            }
-                                            completed_contents.insert(call_id, collected.content);
-                                        }
-                                        _ = async {
-                                            if let Some(cancel) = cancel_signal.as_ref() {
-                                                cancel.cancelled().await;
-                                            } else {
-                                                std::future::pending::<()>().await;
-                                            }
-                                        } => {
-                                            tracing::info!(
-                                                thread_id = %state.thread_id.0,
-                                                run_id = %state.run_id.0,
-                                                tool_kind = "local",
-                                                "tool_result_collection.cancelled"
-                                            );
-                                            push_completed_tool_contents(
-                                                &approved_local,
-                                                &mut completed_contents,
-                                                &mut all_outcomes,
-                                            );
-                                            state.user_state = tool_ctx.user_state();
-                                            complete_interrupted_tool_results(
-                                                &mut state,
-                                                &approved_local,
-                                                &mut all_outcomes,
-                                            );
-                                            yield CatEvent::History(
-                                                state.messages.clone(),
-                                                state.user_state.clone(),
-                                            );
-                                            yield CatEvent::Cancelled;
-                                            return;
-                                        }
-                                    }
-                                }
-                                // A completed tool future can win select while its last
-                                // sub-session events are still queued. Deliver them before
-                                // dropping the receiver or handing it to the background.
-                                while let Ok(side_event) = side_rx.try_recv() {
-                                    let denied = is_denied_approval_event(&side_event);
-                                    yield side_event;
-                                    if denied {
-                                        yield CatEvent::Done;
-                                        return;
-                                    }
-                                }
-                                if forward_background_side_events {
-                                    spawn_background_side_event_forwarder(
-                                        task_thread_id,
-                                        Arc::clone(&self.tool_tasks),
-                                        side_rx,
-                                    );
-                                }
-                                push_completed_tool_contents(
-                                    &approved_local,
-                                    &mut completed_contents,
-                                    &mut all_outcomes,
-                                );
-                                state.user_state = tool_ctx.user_state();
-                                yield CatEvent::StateUpdate(state.user_state.clone());
-                            }
-
-                            if !dynamic.is_empty() {
-                                let mut approved_dynamic = Vec::new();
-                                for original_tc in &dynamic {
-                                    let mut tc = original_tc.clone();
-                                    let hook_context = hook_context_from_state(
-                                        &state,
-                                        &workspace_root,
-                                    );
-                                    let pre_hook = hook_manager
-                                        .run_tool(
-                                            HookEventName::PreToolUse,
-                                            &hook_context,
-                                            &tool_hook_context(&tc, None),
-                                        )
-                                        .await;
-                                    if let Some(updated_input) = pre_hook.updated_input {
-                                        tc.arguments = remi_tool_input_from_hook_update(
-                                            &tc.name,
-                                            &tc.arguments,
-                                            updated_input,
-                                        );
-                                    }
-                                    if pre_hook.blocked || pre_hook.permission_decision == Some(HookPermissionDecision::Deny) {
-                                        let result = pre_hook
-                                            .reason
-                                            .unwrap_or_else(|| "error: tool execution blocked by hook".to_string());
-                                        yield CatEvent::ToolCallResult {
-                                            id: tc.id.clone(),
-                                            background_task_id: None,
-                                            name: tc.name.clone(),
-                                            args: tc.arguments.clone(),
-                                            result: result.clone(),
-                                            success: false,
-                                            elapsed_ms: 0,
-                                        };
-                                        all_outcomes.push(ToolCallOutcome::Error {
-                                            tool_call_id: tc.id.clone(),
-                                            tool_name: tc.name.clone(),
-                                            error: result,
-                                        });
+                                // Resume only suspended calls through their original registry.
+                                // Preserve completed siblings and the batch result order.
+                                let mut results = results;
+                                for (id, result) in &mut results {
+                                    let Some(step) = bot_runtime_core::providers::ExternalStep::from_result(id, result) else {
                                         continue;
-                                    }
-                                    if let Some(mut approval_request) = prepare_approval_request_for_tool(
-                                        &tc,
-                                        &state.thread_id.0,
-                                        &state.run_id.0,
-                                        approval_metadata.as_ref(),
-                                        &self.approval_manager,
-                                        approval_reviewer.as_deref(),
-                                    )
-                                    .await {
-                                        let (wait, approval_events) = self
-                                            .approval_manager
-                                            .start_reviewed_request(approval_request.clone())
-                                            .await;
-                                        let mut user_interrupted_by_approval_deny = false;
-                                        let approval_resolution = match wait {
-                                            ApprovalWait::Immediate(ApprovalResolution::Denied) => {
-                                                let (event, outcome) = denied_tool_result(&approval_request);
-                                                yield event;
-                                                all_outcomes.push(outcome);
-                                                continue;
-                                            }
-                                            ApprovalWait::Immediate(resolution) => {
-                                                tracing::info!(
-                                                    thread_id = %state.thread_id.0,
-                                                    run_id = %state.run_id.0,
-                                                    tool_call_id = %tc.id,
-                                                    tool_name = %tc.name,
-                                                    resolution = ?resolution,
-                                                    "tool_approval.ready"
-                                                );
-                                                resolution
-                                            }
-                                            ApprovalWait::Pending(rx) => {
-                                                let decision = if let Some(decision) = permission_hook_decision(
-                                                    &hook_manager, &hook_context, &tc,
-                                                ).await {
-                                                    decision
-                                                } else {
-                                                    for event in approval_events {
-                                                        match event {
-                                                            ApprovalEvent::Requested(request) => {
-                                                                approval_request = request.clone();
-                                                                yield CatEvent::ToolApprovalRequested(request);
-                                                            }
-                                                            ApprovalEvent::Updated(request) => {
-                                                                approval_request = request.clone();
-                                                                yield CatEvent::ToolApprovalUpdated(request);
-                                                            }
-                                                            ApprovalEvent::Resolved { request, decision } => {
-                                                                yield CatEvent::ToolApprovalResolved { request, decision };
-                                                            }
-                                                        }
-                                                    }
-                                                    let wait_started = Instant::now();
-                                                    let Some(decision) = self.approval_manager
-                                                        .wait_for_decision(
-                                                            &approval_request.id, rx, cancel_signal.as_ref(),
-                                                        )
-                                                        .await
-                                                    else {
-                                                        yield CatEvent::Cancelled;
-                                                        return;
-                                                    };
-                                                    user_interrupted_by_approval_deny = decision == ToolApprovalDecision::Deny;
-                                                    tracing::info!(
-                                                        thread_id = %state.thread_id.0,
-                                                        run_id = %state.run_id.0,
-                                                        approval_id = %approval_request.id,
-                                                        tool_call_id = %tc.id,
-                                                        tool_name = %tc.name,
-                                                        decision = ?decision,
-                                                        waited_ms = wait_started.elapsed().as_millis() as u64,
-                                                        "tool_approval.wait_done"
-                                                    );
-                                                    decision
-                                                };
-                                                let (resolution, event) = self.approval_manager
-                                                    .finish_request(&approval_request, decision)
-                                                    .await;
-                                                if let ApprovalEvent::Resolved { request, decision } = event {
-                                                    yield CatEvent::ToolApprovalResolved { request, decision };
-                                                }
-                                                resolution
-                                            }
-                                        };
-                                        if approval_resolution != ApprovalResolution::Approved {
-                                            tracing::info!(
-                                                thread_id = %state.thread_id.0,
-                                                run_id = %state.run_id.0,
-                                                tool_call_id = %tc.id,
-                                                tool_name = %tc.name,
-                                                "tool_approval.denied_abort"
-                                            );
-                                            if user_interrupted_by_approval_deny {
-                                                yield CatEvent::UserInterrupted {
-                                                    reason: "tool approval denied by user".to_string(),
-                                                };
-                                            }
-                                            yield CatEvent::Done;
-                                            return;
-                                        }
-                                        crate::approval::investigation::bind_script(&tool_ctx, &approval_request);
-                                        crate::sandbox::bind_reviewed(&tool_ctx, &tc.name, &tc.arguments);
-                                    }
-                                    log_tool_call_started(
-                                        "dynamic",
-                                        &state.thread_id.0,
-                                        &state.run_id.0,
-                                        &tc,
-                                    );
-                                    yield CatEvent::ToolCall {
-                                        id: tc.id.clone(),
-                                        name: tc.name.clone(),
-                                        args: tc.arguments.clone(),
                                     };
-                                    approved_dynamic.push(tc.clone());
+                                    let Some(call) = approved.iter().find(|call| call.id == *id) else {
+                                        continue;
+                                    };
+                                    let owner = tool_registry_for(registry, model_tools, &call.name);
+                                    yield CatEvent::NeedToolExecution(step.clone());
+                                    *result = resume_external_tool(owner, call, &tool_ctx, &step).await;
                                 }
-
-                                let resume_map = HashMap::new();
-                                let tool_names: HashMap<String, String> = approved_dynamic
-                                    .iter()
-                                    .map(|tc| (tc.id.clone(), tc.name.clone()))
-                                    .collect();
-                                let started_at: HashMap<String, Instant> = approved_dynamic
-                                    .iter()
-                                    .map(|tc| (tc.id.clone(), Instant::now()))
-                                    .collect();
-                                tracing::info!(
-                                    thread_id = %state.thread_id.0,
-                                    run_id = %state.run_id.0,
-                                    tool_kind = "dynamic",
-                                    requested_count = dynamic.len(),
-                                    approved_count = approved_dynamic.len(),
-                                    tool_names = %approved_dynamic.iter().map(|tc| tc.name.as_str()).collect::<Vec<_>>().join(","),
-                                    "tool_batch.execute_start"
-                                );
-                                let batch_started = Instant::now();
-                                let execute_fut = execute_tools_with_task_cancellation(
-                                    &dynamic_tools,
-                                    &approved_dynamic,
-                                    &resume_map,
-                                    &tool_ctx,
-                                );
-                                let execute_fut = crate::approval::scope_review(
-                                    self.approval_manager.clone(), approval_reviewer.clone(),
-                                    outer_thread_id_from_metadata(&state.thread_id.0, approval_metadata.as_ref()),
-                                    approval_metadata.clone(), execute_fut,
-                                );
-                                tokio::pin!(execute_fut);
-                                let (results, task_cancellations) = if let Some(cancel) = cancel_signal.as_ref() {
-                                    tokio::select! {
-                                        _ = cancel.cancelled() => {
-                                            tracing::info!(
-                                                thread_id = %state.thread_id.0,
-                                                run_id = %state.run_id.0,
-                                                tool_kind = "dynamic",
-                                                approved_count = approved_dynamic.len(),
-                                                elapsed_ms = batch_started.elapsed().as_millis() as u64,
-                                                "tool_batch.cancelled"
-                                            );
-                                            state.user_state = tool_ctx.user_state();
-                                            complete_interrupted_tool_results(
-                                                &mut state,
-                                                &approved_dynamic,
-                                                &mut all_outcomes,
-                                            );
-                                            yield CatEvent::History(
-                                                state.messages.clone(),
-                                                state.user_state.clone(),
-                                            );
-                                            yield CatEvent::Cancelled;
-                                            return;
-                                        }
-                                        results = &mut execute_fut => results,
-                                    }
-                                } else {
-                                    execute_fut.await
-                                };
-                                tracing::info!(
-                                    thread_id = %state.thread_id.0,
-                                    run_id = %state.run_id.0,
-                                    tool_kind = "dynamic",
-                                    approved_count = approved_dynamic.len(),
-                                    elapsed_ms = batch_started.elapsed().as_millis() as u64,
-                                    "tool_batch.execute_returned"
-                                );
 
                                 let (side_tx, mut side_rx) = mpsc::unbounded_channel();
                                 let task_thread_id = outer_thread_id_from_metadata(
@@ -1183,8 +788,9 @@ where
                                     state.config.metadata.as_ref(),
                                 );
                                 let mut pending_results = collect_tool_result_futures_with_timeout(
+                                    &hidden_outputs,
                                     results,
-                                    &approved_dynamic,
+                                    &approved,
                                     &tool_names,
                                     &data_dir,
                                     overflow_bytes,
@@ -1202,24 +808,16 @@ where
                                 while !pending_results.is_empty() {
                                     tokio::select! {
                                         Some(side_event) = side_rx.recv() => {
-                                            let denied = is_denied_approval_event(&side_event);
                                             yield side_event;
-                                            if denied {
-                                                tracing::info!(
-                                                    thread_id = %state.thread_id.0,
-                                                    run_id = %state.run_id.0,
-                                                    tool_kind = "dynamic",
-                                                    "tool_approval.denied_side_event_abort"
-                                                );
-                                                yield CatEvent::Done;
-                                                return;
-                                            }
                                         }
                                         Some(outcome) = pending_results.next() => {
                                             let (call_id, mut collected, timed_out_task_id) = match outcome {
                                                 ForegroundToolOutcome::Completed { call_id, collected } => (call_id, collected, None),
                                                 ForegroundToolOutcome::TimedOut { call_id, task_id } => {
-                                                    let tc = approved_dynamic.iter().find(|t| t.id == call_id).unwrap();
+                                                    let Some(tc) = approved.iter().find(|t| t.id == call_id) else {
+                                                        // Internal bookkeeping mismatch; skip this outcome.
+                                                        continue;
+                                                    };
                                                     forward_background_side_events = options.async_agent;
                                                     let collected = if options.async_agent {
                                                         background_task_tool_result(&task_id, &tc.name)
@@ -1229,7 +827,10 @@ where
                                                     (call_id, collected, Some(task_id))
                                                 }
                                             };
-                                            let tc = approved_dynamic.iter().find(|t| t.id == call_id).unwrap();
+                                            let Some(tc) = approved.iter().find(|t| t.id == call_id) else {
+                                                // Internal bookkeeping mismatch; skip this outcome.
+                                                continue;
+                                            };
                                             let elapsed_ms = started_at
                                                 .get(&call_id)
                                                 .map(|instant| instant.elapsed().as_millis() as u64)
@@ -1260,7 +861,7 @@ where
                                             }
                                             let success = crate::tool_pretty::tool_success(&collected.preview) && !post_hook.blocked;
                                             log_tool_call_finished(
-                                                "dynamic",
+                                                kind,
                                                 &state.thread_id.0,
                                                 &state.run_id.0,
                                                 tc,
@@ -1272,12 +873,19 @@ where
                                             yield CatEvent::ToolCallResult {
                                                 id: call_id.clone(),
                                                 background_task_id: timed_out_task_id,
+                                                output_hidden: hidden_outputs.contains(&call_id),
                                                 name: tc.name.clone(),
                                                 args: tc.arguments.clone(),
                                                 result: collected.preview.clone(),
                                                 success,
                                                 elapsed_ms,
                                             };
+
+                                            if matches!(batch, Batch::Local) {
+                                                for side_ev in make_side_events(tc, &collected.preview) {
+                                                    yield side_ev;
+                                                }
+                                            }
                                             for side_ev in collected.side_events.clone() {
                                                 yield side_ev;
                                             }
@@ -1302,18 +910,18 @@ where
                                             tracing::info!(
                                                 thread_id = %state.thread_id.0,
                                                 run_id = %state.run_id.0,
-                                                tool_kind = "dynamic",
+                                                tool_kind = kind,
                                                 "tool_result_collection.cancelled"
                                             );
                                             push_completed_tool_contents(
-                                                &approved_dynamic,
+                                                &approved,
                                                 &mut completed_contents,
                                                 &mut all_outcomes,
                                             );
                                             state.user_state = tool_ctx.user_state();
                                             complete_interrupted_tool_results(
                                                 &mut state,
-                                                &approved_dynamic,
+                                                &approved,
                                                 &mut all_outcomes,
                                             );
                                             yield CatEvent::History(
@@ -1329,12 +937,7 @@ where
                                 // sub-session events are still queued. Deliver them before
                                 // dropping the receiver or handing it to the background.
                                 while let Ok(side_event) = side_rx.try_recv() {
-                                    let denied = is_denied_approval_event(&side_event);
                                     yield side_event;
-                                    if denied {
-                                        yield CatEvent::Done;
-                                        return;
-                                    }
                                 }
                                 if forward_background_side_events {
                                     spawn_background_side_event_forwarder(
@@ -1344,10 +947,14 @@ where
                                     );
                                 }
                                 push_completed_tool_contents(
-                                    &approved_dynamic,
+                                    &approved,
                                     &mut completed_contents,
                                     &mut all_outcomes,
                                 );
+                                if matches!(batch, Batch::Local) {
+                                    state.user_state = tool_ctx.user_state();
+                                    yield CatEvent::StateUpdate(state.user_state.clone());
+                                }
                             }
 
                             if !unavailable.is_empty() {
@@ -1372,6 +979,7 @@ where
                                         tc,
                                     );
                                     yield CatEvent::ToolCall {
+                                        output_hidden: false,
                                         id: tc.id.clone(),
                                         name: tc.name.clone(),
                                         args: tc.arguments.clone(),
@@ -1379,6 +987,7 @@ where
                                     yield CatEvent::ToolCallResult {
                                         id: tc.id.clone(),
                                         background_task_id: None,
+                                        output_hidden: false,
                                         name: tc.name.clone(),
                                         args: tc.arguments.clone(),
                                         result: result.clone(),
@@ -1436,6 +1045,15 @@ where
                             break;
                         }
                         CoreDriveEvent::Checkpoint { state } => {
+                            // Journal the completed model step before waiting on any tools.
+                            if let Some(provider_state) = state.messages.last()
+                                .filter(|m| m.tool_calls.is_some())
+                                .and_then(|m| m.metadata.as_ref())
+                                .and_then(|v| v.get("provider_state"))
+                            {
+                                yield CatEvent::AssistantProviderState(provider_state.clone());
+                            }
+
                             if let Some(steer) = options.steer.as_ref() {
                                 if let Some(batch) = steer.drain_batch() {
                                     let notification = crate::SteerInjectedEvent::from_batch(&batch, state.thread_id.0.clone());
@@ -1875,6 +1493,30 @@ fn runtime_tools_contains(
 // The meter moves with the cancellation token into the one tracked collector.
 type ToolExecutions = HashMap<String, (CancellationToken, crate::usage::ToolMeter)>;
 
+fn tool_registry_for<'a>(
+    registry: &'a DefaultToolRegistry,
+    model_tools: Option<&'a DefaultToolRegistry>,
+    name: &str,
+) -> &'a DefaultToolRegistry {
+    model_tools.filter(|tools| tools.contains(name)).unwrap_or(registry)
+}
+
+async fn resume_external_tool(
+    registry: &DefaultToolRegistry, call: &ParsedToolCall, ctx: &ToolContext,
+    step: &bot_runtime_core::providers::ExternalStep,
+) -> Result<BoxedToolResult, AgentError> {
+    let cancellation = ctx.runtime().cancellation();
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => Err(AgentError::tool(&call.name, "external tool cancelled")),
+        result = async {
+            let resume = HashMap::from([(call.id.clone(), step.wait().await?)]);
+            registry.execute_parallel(std::slice::from_ref(call), &resume, ctx).await
+                .pop().ok_or_else(||AgentError::ToolNotFound(call.name.clone()))?.1
+        } => result,
+    }
+}
+
 async fn execute_runtime_tools<'a>(
     local_tools: &'a DefaultToolRegistry,
     model_tools: Option<&'a DefaultToolRegistry>,
@@ -1893,11 +1535,7 @@ async fn execute_runtime_tools<'a>(
     }
 
     let futures = calls.iter().map(|call| {
-        let registry = if model_tools.contains(&call.name) {
-            model_tools
-        } else {
-            local_tools
-        };
+        let registry = tool_registry_for(local_tools, Some(model_tools), &call.name);
         async move {
             let (mut results, mut cancellations) = execute_tools_with_task_cancellation(
                 registry,
@@ -2033,12 +1671,18 @@ async fn permission_hook_decision(
     }
 }
 
-fn denied_tool_result(request: &ToolApprovalRequest) -> (CatEvent, ToolCallOutcome) {
-    let error = request.review.as_ref().map(ToolRiskReview::refusal)
+fn denied_tool_result(
+    request: &ToolApprovalRequest,
+    denial_message: Option<&str>,
+) -> (CatEvent, ToolCallOutcome) {
+    // A human can reject even when the reviewer advised allowing the call.
+    let error = denial_message.map(str::to_owned)
+        .or_else(|| request.review.as_ref().map(ToolRiskReview::refusal))
         .unwrap_or_else(|| "审批拒绝，未能确认授权，操作未执行。".into());
     let event = CatEvent::ToolCallResult {
         id: request.tool_call_id.clone(),
         background_task_id: None,
+        output_hidden: false,
         name: request.tool_name.clone(),
         args: serde_json::from_str(&request.args_summary).unwrap_or_default(),
         result: error.clone(),
@@ -2133,8 +1777,11 @@ pub(crate) async fn prepare_approval_request_for_tool(
         return Some(request);
     }
 
-    // Enforce sensitive targets and host permissions before skipping routine
-    // tools. Neither approval mode needs a request, a preview or a grant for them.
+    let session = outer_thread_id_from_metadata(session_id, metadata);
+    if approval_manager.session_policy(&session).await == crate::approval::ApprovalSessionPolicy::AllowAll {
+        return None;
+    }
+    // Enforce sensitive targets and host permissions before skipping routine tools.
     let sensitive = context::sensitive_call(&tc.name, &tc.arguments);
     if approval_manager.contains_registered_secret(&tc.arguments)
         || (sensitive && context::contains_secret_value(&tc.arguments))
@@ -2145,7 +1792,6 @@ pub(crate) async fn prepare_approval_request_for_tool(
         return Some(request);
     }
     let declared = approval_manager.custom_tool_risk(&tc.name, &tc.arguments, metadata);
-    let warned = context::warnings(metadata).is_some();
     let mut edit_summary = None;
     let assessment = if declared != Some(ToolRiskLevel::Risky)
         && matches!(tc.name.as_str(), "fs_write" | "fs_create" | "apply_patch")
@@ -2155,7 +1801,10 @@ pub(crate) async fn prepare_approval_request_for_tool(
             request.review = Some(context::unverified_edit());
             return Some(request);
         };
-        if !sensitive && !warned && !context::deletion_like_edit(&summary) {
+        if !sensitive
+            && !context::deletion_like_edit(&summary)
+            && !context::warning_applies(metadata, &tc.name, &summary)
+        {
             return None;
         }
         edit_summary = Some(summary);
@@ -2170,9 +1819,10 @@ pub(crate) async fn prepare_approval_request_for_tool(
             None => classify_tool_risk_assessment(&tc.name, &tc.arguments),
         };
         if matches!(assessment, ToolRiskAssessment::Known(ToolRiskLevel::Safe)) {
-            let check_search = matches!(tc.name.as_str(), "rg" | "search")
-                && context::credential_query(&tc.arguments.to_string());
-            if !sensitive && !warned && !check_search {
+            if !sensitive
+                && !context::search_needs_review(&tc.name, &tc.arguments)
+                && !context::warning_applies(metadata, &tc.name, &tc.arguments)
+            {
                 return None;
             }
             ToolRiskAssessment::NeedsModelReview {
@@ -2327,18 +1977,6 @@ impl CollectedToolResult {
         next.context_operation = self.context_operation;
         next
     }
-
-    fn completion_output_lines(&self, max_lines: usize) -> Vec<String> {
-        self.preview
-            .lines()
-            .rev()
-            .take(max_lines)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .map(str::to_string)
-            .collect()
-    }
 }
 
 enum ForegroundToolOutcome {
@@ -2366,7 +2004,7 @@ fn manual_task_tool_result(task_id: &str, tool_name: &str) -> CollectedToolResul
     CollectedToolResult::text(format!(
         "Tool `{tool_name}` is still running in the background.\n\
          task_id: {task_id}\n\
-         Use `tool_tasks` with action=get to inspect status/recent output, or action=cancel to cancel it."
+         Use `tool_tasks` with action=get and optional limit for the latest N lines, or action=cancel to cancel it."
     ))
 }
 
@@ -2458,6 +2096,7 @@ async fn collect_tool_results_parallel(
 }
 
 fn collect_tool_result_futures_with_timeout(
+    hidden_outputs: &HashSet<String>,
     results: Vec<(String, Result<BoxedToolResult, AgentError>)>,
     calls: &[ParsedToolCall],
     tool_names: &HashMap<String, String>,
@@ -2483,6 +2122,7 @@ fn collect_tool_result_futures_with_timeout(
             let data_dir = data_dir.clone();
             let side_event_tx = side_event_tx.clone();
             let tool_name = tool_names.get(&call_id).cloned().unwrap_or_default();
+            let output_hidden = hidden_outputs.contains(&call_id);
             let args = call_args
                 .get(&call_id)
                 .cloned()
@@ -2499,7 +2139,7 @@ fn collect_tool_result_futures_with_timeout(
                 let collect_call_id = call_id.clone();
                 let collect_tool_name = tool_name.clone();
                 let task_id = tool_tasks
-                    .start_with_app_id(
+                    .start_with_visibility(
                         thread_id,
                         run_id,
                         call_id.clone(),
@@ -2507,6 +2147,7 @@ fn collect_tool_result_futures_with_timeout(
                         args,
                         cancel,
                         app_id,
+                        output_hidden,
                     )
                     .await
                     .unwrap_or_else(|_| uuid::Uuid::new_v4().to_string());
@@ -2618,7 +2259,10 @@ fn spawn_tracked_tool_result(
         let (call_id, collected) = future.await;
         let success = crate::tool_pretty::tool_success(&collected.preview);
         let elapsed_ms = started.elapsed().as_millis() as u64;
-        let completed_output = collected.completion_output_lines(20);
+        let completed_output = crate::tool_tasks::output_tail(
+            &collected.preview,
+            crate::tool_tasks::PREVIEW_LINES,
+        );
         // Live deltas are useful while the task is running, but once it has
         // completed the overflow-normalized final result is authoritative.
         // Replacing rather than appending also prevents completion
@@ -3302,6 +2946,7 @@ mod tests {
 
     fn test_steer_batch(text: &str) -> CoreSteerBatch {
         CoreSteerBatch {
+            user_input: None,
             ids: vec!["steer-1".to_string()],
             content: Content::text(text),
             preview: text.to_string(),
@@ -4476,6 +4121,7 @@ mod tests {
                     (CancellationToken::new(), usage::ToolMeter::start("lazy_wait"))
                 }).await;
                 let mut pending = collect_tool_result_futures_with_timeout(
+                    &std::collections::HashSet::from(["slow-call".to_string()]),
                     vec![(
                         "slow-call".to_string(),
                         delayed_boxed_result("slow", Duration::from_millis(50)),
@@ -4509,6 +4155,7 @@ mod tests {
                 assert_eq!(completed.tool_name, "lazy_wait");
                 assert_eq!(completed.status.as_str(), "completed");
                 assert_eq!(completed.app_id.as_deref(), Some("embedded-host"));
+                assert!(completed.output_hidden);
                 assert_eq!(completed.recent_output, vec!["slow".to_string()]);
                 assert!(!tool_tasks.is_thread_running("thread-1").await);
                 assert!(matches!(records.try_recv().unwrap().activity, Some(Activity::Round { .. })));
@@ -4540,6 +4187,7 @@ mod tests {
                     yield ToolOutput::Delta("y".repeat(32));
                 });
                 let mut pending = collect_tool_result_futures_with_timeout(
+                    &std::collections::HashSet::new(),
                     vec![("slow-call".to_string(), Ok(ToolResult::Output(output)))],
                     &calls,
                     &HashMap::from([("slow-call".to_string(), "streaming_tool".to_string())]),
@@ -4587,17 +4235,19 @@ mod tests {
                 let root = test_root();
                 std::fs::create_dir_all(&root).unwrap();
                 let marker = root.join("should-not-exist");
+                let manager = test_tool_tasks();
                 let sandbox: Arc<dyn crate::sandbox::Sandbox> =
                     Arc::new(crate::sandbox::NoSandbox::new(root.clone()));
                 let redactor =
                     Arc::new(std::sync::RwLock::new(crate::tools::SecretRedactor::empty()));
                 let mut tools = DefaultToolRegistry::new();
                 tools.register(crate::tools::WorkspaceBashTool::new(sandbox, redactor));
+                tools.register(crate::tool_tasks::ToolTasksTool::new(Arc::clone(&manager)));
                 let call = ParsedToolCall {
                     id: "bash-call".to_string(),
                     name: "bash".to_string(),
                     arguments: serde_json::json!({
-                        "command": "printf 'FIRST\\n'; sleep 0.4; printf done > should-not-exist"
+                        "command": "seq 1 60; sleep 0.4; printf done > should-not-exist"
                     }),
                 };
                 let calls = vec![call];
@@ -4609,8 +4259,8 @@ mod tests {
                 let (results, cancellations) =
                     execute_tools_with_task_cancellation(&tools, &calls, &HashMap::new(), &ctx)
                         .await;
-                let manager = test_tool_tasks();
                 let mut pending = collect_tool_result_futures_with_timeout(
+                    &std::collections::HashSet::new(),
                     results,
                     &calls,
                     &HashMap::from([("bash-call".to_string(), "bash".to_string())]),
@@ -4640,7 +4290,7 @@ mod tests {
                         if record
                             .recent_output
                             .iter()
-                            .any(|line| line.contains("FIRST"))
+                            .any(|line| line == "60")
                         {
                             break;
                         }
@@ -4649,6 +4299,19 @@ mod tests {
                 })
                 .await
                 .expect("running bash output should be observable");
+
+                let get = ParsedToolCall {
+                    id: "get-bash-tail".to_string(),
+                    name: "tool_tasks".to_string(),
+                    arguments: serde_json::json!({"action": "get", "task_id": task_id, "limit": 50}),
+                };
+                let (mut results, _) = execute_tools_with_task_cancellation(
+                    &tools, &[get], &HashMap::new(), &ctx,
+                ).await;
+                let reply = collect_result(results.pop().unwrap().1, None, None, "tool_tasks", None).await;
+                let task: serde_json::Value = serde_json::from_str(&reply.preview).unwrap();
+                let expected: Vec<_> = (11..=60).map(|n| n.to_string()).collect();
+                assert_eq!(task["recent_output"], serde_json::json!(expected));
 
                 let cancelled = manager.cancel(&task_id).await.unwrap();
                 assert_eq!(cancelled.status, crate::tool_tasks::TOOL_TASK_CANCELLED);
@@ -4703,6 +4366,7 @@ mod tests {
                     execute_tools_with_task_cancellation(&tools, &calls, &HashMap::new(), &ctx)
                         .await;
                 let mut pending = collect_tool_result_futures_with_timeout(
+                    &std::collections::HashSet::new(),
                     results,
                     &calls,
                     &HashMap::from([("pty-bash-call".to_string(), "bash".to_string())]),
@@ -4821,6 +4485,7 @@ mod tests {
                 }];
 
                 let mut pending = collect_tool_result_futures_with_timeout(
+                    &std::collections::HashSet::new(),
                     vec![(
                         "slow-call".to_string(),
                         delayed_boxed_result("slow", Duration::from_millis(30)),
@@ -4876,6 +4541,7 @@ mod tests {
                 }];
 
                 let mut pending = collect_tool_result_futures_with_timeout(
+                    &std::collections::HashSet::new(),
                     vec![(
                         "fast-call".to_string(),
                         delayed_boxed_result("fast", Duration::from_millis(5)),
@@ -4980,6 +4646,7 @@ mod tests {
                         .send(crate::user_question_updated_marker(&question))
                         .unwrap();
                     let mut pending = collect_tool_result_futures_with_timeout(
+                        &std::collections::HashSet::new(),
                         vec![("parent-call".into(), Ok(ToolResult::Output(output)))],
                         &calls,
                         &names,
@@ -5078,6 +4745,7 @@ mod tests {
             let run = remi_agentloop::prelude::RunId("child-run".into());
             output_tx.send(crate::tool_approval_requested_marker(&thread, &run, &request)).unwrap();
             let mut pending = collect_tool_result_futures_with_timeout(
+                &std::collections::HashSet::new(),
                 vec![("parent-call".into(), Ok(ToolResult::Output(output)))], &calls, &names,
                 &root, 8_192, None, Arc::clone(&tool_tasks), "thread-1".into(), "run-1".into(),
                 None, HashMap::new(), Duration::from_millis(20), false,
@@ -5125,6 +4793,7 @@ mod tests {
                 });
 
                 let mut pending = collect_tool_result_futures_with_timeout(
+                    &std::collections::HashSet::new(),
                     vec![("sub-call".to_string(), Ok(ToolResult::Output(output)))],
                     &calls,
                     &tool_names,
@@ -5212,6 +4881,7 @@ mod tests {
                 });
 
                 let mut pending = collect_tool_result_futures_with_timeout(
+                    &std::collections::HashSet::new(),
                     vec![("sub-call".to_string(), Ok(ToolResult::Output(output)))],
                     &calls,
                     &tool_names,
@@ -5602,7 +5272,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn approval_denial_aborts_without_tool_result_or_resume() {
+    async fn approval_denial_reports_tool_error_and_resumes() {
         let mut local_tools = DefaultToolRegistry::new();
         local_tools.register(RiskySendTool);
         let agent = CatAgent {
@@ -5657,10 +5327,14 @@ mod tests {
         assert!(!events
             .iter()
             .any(|event| matches!(event, CatEvent::ToolCall { id, .. } if id == "send-call")));
-        assert!(!events.iter().any(
-            |event| matches!(event, CatEvent::ToolCallResult { id, .. } if id == "send-call")
-        ));
-        assert!(!events.iter().any(
+        assert!(events.iter().any(|event| matches!(event,
+            CatEvent::ToolCallResult { id, success: false, result, .. }
+                if id == "send-call" && result == crate::approval::USER_TOOL_DENIAL
+        )));
+        assert!(!events.iter().any(|event| matches!(event,
+            CatEvent::UserInterrupted { .. } | CatEvent::Cancelled
+        )));
+        assert!(events.iter().any(
             |event| matches!(event, CatEvent::Text(text) if text.contains("resumed after denial"))
         ));
         assert!(events.iter().any(|event| matches!(event, CatEvent::Done)));
@@ -5716,6 +5390,11 @@ mod tests {
                 CatEvent::ToolApprovalResolved { decision: actual, .. } if *actual == decision)));
             let ran_tool = remaining.iter().any(|event| matches!(event, CatEvent::ToolCall { .. }));
             assert_eq!(ran_tool, decision == ToolApprovalDecision::AllowOnce);
+            assert!(remaining.iter().any(|event| matches!(event, CatEvent::Text(_))));
+            assert!(remaining.iter().any(|event| matches!(event,
+                CatEvent::ToolCallResult { success, .. }
+                    if *success == (decision == ToolApprovalDecision::AllowOnce)
+            )));
         }
         }).await;
     }

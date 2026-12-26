@@ -1,0 +1,35 @@
+# Vendored from another-s347/remi-agentloop@eb2f30f. Local changes: message metadata and trace isolation.
+[package]
+name = "remi-agentloop-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Core framework for the remi agent loop — types, traits, state machine, and orchestrator"
+
+[features]
+default = ["native"]
+native = ["tokio/full"]
+tracing-sentry = ["dep:sentry"]
+
+[dependencies]
+remi-agentloop-macros = { git = "https://github.com/another-s347/remi-agentloop.git", rev = "eb2f30f5ff07845ee9e44427f32e8b8cec582ffa" }
+
+futures = "0.3"
+futures-timer = "3"
+async-stream = "0.3"
+pin-project-lite = "0.2"
+tokio = { version = "1", features = ["full"], optional = true }
+tokio-stream = "0.1"
+tokio-util = { version = "0.7" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemars = { version = "1", features = ["derive"] }
+thiserror = "1"
+uuid = { version = "1", features = ["v4", "v5"] }
+chrono = { version = "0.4", features = ["serde", "wasmbind"] }
+web-time = "1"
+base64 = "0.22"
+
+# Optional: Sentry Agent Tracing
+sentry = { version = "0.47", default-features = false, optional = true }

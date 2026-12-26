@@ -1491,6 +1491,7 @@ pub(super) fn approval_options(
         let (label, key) = match decision {
             ToolApprovalDecision::Deny => ("Deny", "n/esc"),
             ToolApprovalDecision::AllowOnce => ("Allow once", "y"),
+            ToolApprovalDecision::AlwaysAllowSameCommand => ("Allow once", "y"),
             ToolApprovalDecision::AllowSimilarSession => ("Allow similar commands in this session", "s"),
         };
         ApprovalOption { label, key, decision }

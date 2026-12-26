@@ -59,6 +59,7 @@ pub use approval::{
 };
 pub use bot_runtime_core::{AgentError, Content, ContentPart, Message, ToolOutput, ToolResult};
 pub use bot_runtime_core::{DynamicTool, DynamicToolRisk};
+pub use bot_runtime_core::providers;
 pub use chatgpt::{
     model_auth_key_from_env, model_auth_key_from_values, resolve_model_credential, ModelCredential,
 };
@@ -69,7 +70,7 @@ pub use decision_model::{
 pub use events::{
     CatEvent, ContextCompactionEvent, ContextCompactionSource, ContextCompactionStatus,
     ModelInputSegment, ModelInputSegmentCategory, ModelInputSnapshot, ModelInputTotals, SkillEvent,
-    SteerInjectedEvent, SteerQueuedEvent, TodoEvent,
+    SteerControl, SteerInjectedEvent, SteerQueuedEvent, TodoEvent,
 };
 pub use goal::{GoalMaxRounds, GoalState, GoalStatus, SupervisorDecision};
 pub use hooks::{

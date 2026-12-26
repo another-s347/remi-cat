@@ -3,34 +3,47 @@ use super::*;
 use serde_json::json;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum ModelDecision {
     Allow,
+    AllowRedacted,
+    Ask,
     Deny,
+}
+
+impl ModelDecision {
+    pub(super) fn allows(self) -> bool {
+        matches!(self, Self::Allow | Self::AllowRedacted)
+    }
 }
 
 impl ToolRiskReview {
     pub(super) fn check_authorization(&mut self, metadata: Option<&Value>) {
-        if self.risk == ToolRiskLevel::Safe || self.decision != Some(ModelDecision::Allow) {
+        if self.risk == ToolRiskLevel::Safe || !self.decision.is_some_and(ModelDecision::allows) {
             return;
         }
         let task = context::transcript(metadata)
             .and_then(|v| v["user_task"].as_str())
             .unwrap_or("")
             .trim();
-        if task.is_empty() || task.contains("[已隐藏敏感内容]") || task.contains("[已省略]")
-        {
-            self.decision = Some(ModelDecision::Deny);
-            self.reason = "无法核实完整的用户任务及授权范围。".into();
+        if task.is_empty() || task == "[已隐藏敏感内容]" {
+            self.decision = Some(ModelDecision::Ask);
+            self.requires_human_approval = true;
+            self.reason = "缺少可核实的用户任务或授权信息。".into();
         } else if self.requires_human_approval || !self.concerns.is_empty() {
-            self.decision = Some(ModelDecision::Deny);
+            self.decision = Some(ModelDecision::Ask);
+            self.requires_human_approval = true;
         }
     }
 
     pub(super) fn permits_risk(&self) -> bool {
-        self.decision == Some(ModelDecision::Allow)
+        self.decision.is_some_and(ModelDecision::allows)
             && !self.requires_human_approval
             && self.concerns.is_empty()
+    }
+
+    pub(super) fn needs_user(&self) -> bool {
+        self.decision != Some(ModelDecision::Deny) && !self.permits_risk()
     }
 
     fn explanation(&self) -> String {
@@ -47,6 +60,9 @@ impl ToolRiskReview {
     }
 
     pub(super) fn advice(&self) -> String {
+        if self.needs_user() {
+            return format!("请你决定。{}", self.explanation());
+        }
         let advice = if self.permits_risk() {
             "建议同意"
         } else {
@@ -56,6 +72,11 @@ impl ToolRiskReview {
     }
 
     pub(crate) fn refusal(&self) -> String {
+        if self.decision.is_none() {
+            // Review service failures and timeouts never produced a verdict.
+            // Keep the "需人工确认" signal instead of framing this as a denial.
+            return format!("审批未完成，操作未执行。{}", self.reason.trim());
+        }
         format!("审批拒绝，操作未执行。{}", self.explanation())
     }
 }
@@ -92,6 +113,29 @@ pub(crate) async fn scope_review<T>(
         .await
 }
 
+/// Capture while constructing a host tool. Its output stream can be
+/// consumed on a background task after the review scope has ended.
+pub fn current_tool_output_redactor() -> impl Fn(String) -> String + Send + Sync + 'static {
+    let redactor = CURRENT
+        .try_with(|scope| scope.manager.shell.redactor.clone())
+        .ok()
+        .flatten();
+    move |text| match &redactor {
+        Some(shared) => shared
+            .read()
+            .map(|guard| guard.redact(&text))
+            .unwrap_or_else(|_| "[redacted]".into()),
+        None => text,
+    }
+}
+
+pub(crate) fn current_review_history() -> Option<history::History> {
+    CURRENT
+        .try_with(|scope| scope.reviewer.as_ref().map(|r| r.history.clone()))
+        .ok()
+        .flatten()
+}
+
 pub(crate) fn current_review_metadata() -> Option<Value> {
     CURRENT
         .try_with(|scope| scope.metadata.clone())
@@ -110,6 +154,9 @@ pub async fn review_host_operation(payload: &Value) -> HostDecision {
         // Direct host/UI requests have no agent session. Preserve their prompt.
         return HostDecision::Ask(None);
     };
+    if scope.manager.session_policy(&scope.session).await == ApprovalSessionPolicy::AllowAll {
+        return HostDecision::Allow;
+    }
     let mut input = payload["input"].clone();
     if payload["credential"] == true {
         input = json!({"key":input["key"]});
@@ -160,7 +207,12 @@ pub async fn review_host_operation(payload: &Value) -> HostDecision {
     } else {
         review_failure("未配置审查模型。")
     };
-    if scope.manager.session_policy(&scope.session).await == ApprovalSessionPolicy::Strict {
+    let policy = scope.manager.session_policy(&scope.session).await;
+    if policy == ApprovalSessionPolicy::AllowAll {
+        HostDecision::Allow
+    } else if review.needs_user() {
+        HostDecision::Ask(Some((ModelDecision::Ask, review.advice())))
+    } else if policy == ApprovalSessionPolicy::Strict {
         HostDecision::Ask(Some((
             if review.permits_risk() {
                 ModelDecision::Allow
@@ -173,5 +225,24 @@ pub async fn review_host_operation(payload: &Value) -> HostDecision {
         HostDecision::Allow
     } else {
         HostDecision::Deny(review.refusal())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_failure_is_never_presented_as_an_approval_denial() {
+        let review = review_failure("审查服务返回 HTTP 400，需人工确认。");
+        assert!(review.needs_user());
+        let refusal = review.refusal();
+        assert!(refusal.starts_with("审批未完成，操作未执行。"), "{refusal}");
+        assert!(refusal.contains("需人工确认"), "{refusal}");
+        assert!(!refusal.starts_with("审批拒绝"), "{refusal}");
+
+        let mut denied = review_failure("审查服务返回 HTTP 400，需人工确认。");
+        denied.decision = Some(ModelDecision::Deny);
+        assert!(denied.refusal().starts_with("审批拒绝，操作未执行。"));
     }
 }

@@ -19,6 +19,7 @@ bin-dir = "{ name }/{ bin }{ binary-ext }"
 members = [
     ".",
     "vendor/remi-agentloop-model",
+    "vendor/remi-agentloop-core",
     "crates/im-feishu",
     "crates/output-protocol",
     "crates/user-store",
@@ -119,3 +120,4 @@ tower = { version = "0.5", features = ["util"] }
 
 [patch."https://github.com/another-s347/remi-agentloop.git"]
 remi-agentloop-model = { path = "vendor/remi-agentloop-model" }
+remi-agentloop-core = { path = "vendor/remi-agentloop-core" }

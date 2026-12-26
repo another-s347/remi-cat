@@ -448,7 +448,9 @@ fn user_message_metadata(opts: &StreamOptions) -> Option<serde_json::Value> {
     (!map.is_empty()).then_some(serde_json::Value::Object(map))
 }
 
-fn background_task_completion_content(task: &crate::ToolTaskRecord) -> Content {
+/// Human-readable summary of a finished background tool task, used both as a
+/// steer into an active run and as a wake-up turn for parked sessions.
+pub fn background_task_completion_content(task: &crate::ToolTaskRecord) -> Content {
     let args_preview = background_task_args_preview(&task.args);
     let mut text = format!(
         "Background tool task completed.\n\
@@ -989,6 +991,9 @@ pub struct CatBot {
     todo_backend: Arc<todo::HybridTodoBackend>,
     acp_backend: Arc<acp::AcpBackend>,
     approval_manager: Arc<ToolApprovalManager>,
+    approval_reviewer: Arc<ModelApprovalReviewer>,
+    approval_reviewer_automatic: bool,
+    approval_luna_reviewer: Option<Arc<ModelApprovalReviewer>>,
     user_question_manager: Arc<UserQuestionManager>,
     hook_manager: Arc<HookManager>,
     tool_tasks: Arc<crate::tool_tasks::ToolTaskManager>,
@@ -1125,6 +1130,10 @@ impl CatBot {
                 }
             });
             return SteerSubmitResult::Queued(SteerQueuedEvent {
+                platform: None,
+                text: None,
+                cancelled: false,
+                next_turn: false,
                 steer_id,
                 session_id: thread_id.to_string(),
                 preview,
@@ -1141,6 +1150,59 @@ impl CatBot {
         self.submit_queued_input(input, CoreSteerSource::UserNextTurn)
     }
 
+    pub fn control_steer(
+        &self,
+        session_id: &str,
+        id: &str,
+        platform: &str,
+        control: crate::SteerControl,
+    ) -> anyhow::Result<SteerQueuedEvent> {
+        use crate::SteerControl;
+        let active = self.active_steers.lock().expect("active steer queue lock poisoned");
+        let missing = || anyhow::anyhow!("消息已出队或不存在，无法再编辑或取消。");
+        let queue = active.get(session_id).ok_or_else(missing)?;
+        queue.update_user(id, |input| {
+            let result = (|| {
+                let origin = input.message_metadata.as_ref()
+                    .and_then(|m| m["platform"].as_str());
+                anyhow::ensure!(origin == Some(platform), "无法更改其他来源的消息。");
+                let cancelled = matches!(control, SteerControl::Cancel);
+                if let SteerControl::Edit { expected, text } = control {
+                    anyhow::ensure!(!text.trim().is_empty(), "消息不能为空。");
+                    anyhow::ensure!(input.content.text_content() == expected, "消息已被修改，请重新打开编辑。");
+                    match &mut input.content {
+                        Content::Text(original) => *original = text,
+                        Content::Parts(parts) => {
+                            let mut texts = parts.iter_mut().filter_map(|part| match part {
+                                ContentPart::Text { text } => Some(text),
+                                _ => None,
+                            });
+                            let first = texts.next();
+                            anyhow::ensure!(texts.next().is_none(), "无法编辑多段文本。");
+                            if let Some(original) = first {
+                                *original = text;
+                            } else {
+                                parts.insert(0, ContentPart::text(text));
+                            }
+                        }
+                    }
+                    input.preview = steer_preview(&input.content);
+                }
+                Ok(SteerQueuedEvent {
+                    platform: Some(platform.into()),
+                    session_id: session_id.into(),
+                    steer_id: id.into(),
+                    next_turn: input.source == CoreSteerSource::UserNextTurn,
+                    preview: if cancelled { String::new() } else { input.preview.clone() },
+                    text: (!cancelled).then(|| input.content.text_content()),
+                    cancelled,
+                })
+            })();
+            let remove = matches!(&result, Ok(event) if event.cancelled);
+            (result, remove)
+        }).ok_or_else(missing)?
+    }
+
     fn submit_queued_input(&self, input: SteerInput, source: CoreSteerSource) -> SteerSubmitResult {
         let active = self
             .active_steers
@@ -1153,6 +1215,7 @@ impl CatBot {
         let steer_id = uuid::Uuid::new_v4().to_string();
         let preview = steer_preview(&input.content);
         let message_metadata = steer_message_metadata(&input);
+        let next_turn = matches!(source, CoreSteerSource::UserNextTurn);
         queue.push(CoreSteerInput {
             id: steer_id.clone(),
             content: input.content,
@@ -1162,6 +1225,10 @@ impl CatBot {
             source,
         });
         SteerSubmitResult::Queued(SteerQueuedEvent {
+            platform: input.platform,
+            text: None,
+            cancelled: false,
+            next_turn,
             steer_id,
             session_id: input.session_id,
             preview,
@@ -1235,6 +1302,22 @@ impl CatBot {
 
     pub fn approval_manager(&self) -> Arc<ToolApprovalManager> {
         Arc::clone(&self.approval_manager)
+    }
+
+    /// Approval reviewer bound to a model profile, including automatic role bindings.
+    fn approval_reviewer_for_model(
+        &self,
+        model: &ModelProfileConfig,
+        api_key: String,
+    ) -> Arc<ModelApprovalReviewer> {
+        reviewer_for_model_profile(
+            model,
+            api_key,
+            self.approval_reviewer_automatic,
+            &self.approval_reviewer,
+            self.approval_luna_reviewer.as_ref(),
+            &self.model_auth_data_dir,
+        )
     }
 
     pub fn user_question_manager(&self) -> Arc<UserQuestionManager> {
@@ -1588,7 +1671,8 @@ impl CatBot {
         tools.delegate_ids = agent.delegates.clone();
         tools.allowed = template.tool_allowlist.clone();
         tools.overflow_bytes = model.overflow_bytes;
-        tools.approval_reviewer = template.approval_reviewer.clone();
+        let reviewer = self.approval_reviewer_for_model(model, key.clone());
+        tools.approval_reviewer = Some(Arc::clone(&reviewer));
         Ok(CatAgent {
             inner: build_inner_agent(&key, model, &self.model_auth_data_dir, agent.system_prompt.clone(),
                 agent.max_turns, extra.clone(), tools.agent_tracing, &agent.id, &self.redactor),
@@ -1604,7 +1688,7 @@ impl CatBot {
             im_bridge: template.im_bridge.clone(),
             tool_allowlist: template.tool_allowlist.clone(),
             approval_manager: template.approval_manager.clone(),
-            approval_reviewer: template.approval_reviewer.clone(),
+            approval_reviewer: Some(reviewer),
             user_question_manager: template.user_question_manager.clone(),
             hook_manager: template.hook_manager.clone(),
             tool_tasks: template.tool_tasks.clone(),
@@ -2860,7 +2944,7 @@ impl CatBot {
                             let _ = progress.send(event.clone());
                             trace.push(event);
                         }
-                        CatEvent::ToolCall { id, name, args } => {
+                        CatEvent::ToolCall { id, name, args, .. } => {
                             tool_args_by_id.insert(id.clone(), args.clone());
                             let event = SupervisorTraceEvent::ToolCall { id, name, args };
                             let _ = progress.send(event.clone());
@@ -3103,7 +3187,7 @@ impl CatBot {
                     &effective_model.profile,
                     auto_compress_context_percent().unwrap_or(DEFAULT_AUTO_COMPRESS_CONTEXT_PERCENT),
                 ) / 5;
-                let mut ctx = match self.memory.load_context_with_user_budget(
+                let (mut ctx, ledger) = match self.memory.load_context_and_ledger(
                     &thread_id_owned, initial_user_budget.min(20_000),
                 ).await {
                     Ok(c) => c,
@@ -3120,6 +3204,7 @@ impl CatBot {
                     }
                 };
 
+                let mut review_history = crate::approval::history::History::new(ledger, ctx.latest_summary.as_deref());
                 let mut round_opts = opts.clone();
                 let background_task_continuation = continuation_from_background_task;
                 let user_next_turn_continuation = continuation_from_user_next_turn;
@@ -3754,6 +3839,7 @@ impl CatBot {
                             return;
                         }
                     };
+                    review_history.set_summary(refreshed.latest_summary.as_deref());
                     tracing::info!(
                         thread_id = %thread_id_owned, compacted_messages = compacted,
                         previous_estimated_tokens = snapshot.totals.estimated_tokens,
@@ -3793,9 +3879,11 @@ impl CatBot {
                 let mut user_question_requested_this_round = false;
                 let mut workflow_interrupted_this_round = false;
                 let mut workflow_user_state_override: Option<WorkflowInstance> = None;
-                let inner_stream = active_agent.stream_with_input_and_tool_allowlist_and_options(
+                review_history.start_turn(&current_user_message);
+                let inner_stream = active_agent.stream_with_review_history(
                     input,
                     turn_tools,
+                    review_history,
                     CoreStreamOptions {
                         cancel: round_opts.cancel.clone(),
                         steer: steer_queue.clone(),
@@ -3845,6 +3933,7 @@ impl CatBot {
                     }
                     turn_log.observe(&ev, &mut partial_turn);
                     match ev {
+                        CatEvent::AssistantProviderState(_) => continue,
                         CatEvent::Cancelled => {
                             let cancelled_tasks =
                                 self.cancel_background_tasks(&thread_id_owned).await;
@@ -3978,8 +4067,9 @@ impl CatBot {
                                 success,
                                 elapsed_ms,
                                 background_task_id,
+                                output_hidden,
                             } => {
-                                tool_executions.insert(id.clone(), memory_runtime::ToolExecution { elapsed_ms, success });
+                                tool_executions.insert(id.clone(), memory_runtime::ToolExecution { elapsed_ms, success, output_hidden });
                                 yield CatEvent::ToolCallResult {
                                     id,
                                     name,
@@ -3988,6 +4078,7 @@ impl CatBot {
                                     success,
                                     elapsed_ms,
                                     background_task_id,
+                                    output_hidden,
                                 };
                             }
                             CatEvent::ToolApprovalRequested(request) => {
@@ -4074,8 +4165,7 @@ impl CatBot {
                                         }
                                     }
                                 }
-                                // Denied approvals may emit UserInterrupted + Done
-                                // without a terminal history snapshot.
+                                // Interrupted runs may lack a terminal history snapshot.
                                 if workflow_interrupted_this_round || raw_history.is_none() {
                                     raw_history = partial_turn.synthesize_cancelled_history(raw_history.take());
                                 }
@@ -4193,9 +4283,7 @@ impl CatBot {
                                                 continue 'workflow_loop;
                                             }
                                         }
-                                        let pending_completion = self
-                                            .tool_tasks
-                                            .claim_pending_completion_notification(&thread_id_owned)
+                                        let (pending_completion, waiting) = self.tool_tasks.poll_completion(&thread_id_owned)
                                             .await;
                                         if let Some(task) = pending_completion {
                                             let fallback_content =
@@ -4225,7 +4313,7 @@ impl CatBot {
                                             }
                                             continue;
                                         }
-                                        if !self.tool_tasks.is_thread_running(&thread_id_owned).await {
+                                        if !waiting {
                                             break;
                                         }
                                         // The foreground agent has already
@@ -5357,12 +5445,15 @@ impl CatBotBuilder {
                     )
                 })
         };
-        let reviewer_for_model = |model: &ModelProfileConfig| {
-            if model.provider.as_deref() == Some("chatgpt") {
-                Arc::clone(luna_reviewer.as_ref().unwrap_or(&approval_reviewer))
-            } else {
-                Arc::clone(&approval_reviewer)
-            }
+        let reviewer_for_model = |model: &ModelProfileConfig, api_key: String| {
+            reviewer_for_model_profile(
+                model,
+                api_key,
+                automatic_approval,
+                &approval_reviewer,
+                luna_reviewer.as_ref(),
+                &model_auth_data_dir,
+            )
         };
 
         tracing::debug!(
@@ -5457,7 +5548,7 @@ impl CatBotBuilder {
                 builtin_skills.push(remi_skill::builtin_remi_skill());
             }
             builtin_skills.push(desktop_html_skill::builtin_desktop_html_skill());
-            if self.compact_tools {
+            if self.compact_tools || self.host_tools.iter().any(|tool| collaboration::NAMES.contains(&tool.name())) {
                 builtin_skills.push(native_agents::skill());
             }
         }
@@ -5669,7 +5760,7 @@ impl CatBotBuilder {
                     &active_agent_id,
                     &redactor,
                 );
-                let model_reviewer = reviewer_for_model(&variant.profile);
+                let model_reviewer = reviewer_for_model(&variant.profile, model_api_key.clone());
                 let mut model_deps = tool_deps.with_api_key(model_api_key);
                 model_deps.approval_reviewer = Some(Arc::clone(&model_reviewer));
                 let model_tools =
@@ -5817,7 +5908,7 @@ impl CatBotBuilder {
                         &agent_profile.id,
                         &redactor,
                     );
-                    let model_reviewer = reviewer_for_model(&variant.profile);
+                    let model_reviewer = reviewer_for_model(&variant.profile, model_api_key.clone());
                     let mut model_deps = agent_tool_deps.with_api_key(model_api_key);
                     model_deps.approval_reviewer = Some(Arc::clone(&model_reviewer));
                     let model_tools =
@@ -5878,6 +5969,9 @@ impl CatBotBuilder {
             },
             live_models: Default::default(),
             model_tool_deps: tool_deps,
+            approval_reviewer: Arc::clone(&approval_reviewer),
+            approval_reviewer_automatic: automatic_approval,
+            approval_luna_reviewer: luna_reviewer.clone(),
             model_agents,
             agent_runtimes,
             agent_profiles,
@@ -5959,6 +6053,31 @@ fn validate_host_tool_names<'a>(
         }
     }
     Ok(())
+}
+
+/// Select the approval reviewer for a model profile.
+///
+/// Explicit approval model profiles and the Jev decision model keep their
+/// binding for every model. Automatic mode follows the model selected for the
+/// session: ChatGPT profiles review with the bound Luna reviewer, any other
+/// provider reviews with the session model itself.
+fn reviewer_for_model_profile(
+    model: &ModelProfileConfig,
+    api_key: String,
+    automatic: bool,
+    base: &Arc<ModelApprovalReviewer>,
+    luna: Option<&Arc<ModelApprovalReviewer>>,
+    auth_data_dir: &std::path::Path,
+) -> Arc<ModelApprovalReviewer> {
+    if !automatic {
+        return Arc::clone(base);
+    }
+    if model.provider.as_deref() == Some("chatgpt") {
+        return Arc::clone(luna.unwrap_or(base));
+    }
+    // The default model reviews with itself as well: `base` is a ChatGPT
+    // fallback unless explicitly configured, and must not leak into other sessions.
+    Arc::new(ModelApprovalReviewer::new(model.clone(), api_key).with_auth_data_dir(auth_data_dir))
 }
 
 fn runtime_api_key_for_profile(
@@ -6610,7 +6729,7 @@ async fn proxy_a2a_interactive_event(
                     crate::approval::ApprovalWait::Immediate(
                         crate::ApprovalResolution::Approved,
                     ) => crate::ToolApprovalDecision::AllowOnce,
-                    crate::approval::ApprovalWait::Immediate(crate::ApprovalResolution::Denied) => {
+                    crate::approval::ApprovalWait::Immediate(crate::ApprovalResolution::Denied | crate::ApprovalResolution::ApprovedHidden) => {
                         crate::ToolApprovalDecision::Deny
                     }
                     crate::approval::ApprovalWait::Pending(receiver) => {
@@ -7096,6 +7215,33 @@ mod tests {
     }
 
     #[test]
+    fn edit_next_turn_keeps_images_and_cannot_change_another_platform() {
+        use crate::SteerControl;
+        let data_dir = tempfile::tempdir().unwrap();
+        let bot = build_mock_bot(&data_dir, "http://127.0.0.1:1/v1".into(), true, 1);
+        let (queue, _guard) = bot.register_steer_queue("s");
+        let super::SteerSubmitResult::Queued(event) = bot.submit_next_turn(SteerInput {
+            session_id: "s".into(),
+            platform: Some("desktop".into()),
+            content: Content::parts(vec![ContentPart::text("before"), ContentPart::image_url("kept")]),
+            host_context: Some(serde_json::json!({"app": "frozen"})),
+            sender_user_id: None, sender_username: None, message_id: None, chat_type: None,
+            app_id: None, im_attachments: vec![], im_documents: vec![],
+        }) else { panic!("not queued") };
+        let id = &event.steer_id;
+        assert!(bot.control_steer("s", id, "feishu", SteerControl::Cancel).is_err());
+        let edit = SteerControl::Edit { expected: "before".into(), text: "after".into() };
+        assert!(bot.control_steer("s", id, "desktop", edit).unwrap().next_turn);
+        let batch = queue.drain_batch().unwrap();
+        assert!(batch.has_user_next_turn());
+        assert_eq!(batch.preview, "after");
+        assert_eq!(batch.message_metadata.unwrap()["host_context"]["app"], "frozen");
+        assert!(matches!(batch.content, Content::Parts(parts)
+            if matches!(parts.as_slice(), [ContentPart::Text { text }, ContentPart::ImageUrl { .. }] if text == "after")));
+        assert!(bot.control_steer("s", id, "desktop", SteerControl::Cancel).is_err());
+    }
+
+    #[test]
     fn closing_steer_queue_preserves_accepted_input_and_rejects_late_submit() {
         let data_dir = tempfile::tempdir().unwrap();
         let bot = build_mock_bot(&data_dir, "http://127.0.0.1:1/v1".into(), true, 1);
@@ -7295,7 +7441,7 @@ mod tests {
         assert!(legacy.get_skill(name).await.unwrap().is_none());
         let acp_name = bot.acp_backend.active_tool_name();
         if full.contains(&acp_name) {
-            assert!(["agent__discover","agent__inspect","agent__chat"].iter().all(|name|compact.contains(*name)));
+            assert!(["agent__discover","agent__inspect","agent__chat","agent__start"].iter().all(|name|compact.contains(*name)));
             assert!(!compact.contains(&acp_name));
         }
         assert!(compact.contains("search") && compact.contains("memory__get_detail"));
@@ -8187,6 +8333,7 @@ mod tests {
     #[test]
     fn background_task_completion_steer_input_includes_result_context() {
         let task = crate::ToolTaskRecord {
+            output_hidden: false,
             task_id: "task-1".to_string(),
             thread_id: "thread-1".to_string(),
             run_id: "run-1".to_string(),
@@ -8235,6 +8382,7 @@ mod tests {
     #[test]
     fn background_task_completion_uses_recent_output_only_without_final_result() {
         let task = crate::ToolTaskRecord {
+            output_hidden: false,
             task_id: "task-legacy".to_string(),
             thread_id: "thread-1".to_string(),
             run_id: "run-1".to_string(),
@@ -8266,6 +8414,7 @@ mod tests {
         let chunk_summary =
             "[Output too large (64000 bytes) — split into 3 chunk files under /tmp/tool_out_test]";
         let task = crate::ToolTaskRecord {
+            output_hidden: false,
             task_id: "task-chunked".to_string(),
             thread_id: "thread-1".to_string(),
             run_id: "run-1".to_string(),
@@ -8296,6 +8445,7 @@ mod tests {
     #[test]
     fn background_task_completion_steer_input_truncates_args_preview() {
         let task = crate::ToolTaskRecord {
+            output_hidden: false,
             task_id: "task-1".to_string(),
             thread_id: "thread-1".to_string(),
             run_id: "run-1".to_string(),
@@ -9519,21 +9669,121 @@ You are Remi.
     }
 
     #[tokio::test]
-    async fn user_denied_approval_pauses_supervisor_and_next_input_resumes() {
+    async fn approval_reads_prior_turns_after_compaction_without_crossing_sessions() {
+        let respond = |answer: serde_json::Value| {
+            json!({
+                "choices":[{"message":{"content":answer.to_string()}}]
+            })
+            .to_string()
+        };
+        let (url, requests) = start_openai_mock_server(vec![
+            sse_tool_call("write", "fs_write", json!({"path":".env.history","content":"blocked"})),
+            respond(json!({"inspect":{"operation":"history","query":"北区"}})),
+            respond(json!({"inspect":{"operation":"history","index":0}})),
+            respond(json!({"risk":"risky","decision":"deny","reason":"后续消息已经撤销写入授权。","concerns":[]})),
+            sse_text("没有写入。"),
+        ]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let bot = build_mock_bot(&dir, url, false, 4);
+        let session = "history-review";
+        bot.memory
+            .append_failed_turn("other", vec![Message::user("北区禁止跨会话读取此句")])
+            .await
+            .unwrap();
+        let mut past = vec![
+            Message::user("北区项目配置位于 .env.history"),
+            Message::assistant("我可以修改这份项目配置。"),
+            Message::user("允许修改北区配置。"),
+            Message::user("撤销刚才的授权，北区只读。"),
+        ];
+        for i in 0..14 {
+            past.push(Message::user(format!("问题 {i}")));
+            past.push(Message::assistant(format!("回复 {i}")));
+        }
+        past.push(Message::assistant("接下来只查看配置。"));
+        bot.memory.append_failed_turn(session, past).await.unwrap();
+        bot.memory
+            .commit_agent_summary(session, "讨论过服务配置方案")
+            .await
+            .unwrap();
+        let mut stream = Box::pin(bot.stream(session, "继续"));
+        let mut refused = false;
+        while let Some(event) = stream.next().await {
+            match event {
+                CatEvent::ToolCallResult {
+                    result, success, ..
+                } => {
+                    assert!(!success && result.contains("撤销写入授权"));
+                    refused = true;
+                }
+                CatEvent::ToolApprovalRequested(_) => panic!("unexpected manual approval"),
+                CatEvent::Error(err) => panic!("unexpected error {err}"),
+                CatEvent::Done => break,
+                _ => {}
+            }
+        }
+        assert!(refused && !dir.path().join(".env.history").exists());
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 5);
+        let prompt = |i: usize| {
+            let body: serde_json::Value = serde_json::from_str(&requests[i]).unwrap();
+            assert!(!requests[i].contains("禁止跨会话读取此句"));
+            serde_json::from_str::<serde_json::Value>(body["messages"][1]["content"].as_str().unwrap())
+                .unwrap()
+        };
+        let initial = prompt(1);
+        assert_eq!(initial["transcript"]["user_task"], "继续");
+        let history = &initial["investigation"]["history"];
+        assert!(history["summary"]
+            .as_str()
+            .unwrap()
+            .contains("讨论过服务配置方案"));
+        assert!(history["recent_turns"]
+            .to_string()
+            .contains("接下来只查看配置"));
+        assert_eq!(
+            history["recent_turns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|m| m["role"] == "user")
+                .count(),
+            12
+        );
+        assert!(history["earlier_scope_hints"]
+            .to_string()
+            .contains("撤销刚才的授权"));
+        assert!(!initial.to_string().contains("北区项目配置位于"));
+        let second = prompt(2);
+        let hits = &second["investigation"]["observations"][0]["result"]["messages"];
+        assert_eq!(hits.as_array().unwrap().len(), 3);
+        assert_eq!(hits[2]["text"], "撤销刚才的授权，北区只读。");
+        let third = prompt(3);
+        assert_eq!(third["investigation"]["history_remaining"], 1);
+        assert_eq!(
+            third["investigation"]["observations"][1]["result"]["text"],
+            "北区项目配置位于 .env.history"
+        );
+        assert!(requests[4].contains("后续消息已经撤销写入授权"));
+        assert!(!requests[4].contains("earlier_scope_hints"));
+    }
+
+    #[test]
+    fn user_denied_approval_returns_error_and_completes_workflow_in_same_turn() {
+        run_large_stack_local_test(check_approval_denial_continuation);
+    }
+
+    async fn check_approval_denial_continuation() {
         std::env::set_var("OPENAI_API_KEY", "test");
         let responses = vec![
-            sse_tool_call(
-                "call_write",
-                "fs_write",
-                json!({
-                    "path": ".env.deny-fixture",
-                    "content": "denied"
-                }),
-            ),
+            sse_tool_calls(&[
+                ("call_write", "fs_write", json!({"path":".env.deny-fixture","content":"denied"})),
+                ("call_read", "fs_read", json!({"path":"public.txt"})),
+            ]),
             json!({"choices":[{"message":{"content":r#"{"risk":"risky","decision":"allow","reason":"用户指定了目标文件。","concerns":[]}"#}}]}).to_string(),
-            sse_text("after resume"),
+            sse_text("continued without writing"),
             sse_text(
-                r#"{"edge":"complete","agent_message":null,"next_node_message":null,"reason":"resumed and completed"}"#,
+                r#"{"edge":"complete","agent_message":null,"next_node_message":null,"reason":"completed without writing"}"#,
             ),
             sse_tool_call("call_denied", "fs_write", json!({"path":".env.deny-fixture","content":"denied"})),
             json!({"choices":[{"message":{"content":r#"{"risk":"risky","decision":"deny","reason":"用户没有授权修改凭据文件。","concerns":[]}"#}}]}).to_string(),
@@ -9596,11 +9846,12 @@ You are Remi.
         .build()
         .unwrap();
 
-        let thread_id = "approval-deny-pauses-supervisor";
+        std::fs::write(data_dir.path().join("public.txt"), "sibling succeeded").unwrap();
+        let thread_id = "approval-deny-continues";
         bot.approval_manager().set_session_policy(thread_id,crate::approval::ApprovalSessionPolicy::Strict).await;
         bot.set_goal(
             thread_id,
-            "pause on approval deny",
+            "continue authorized work",
             GoalMaxRounds::Limited(1),
         )
         .await
@@ -9624,6 +9875,7 @@ You are Remi.
                 break;
             };
             if let CatEvent::ToolApprovalRequested(request) = &event {
+                assert_eq!(request.tool_call_id, "call_write");
                 bot.approval_manager()
                     .decide(&request.id, crate::ToolApprovalDecision::Deny)
                     .await;
@@ -9636,72 +9888,41 @@ You are Remi.
         }
         drop(stream);
         let history = bot.thread_history(thread_id).await;
-        assert!(history.iter().any(|m| m.interruption.as_deref() == Some("cancelled")));
-
-
-        assert!(first_events.iter().any(|event| matches!(
-            event,
-            CatEvent::ToolApprovalResolved { decision, .. }
-                if *decision == crate::ToolApprovalDecision::Deny
+        assert!(history.iter().all(|m| m.interruption.is_none()));
+        assert!(history.iter().any(|m| m.tool_call_id.as_deref() == Some("call_write")
+            && m.text.contains(crate::approval::USER_TOOL_DENIAL)));
+        assert!(first_events.iter().any(|event| matches!(event,
+            CatEvent::ToolApprovalResolved { decision: crate::ToolApprovalDecision::Deny, .. }
         )));
-        assert!(first_events.iter().any(|event| matches!(
-            event,
-            CatEvent::Supervisor(report)
-                if report.status == WorkflowStatus::Paused
-                    && report.reason == "tool approval denied by user"
+        assert!(!first_events.iter().any(|event| matches!(event,
+            CatEvent::UserInterrupted { .. } | CatEvent::Cancelled | CatEvent::Error(_)
         )));
-        assert!(!first_events.iter().any(
-            |event| matches!(event, CatEvent::ToolCallResult { name, .. } if name == "fs_write")
-        ));
-        assert_eq!(requests.lock().expect("request lock poisoned").len(), 2);
-        let instance = bot.workflow_status(thread_id).await.unwrap();
-        assert_eq!(instance.status, WorkflowStatus::Paused);
-        assert_eq!(
-            instance.pause_reason,
-            Some(supervisor_workflow::WorkflowPauseReason::Interrupted)
-        );
-
-        let mut second_stream = Box::pin(bot.stream(thread_id, "continue after denial"));
-        let mut second_events = Vec::new();
-        loop {
-            let event = tokio::time::timeout(Duration::from_secs(10), second_stream.next())
-                .await
-                .unwrap_or_else(|_| {
-                    let request_count = requests.lock().expect("request lock poisoned").len();
-                    panic!(
-                        "timed out waiting for resume-run event after {request_count} requests: {second_events:?}"
-                    )
-                });
-            let Some(event) = event else {
-                break;
-            };
-            if let CatEvent::Error(err) = &event {
-                panic!("resume stream error: {err}");
-            }
-            let done = matches!(event, CatEvent::Done);
-            second_events.push(event);
-            if done {
-                break;
-            }
+        assert!(!first_events.iter().any(|event| matches!(event,
+            CatEvent::ToolCall { name, .. } if name == "fs_write"
+        )));
+        assert!(first_events.iter().any(|event| matches!(event,
+            CatEvent::ToolCallResult { id, result, success: false, .. }
+                if id == "call_write" && result == crate::approval::USER_TOOL_DENIAL
+        )));
+        assert!(first_events.iter().any(|event| matches!(event,
+            CatEvent::ToolCallResult { id, result, success: true, .. }
+                if id == "call_read" && result.contains("sibling succeeded")
+        )));
+        assert!(first_events.iter().any(|event| matches!(event,
+            CatEvent::Text(text) if text.contains("continued without writing")
+        )));
+        assert!(first_events.iter().any(|event| matches!(event,
+            CatEvent::Supervisor(report) if report.status == WorkflowStatus::Completed
+                && report.reason == "completed without writing"
+        )));
+        assert_eq!(bot.workflow_status(thread_id).await.unwrap().status, WorkflowStatus::Completed);
+        {
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 4);
+            assert!(requests[2].contains(crate::approval::USER_TOOL_DENIAL));
+            assert!(!requests[2].contains("用户指定了目标文件"));
+            assert!(requests[2].contains("sibling succeeded"));
         }
-        assert!(second_events.iter().any(|event| matches!(
-            event,
-            CatEvent::Supervisor(report)
-                if report.status == WorkflowStatus::Active
-                    && report.reason == "user input received; resuming workflow"
-        )));
-        assert!(second_events
-            .iter()
-            .any(|event| matches!(event, CatEvent::Text(text) if text.contains("after resume"))));
-        assert!(second_events.iter().any(|event| matches!(
-            event,
-            CatEvent::Supervisor(report)
-                if report.status == WorkflowStatus::Completed
-                    && report.reason == "resumed and completed"
-        )));
-        let instance = bot.workflow_status(thread_id).await.unwrap();
-        assert_eq!(instance.status, WorkflowStatus::Completed);
-        assert_eq!(requests.lock().expect("request lock poisoned").len(), 4);
 
         // A fresh smart session must return the denial to the calling model, not
         // interrupt the run, execute the tool, or publish any approval card.
@@ -11603,20 +11824,18 @@ You are Remi.
     }
 
     fn sse_tool_call(id: &str, name: &str, arguments: serde_json::Value) -> String {
+        sse_tool_calls(&[(id, name, arguments)])
+    }
+
+    fn sse_tool_calls(calls: &[(&str, &str, serde_json::Value)]) -> String {
+        let calls = calls.iter().enumerate().map(|(index, (id, name, args))| json!({
+            "index": index, "id": id, "type": "function",
+            "function": {"name": name, "arguments": args.to_string()}
+        })).collect::<Vec<_>>();
         let chunk = json!({
             "choices": [{
                 "index": 0,
-                "delta": {
-                    "tool_calls": [{
-                        "index": 0,
-                        "id": id,
-                        "type": "function",
-                        "function": {
-                            "name": name,
-                            "arguments": arguments.to_string()
-                        }
-                    }]
-                },
+                "delta": {"tool_calls": calls},
                 "finish_reason": null
             }]
         });

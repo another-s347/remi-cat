@@ -2,6 +2,7 @@ pub mod agent;
 pub mod dynamic_tool;
 mod loop_driver;
 pub mod profile;
+pub mod providers;
 
 pub use agent::{
     apply_profile_to_input, build_tool_definition_ctx, chat_ctx_from_input, effective_agent_config,

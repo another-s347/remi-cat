@@ -650,6 +650,7 @@ impl AcpEventForwarder {
             CoreChatEvent::ResponseCompleted { .. } => {}
             CoreChatEvent::Bot(event) => match event {
                 CatEvent::Text(delta) => self.send_message_chunk(delta)?,
+                CatEvent::ModelRetry(_) => {}
                 CatEvent::Thinking(delta) => self.send_thought_chunk(delta)?,
                 CatEvent::ToolCallStart { id, name } => {
                     self.announced_tools.insert(id.clone());
@@ -664,7 +665,7 @@ impl AcpEventForwarder {
                         SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(id, fields)),
                     ))?;
                 }
-                CatEvent::ToolCall { id, name, args } => {
+                CatEvent::ToolCall { id, name, args, .. } => {
                     if self.announced_tools.insert(id.clone()) {
                         send_tool_call(&self.cx, self.session_id.clone(), id, name, Some(args))?;
                     } else {
@@ -759,6 +760,7 @@ impl AcpEventForwarder {
                 CatEvent::StateUpdate(event) => self.send_thought_chunk(format!("{event:?}"))?,
                 CatEvent::Done => {}
                 CatEvent::History(..)
+                | CatEvent::NeedToolExecution(_) | CatEvent::AssistantProviderState(_)
                 | CatEvent::Skill(_)
                 | CatEvent::Todo(_)
                 | CatEvent::BackgroundTasksWaiting { .. }
@@ -1211,6 +1213,8 @@ async fn request_permission(
     let options = request.supported_decisions().map(|decision| {
         let (id, title, kind) = match decision {
             ToolApprovalDecision::AllowOnce =>
+                (PERMISSION_ALLOW_ONCE, "Allow once", PermissionOptionKind::AllowOnce),
+            ToolApprovalDecision::AlwaysAllowSameCommand =>
                 (PERMISSION_ALLOW_ONCE, "Allow once", PermissionOptionKind::AllowOnce),
             ToolApprovalDecision::AllowSimilarSession =>
                 (PERMISSION_ALLOW_SIMILAR_SESSION, "Allow similar commands in this session", PermissionOptionKind::AllowAlways),

@@ -252,6 +252,7 @@ mod tests {
             id: uuid::Uuid::new_v4().to_string(),
             role: role.into(),
             text: text.into(),
+            images: Vec::new(),
             timestamp: None,
             tool_call_id: None,
             tool_calls: None,
@@ -549,6 +550,7 @@ pub(crate) fn output_events(
             delta: arguments_delta.clone(),
         },
         ProtocolEvent::ToolResult { id, name, result } => CatEvent::ToolCallResult {
+            output_hidden: false,
             id: id.clone(),
             name: name.clone(),
             args: tool_args

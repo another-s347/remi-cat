@@ -30,6 +30,9 @@ use crate::{
 
 #[path = "feishu/actions.rs"]
 mod actions;
+mod live;
+pub use actions::{parse_feishu_card_action, FeishuCardAction};
+pub use live::FeishuRun;
 #[path = "feishu/bridge.rs"]
 mod bridge;
 #[path = "feishu/format.rs"]
@@ -511,7 +514,8 @@ async fn collect_bot_reply(
         debug_enabled,
         gateway,
         replies: &mut replies,
-        state: FeishuForwarderState::new(output_protocol, msg.message_id.clone()),
+        output_protocol: &output_protocol,
+        state: FeishuForwarderState::new(msg.message_id.clone()),
     };
     'output: while let Some(event) = stream.next().await {
         let mut batch = vec![event];
@@ -541,7 +545,7 @@ async fn collect_bot_reply(
         }
     }
     if should_emit_empty_fallback(&forwarder.state.output, forwarder.state.had_visible_event) {
-        forwarder.append(FeishuReplyKind::Text, "（无响应）").await;
+        forwarder.progress().append(FeishuReplyKind::Text, "（无响应）").await;
     }
     for child in forwarder.state.child_outputs.values_mut() {
         child.replies.finish().await;
@@ -751,7 +755,7 @@ impl FeishuOutputProtocol {
             let OutputNodeKind::Resource { path, label, image } = &node.kind else {
                 continue;
             };
-            if *image && path.starts_with("img_") {
+            if *image && is_feishu_image_key(path) {
                 continue;
             }
             let kind = if *image { "图片" } else { "附件" };
@@ -759,22 +763,14 @@ impl FeishuOutputProtocol {
             {
                 Ok((file_name, mime_type, content)) => {
                     if *image {
-                        // Upload only: the final card owns the image and its position.
                         let result = match gateway {
-                            Some(gateway) => {
-                                gateway
-                                    .upload_file(&file_name, &mime_type, &content, "image")
-                                    .await
-                            }
-                            None => Err(anyhow::anyhow!(
-                                "Feishu image upload gateway is unavailable"
-                            )),
+                            Some(gateway) => upload_feishu_image(
+                                gateway, &file_name, &mime_type, &content, label,
+                            ).await,
+                            None => Err(anyhow::anyhow!("Feishu image upload gateway is unavailable")),
                         };
                         match result {
-                            Ok(key) => format!(
-                                "![{}]({key})",
-                                compact_resource_label(label).replace('\\', "\\\\")
-                            ),
+                            Ok(markdown) => markdown,
                             Err(error) => {
                                 warn!("upload Feishu inline image failed: {error:#}");
                                 format!("**[图片发送失败：{}]**", compact_resource_label(label))
@@ -813,6 +809,43 @@ impl FeishuOutputProtocol {
         }
         self.render(&rendered)
     }
+}
+
+pub const MAX_OUTPUT_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+
+fn is_feishu_image_key(path: &str) -> bool {
+    path.starts_with("img_") && path.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+/// Images that require upload, in source order. Hosts decide which local
+/// resources they can read, and can snapshot them before deferred delivery.
+pub fn feishu_inline_images(text: &str) -> impl Iterator<Item = (std::ops::Range<usize>, String, String)> {
+    let mut context = OutputProtocolContext::new("feishu", "", "", "");
+    context.capabilities.images = OutputCapability::Native;
+    parse_feishu_image_output(text, &context).nodes.into_iter().filter_map(|node| {
+        let OutputNodeKind::Resource { path, label, image: true } = node.kind else {
+            return None;
+        };
+        if is_feishu_image_key(&path) {
+            return None;
+        }
+        Some((node.start..node.end, path, compact_resource_label(&label)))
+    })
+}
+
+/// Upload only. The native post or card owns the image's position and UUID.
+pub async fn upload_feishu_image(
+    gateway: &FeishuGateway,
+    file_name: &str,
+    mime: &str,
+    bytes: &[u8],
+    label: &str,
+) -> anyhow::Result<String> {
+    anyhow::ensure!(bytes.len() <= MAX_OUTPUT_IMAGE_BYTES, "output image exceeds 10 MiB");
+    let key = gateway.upload_file(file_name, mime, bytes, "image").await?;
+    anyhow::ensure!(is_feishu_image_key(&key), "invalid Feishu image key");
+    let label = compact_resource_label(label).replace('\\', "\\\\");
+    Ok(format!("![{label}]({key})"))
 }
 
 // Ordinary Markdown images need the same native upload as remi-resource images.
@@ -863,7 +896,6 @@ async fn load_feishu_output_resource(
     image: bool,
     workspace: &Path,
 ) -> anyhow::Result<(String, String, Vec<u8>)> {
-    const MAX_OUTPUT_IMAGE_BYTES: usize = 10 * 1024 * 1024;
     if image && (path.starts_with("https://") || path.starts_with("http://")) {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(60))
@@ -1096,6 +1128,7 @@ fn upsert_feishu_participant(
 struct ChildFeishuOutput {
     session_id: String,
     message: FeishuMessage,
+    output_protocol: FeishuOutputProtocol,
     replies: FeishuReplyStream,
     state: FeishuForwarderState,
 }
@@ -1110,12 +1143,11 @@ struct FeishuForwarderState {
     background_task_count: usize,
     had_visible_event: bool,
     supervisor_execution_started: bool,
-    output_protocol: FeishuOutputProtocol,
     child_outputs: HashMap<String, ChildFeishuOutput>,
 }
 
 impl FeishuForwarderState {
-    fn new(output_protocol: FeishuOutputProtocol, anchor: String) -> Self {
+    fn new(anchor: String) -> Self {
         Self {
             output: String::new(),
             active_reply_message_id: anchor,
@@ -1126,13 +1158,13 @@ impl FeishuForwarderState {
             background_task_count: 0,
             had_visible_event: false,
             supervisor_execution_started: false,
-            output_protocol,
             child_outputs: HashMap::new(),
         }
     }
 }
 
 struct FeishuEventForwarder<'a, 'b> {
+    output_protocol: &'a FeishuOutputProtocol,
     runtime: &'a Runtime,
     platform: &'a str,
     msg: &'a FeishuMessage,
@@ -1143,7 +1175,7 @@ struct FeishuEventForwarder<'a, 'b> {
     state: FeishuForwarderState,
 }
 
-impl FeishuEventForwarder<'_, '_> {
+impl<'b> FeishuEventForwarder<'_, 'b> {
     async fn forward_sub_session_output(
         &mut self,
         event: &remi_agentloop::types::SubSessionEvent,
@@ -1221,13 +1253,15 @@ impl FeishuEventForwarder<'_, '_> {
                 session_id,
                 message,
                 replies: FeishuReplyStream::new(gateway.clone(), chat_id, anchor.clone()),
-                state: FeishuForwarderState::new(output_protocol, anchor),
+                output_protocol,
+                state: FeishuForwarderState::new(anchor),
             }
         };
         let ChildFeishuOutput {
             session_id,
             message,
             mut replies,
+            output_protocol,
             state,
         } = child;
         replies.start().await;
@@ -1242,6 +1276,7 @@ impl FeishuEventForwarder<'_, '_> {
                 debug_enabled: self.debug_enabled,
                 gateway: Some(gateway),
                 replies: &mut reply_option,
+                output_protocol: &output_protocol,
                 state,
             };
             for event in events {
@@ -1265,6 +1300,7 @@ impl FeishuEventForwarder<'_, '_> {
                 session_id,
                 message,
                 replies,
+                output_protocol,
                 state,
             },
         );
@@ -1275,12 +1311,12 @@ impl FeishuEventForwarder<'_, '_> {
         match event {
             CoreChatEvent::SupervisorStarted => false,
             CoreChatEvent::Prefix(prefix) | CoreChatEvent::Reply(prefix) => {
-                self.start_new_cell().await;
-                self.append_narrative(FeishuReplyKind::Text, &prefix).await;
+                self.progress().start_new_cell().await;
+                self.progress().append_narrative(FeishuReplyKind::Text, &prefix).await;
                 false
             }
             CoreChatEvent::Done => {
-                if let Err(error) = self.commit_final_output().await {
+                if let Err(error) = self.progress().commit_final_output().await {
                     warn!("failed to deliver Feishu final output: {error:#}");
                 }
                 true
@@ -1296,7 +1332,6 @@ impl FeishuEventForwarder<'_, '_> {
                 let mut reply_msg = self.msg.clone();
                 reply_msg.message_id = self.state.active_reply_message_id.clone();
                 let rendered = self
-                    .state
                     .output_protocol
                     .render_final(self.runtime, &reply_msg, &text, self.gateway)
                     .await;
@@ -1310,11 +1345,120 @@ impl FeishuEventForwarder<'_, '_> {
                 }
                 false
             }
-            CoreChatEvent::Bot(event) => self.forward_cat_event(event).await,
+            CoreChatEvent::Bot(event) => self.forward_bot_event(event).await,
         }
     }
 
-    async fn forward_cat_event(&mut self, event: CatEvent) -> bool {
+    async fn forward_bot_event(&mut self, event: CatEvent) -> bool {
+        let mut context = serde_json::Value::Null;
+        match event {
+            CatEvent::SubSession(ref event) => {
+                record_sub_session_event(
+                    self.runtime,
+                    self.session_id,
+                    self.platform,
+                    self.msg,
+                    event,
+                )
+                .await;
+                if let Err(error) = self.forward_sub_session_output(event).await {
+                    warn!("failed to forward child through shared Feishu output: {error:#}");
+                }
+            }
+            CatEvent::Supervisor(_) => {
+                if let Some(instance) = self.runtime.bot.workflow_status(self.session_id).await {
+                    context = instance.context;
+                }
+            }
+            CatEvent::Stats {
+                prompt_tokens,
+                completion_tokens,
+                max_prompt_tokens,
+                elapsed_ms,
+            } => {
+                if self.debug_enabled {
+                    self.append_stats(
+                        prompt_tokens,
+                        completion_tokens,
+                        max_prompt_tokens,
+                        elapsed_ms,
+                    )
+                    .await;
+                }
+            }
+            _ => {}
+        }
+        self.progress().forward_cat_event(event, context).await
+    }
+
+    fn progress(&mut self) -> FeishuProgress<'_, 'b> {
+        FeishuProgress {
+            state: &mut self.state,
+            replies: self.replies,
+        }
+    }
+
+    async fn append_stats(
+        &mut self,
+        prompt_tokens: u32,
+        completion_tokens: u32,
+        max_prompt_tokens: u32,
+        elapsed_ms: u64,
+    ) {
+        let (model_profile_id, agent_id) = {
+            let sessions = self.runtime.sessions.lock().await;
+            (
+                sessions.metadata_string(self.session_id, SESSION_MODEL_PROFILE_METADATA_KEY),
+                sessions.metadata_string(self.session_id, SESSION_AGENT_ID_METADATA_KEY),
+            )
+        };
+        let context_tokens = self
+            .runtime
+            .bot
+            .model_context_tokens_for_agent(model_profile_id.as_deref(), agent_id.as_deref());
+        let context = ContextMetrics::from_usage(
+            TokenUsage {
+                prompt_tokens,
+                completion_tokens,
+                max_prompt_tokens,
+            },
+            context_tokens,
+        );
+        let chunk = format!(
+            "\n\n---\n**调试信息**\n\n**Stats** `tokens: {prompt_tokens}->{completion_tokens}` `context: {max_prompt_tokens}/{context_tokens} ({:.1}%)` `elapsed: {elapsed_ms}ms`",
+            context.percent
+        );
+        self.state.output.push_str(&chunk);
+        if let Some(replies) = self.replies.as_deref_mut() {
+            self.state.had_visible_event = true;
+            replies.push_auxiliary(FeishuReplyKind::Stats, &chunk).await;
+        }
+    }
+
+}
+
+// Only the standalone channel needs access to its local, non-Send Runtime.
+// The event renderer is also driven by embedded Application hosts.
+struct FeishuProgress<'a, 'b> {
+    state: &'a mut FeishuForwarderState,
+    replies: &'a mut Option<&'b mut FeishuReplyStream>,
+}
+
+impl FeishuProgress<'_, '_> {
+    async fn steer(&mut self, message_id: &str, next_turn: bool) {
+        if let Some(replies) = self.replies.as_deref_mut() {
+            replies.switch_to_steer(message_id, next_turn).await;
+        }
+        self.state.active_reply_message_id = message_id.to_string();
+        let line = if next_turn {
+            "正在处理下一条消息"
+        } else {
+            "已收到补充，正在调整当前任务"
+        };
+        self.update_status(&format!("steer-{message_id}"), line).await;
+    }
+
+    async fn forward_cat_event(&mut self, event: CatEvent, context: serde_json::Value) -> bool {
         match event {
             CatEvent::ToolDelta { id, name, delta } => {
                 let output = self
@@ -1379,7 +1523,7 @@ impl FeishuEventForwarder<'_, '_> {
                     self.update_tool(&id, &line, false).await;
                 }
             }
-            CatEvent::ToolCall { id, name, args } => {
+            CatEvent::ToolCall { id, name, args, .. } => {
                 self.state
                     .streaming_tool_names
                     .insert(id.clone(), name.clone());
@@ -1411,17 +1555,6 @@ impl FeishuEventForwarder<'_, '_> {
                 self.update_tool(&id, &line, true).await;
             }
             CatEvent::SubSession(event) => {
-                record_sub_session_event(
-                    self.runtime,
-                    self.session_id,
-                    self.platform,
-                    self.msg,
-                    &event,
-                )
-                .await;
-                if let Err(error) = self.forward_sub_session_output(&event).await {
-                    warn!("failed to forward child through shared Feishu output: {error:#}");
-                }
                 if let Some(line) = format_feishu_sub_session_line(&event) {
                     let done = matches!(
                         event.event.as_ref(),
@@ -1444,13 +1577,6 @@ impl FeishuEventForwarder<'_, '_> {
                 self.forward_supervisor_progress(progress).await;
             }
             CatEvent::Supervisor(report) => {
-                let context = self
-                    .runtime
-                    .bot
-                    .workflow_status(self.session_id)
-                    .await
-                    .map(|instance| instance.context)
-                    .unwrap_or(serde_json::Value::Null);
                 let chunk = bot_core::supervisor_workflow::format_prefix(&report, &context);
                 if self.finish_status("supervisor-decision", &chunk).await {
                     self.state.output.push_str(&chunk);
@@ -1516,32 +1642,7 @@ impl FeishuEventForwarder<'_, '_> {
                     .as_deref()
                     .filter(|id| id.starts_with("om_"))
                 {
-                    if let Some(replies) = self.replies.as_deref_mut() {
-                        replies.switch_to_steer(message_id, event.next_turn).await;
-                    }
-                    self.state.active_reply_message_id = message_id.to_string();
-                    let line = if event.next_turn {
-                        "正在处理下一条消息"
-                    } else {
-                        "已收到补充，正在调整当前任务"
-                    };
-                    self.update_status(&format!("steer-{message_id}"), line).await;
-                }
-            }
-            CatEvent::Stats {
-                prompt_tokens,
-                completion_tokens,
-                max_prompt_tokens,
-                elapsed_ms,
-            } => {
-                if self.debug_enabled {
-                    self.append_stats(
-                        prompt_tokens,
-                        completion_tokens,
-                        max_prompt_tokens,
-                        elapsed_ms,
-                    )
-                    .await;
+                    self.steer(message_id, event.next_turn).await;
                 }
             }
             CatEvent::ToolTaskCompleted(task) => {
@@ -1693,43 +1794,6 @@ impl FeishuEventForwarder<'_, '_> {
                 self.replace_narrative(FeishuReplyKind::SupervisorMessage, &content)
                     .await;
             }
-        }
-    }
-
-    async fn append_stats(
-        &mut self,
-        prompt_tokens: u32,
-        completion_tokens: u32,
-        max_prompt_tokens: u32,
-        elapsed_ms: u64,
-    ) {
-        let (model_profile_id, agent_id) = {
-            let sessions = self.runtime.sessions.lock().await;
-            (
-                sessions.metadata_string(self.session_id, SESSION_MODEL_PROFILE_METADATA_KEY),
-                sessions.metadata_string(self.session_id, SESSION_AGENT_ID_METADATA_KEY),
-            )
-        };
-        let context_tokens = self
-            .runtime
-            .bot
-            .model_context_tokens_for_agent(model_profile_id.as_deref(), agent_id.as_deref());
-        let context = ContextMetrics::from_usage(
-            TokenUsage {
-                prompt_tokens,
-                completion_tokens,
-                max_prompt_tokens,
-            },
-            context_tokens,
-        );
-        let chunk = format!(
-            "\n\n---\n**调试信息**\n\n**Stats** `tokens: {prompt_tokens}->{completion_tokens}` `context: {max_prompt_tokens}/{context_tokens} ({:.1}%)` `elapsed: {elapsed_ms}ms`",
-            context.percent
-        );
-        self.state.output.push_str(&chunk);
-        if let Some(replies) = self.replies.as_deref_mut() {
-            self.state.had_visible_event = true;
-            replies.push_auxiliary(FeishuReplyKind::Stats, &chunk).await;
         }
     }
 
@@ -1923,6 +1987,17 @@ fn format_narrative_delta(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn embedded_images_use_markdown_spans_and_preserve_real_keys_and_examples() {
+        let text = "前 ![A](img_1.png) ![B](remi-resource:files/b.png) ![C](img_v3_x-y) `![D](code.png)` [E](file.png)";
+        let images: Vec<_> = super::feishu_inline_images(text).collect();
+        assert_eq!(images.len(), 2);
+        assert_eq!(&text[images[0].0.clone()], "![A](img_1.png)");
+        assert_eq!(images[0].1, "img_1.png");
+        assert_eq!(images[1].1, "files/b.png");
+        assert_eq!(images[1].2, "B");
+    }
+
     #[tokio::test]
     async fn local_output_images_can_be_read_outside_the_workspace() {
         use super::load_feishu_output_resource;

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -19,6 +19,10 @@ use crate::CatEvent;
 const STORE_DIR: &str = "tool_tasks";
 const LEGACY_STORE_FILE: &str = "tool_tasks.json";
 const MAX_COMPLETED_TASKS: usize = 100;
+pub(crate) const PREVIEW_LINES: usize = 20;
+const MAX_OUTPUT_LINES: usize = 500;
+const EXTRA_OUTPUT_BYTES: usize = 1024 * 1024;
+
 pub const TOOL_TASK_RUNNING: &str = "running";
 pub const TOOL_TASK_COMPLETED: &str = "completed";
 pub const TOOL_TASK_FAILED: &str = "failed";
@@ -32,6 +36,8 @@ pub struct ToolTaskRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_id: Option<String>,
     pub tool_call_id: String,
+    #[serde(default)]
+    pub output_hidden: bool,
     pub tool_name: String,
     pub args: serde_json::Value,
     pub status: String,
@@ -63,6 +69,27 @@ fn default_true() -> bool {
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct ToolTaskStore {
     tasks: HashMap<String, ToolTaskRecord>,
+    // Only running tasks need extra lines. Keep them out of task snapshots,
+    // the JSON store, completion notifications and ordinary list/get replies.
+    #[serde(skip)]
+    older_output: HashMap<String, OlderOutput>,
+}
+
+#[derive(Debug, Default)]
+struct OlderOutput {
+    lines: VecDeque<String>,
+    bytes: usize,
+}
+
+impl OlderOutput {
+    fn push(&mut self, line: String) {
+        self.bytes += line.len();
+        self.lines.push_back(line);
+        while self.lines.len() > MAX_OUTPUT_LINES - PREVIEW_LINES || self.bytes > EXTRA_OUTPUT_BYTES
+        {
+            self.bytes -= self.lines.pop_front().unwrap().len();
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -91,6 +118,7 @@ impl PerThreadManager {
         args: serde_json::Value,
         cancel: CancellationToken,
         app_id: Option<String>,
+        output_hidden: bool,
     ) -> String {
         let task_id = uuid::Uuid::new_v4().to_string();
         let record = ToolTaskRecord {
@@ -99,6 +127,7 @@ impl PerThreadManager {
             run_id,
             app_id,
             tool_call_id,
+            output_hidden,
             tool_name,
             args,
             status: TOOL_TASK_RUNNING.to_string(),
@@ -167,7 +196,10 @@ impl PerThreadManager {
         true
     }
 
-    async fn claim_pending_completion_notification(&self) -> Option<ToolTaskRecord> {
+    // Decide whether the owning stream can exit under the same lock that
+    // publishes task completion. A terminal task must never fall between
+    // checking for a pending delivery and checking for running work.
+    async fn poll_completion(&self) -> (Option<ToolTaskRecord>, bool) {
         let mut store = self.store.lock().await;
         for record in store.tasks.values_mut() {
             if record.status != TOOL_TASK_RUNNING
@@ -175,31 +207,50 @@ impl PerThreadManager {
                 && !record.notification_delivered
             {
                 record.notification_delivered = true;
-                return Some(record.clone());
+                return (Some(record.clone()), false);
             }
         }
-        None
+        (None, store.tasks.values().any(|t| t.status == TOOL_TASK_RUNNING))
     }
 
     async fn append_output(&self, task_id: &str, line: impl Into<String>) {
         let mut store = self.store.lock().await;
-        if let Some(record) = store.tasks.get_mut(task_id) {
-            record.recent_output.push(line.into());
-            if record.recent_output.len() > 20 {
-                let drop_count = record.recent_output.len() - 20;
-                record.recent_output.drain(0..drop_count);
-            }
+        let Some(record) = store
+            .tasks
+            .get_mut(task_id)
+            .filter(|t| t.status == TOOL_TASK_RUNNING)
+        else {
+            return;
+        };
+        record.recent_output.push(line.into());
+        if record.recent_output.len() > PREVIEW_LINES {
+            let older = record.recent_output.remove(0);
+            store
+                .older_output
+                .entry(task_id.to_owned())
+                .or_default()
+                .push(older);
         }
     }
 
-    async fn replace_output(&self, task_id: &str, output: impl IntoIterator<Item = String>) {
+    async fn replace_output(&self, task_id: &str, mut output: Vec<String>) {
         let mut store = self.store.lock().await;
-        if let Some(record) = store.tasks.get_mut(task_id) {
-            record.recent_output = output.into_iter().collect();
-            if record.recent_output.len() > 20 {
-                let drop_count = record.recent_output.len() - 20;
-                record.recent_output.drain(0..drop_count);
+        let Some(record) = store
+            .tasks
+            .get_mut(task_id)
+            .filter(|t| t.status == TOOL_TASK_RUNNING)
+        else {
+            return;
+        };
+        record.recent_output = output.split_off(output.len().saturating_sub(PREVIEW_LINES));
+        // PTY updates replace the screen, so earlier snapshots must disappear.
+        store.older_output.remove(task_id);
+        if !output.is_empty() {
+            let mut older = OlderOutput::default();
+            for line in output {
+                older.push(line);
             }
+            store.older_output.insert(task_id.to_owned(), older);
         }
     }
 
@@ -212,6 +263,7 @@ impl PerThreadManager {
     ) -> Option<ToolTaskRecord> {
         self.running.lock().await.remove(task_id);
         let mut store = self.store.lock().await;
+        store.older_output.remove(task_id);
         let record = store.tasks.get_mut(task_id)?;
         if record.status != TOOL_TASK_RUNNING {
             return Some(record.clone());
@@ -226,13 +278,12 @@ impl PerThreadManager {
         record.elapsed_ms = Some(elapsed_ms);
         record.success = Some(success);
         record.result_preview = Some(result_preview);
-        let notify = record.notify_on_finish && !record.notification_delivered;
         let cloned = record.clone();
         drop(store);
         let _ = self.save().await;
-        if notify {
-            let _ = self.completed_tx.send(cloned.clone());
-        }
+        // Also release a parked waiter for tasks without model notifications.
+        // The receiver claims notify_on_finish exactly once before injecting.
+        let _ = self.completed_tx.send(cloned.clone());
         Some(cloned)
     }
 
@@ -244,6 +295,7 @@ impl PerThreadManager {
             }
         }
         let mut store = self.store.lock().await;
+        store.older_output.remove(task_id);
         let record = store.tasks.get_mut(task_id)?;
         let mut changed = false;
         if record.status == TOOL_TASK_RUNNING {
@@ -265,6 +317,7 @@ impl PerThreadManager {
         drop(store);
         if changed {
             let _ = self.save().await;
+            let _ = self.completed_tx.send(cloned.clone());
         }
         Some(cloned)
     }
@@ -309,8 +362,32 @@ impl PerThreadManager {
         records
     }
 
-    async fn get(&self, task_id: &str) -> Option<ToolTaskRecord> {
-        self.store.lock().await.tasks.get(task_id).cloned()
+    async fn get(&self, task_id: &str, limit: Option<usize>) -> Option<ToolTaskRecord> {
+        let store = self.store.lock().await;
+        let mut task = store.tasks.get(task_id)?.clone();
+        if let Some(limit) = limit {
+            // An explicit tail request must not also return the whole result.
+            // Use the normalized result after completion, including on reload.
+            task.recent_output =
+                if let Some(result) = task.result_preview.take().filter(|s| !s.is_empty()) {
+                    output_tail(&result, limit)
+                } else {
+                    let older = store
+                        .older_output
+                        .get(task_id)
+                        .into_iter()
+                        .flat_map(|o| &o.lines);
+                    let mut lines: Vec<_> = older
+                        .chain(&task.recent_output)
+                        .rev()
+                        .take(limit)
+                        .cloned()
+                        .collect();
+                    lines.reverse();
+                    lines
+                };
+        }
+        Some(task)
     }
 
     async fn promote_to_background(&self, task_id: &str, notify: bool) -> Option<ToolTaskRecord> {
@@ -499,7 +576,7 @@ impl ToolTaskManager {
     ) -> Result<String> {
         let mgr = self.get_thread(&thread_id).await?;
         let task_id = mgr
-            .start_inner(run_id, tool_call_id, tool_name, args, cancel, None)
+            .start_inner(run_id, tool_call_id, tool_name, args, cancel, None, false)
             .await;
         self.task_thread_map
             .lock()
@@ -518,9 +595,23 @@ impl ToolTaskManager {
         cancel: CancellationToken,
         app_id: Option<String>,
     ) -> Result<String> {
+        self.start_with_visibility(thread_id, run_id, tool_call_id, tool_name, args, cancel, app_id, false).await
+    }
+
+    pub(crate) async fn start_with_visibility(
+        &self,
+        thread_id: String,
+        run_id: String,
+        tool_call_id: String,
+        tool_name: String,
+        args: serde_json::Value,
+        cancel: CancellationToken,
+        app_id: Option<String>,
+        output_hidden: bool,
+    ) -> Result<String> {
         let mgr = self.get_thread(&thread_id).await?;
         let task_id = mgr
-            .start_inner(run_id, tool_call_id, tool_name, args, cancel, app_id)
+            .start_inner(run_id, tool_call_id, tool_name, args, cancel, app_id, output_hidden)
             .await;
         self.task_thread_map
             .lock()
@@ -578,8 +669,14 @@ impl ToolTaskManager {
         &self,
         thread_id: &str,
     ) -> Option<ToolTaskRecord> {
-        let mgr = self.get_thread(thread_id).await.ok()?;
-        mgr.claim_pending_completion_notification().await
+        self.poll_completion(thread_id).await.0
+    }
+
+    pub(crate) async fn poll_completion(&self, thread_id: &str) -> (Option<ToolTaskRecord>, bool) {
+        match self.get_thread(thread_id).await {
+            Ok(manager) => manager.poll_completion().await,
+            Err(_) => (None, false),
+        }
     }
 
     pub async fn append_output(&self, task_id: &str, line: impl Into<String>) {
@@ -691,9 +788,13 @@ impl ToolTaskManager {
     }
 
     pub async fn get(&self, task_id: &str) -> Option<ToolTaskRecord> {
+        self.get_with_limit(task_id, None).await
+    }
+
+    async fn get_with_limit(&self, task_id: &str, limit: Option<usize>) -> Option<ToolTaskRecord> {
         let thread_id = self.task_thread_map.lock().await.get(task_id)?.clone();
         let mgr = self.get_thread(&thread_id).await.ok()?;
-        mgr.get(task_id).await
+        mgr.get(task_id, limit).await
     }
 
     pub async fn is_thread_running(&self, thread_id: &str) -> bool {
@@ -764,6 +865,12 @@ fn save_store_raw(path: &Path, raw: String) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn output_tail(text: &str, limit: usize) -> Vec<String> {
+    let mut lines: Vec<_> = text.lines().rev().take(limit).map(str::to_owned).collect();
+    lines.reverse();
+    lines
+}
+
 #[derive(Clone)]
 pub struct ToolTasksTool {
     manager: Arc<ToolTaskManager>,
@@ -789,7 +896,11 @@ impl Tool for ToolTasksTool {
             "type": "object",
             "properties": {
                 "action": { "type": "string", "enum": ["list", "get", "cancel"] },
-                "task_id": { "type": "string", "description": "Required for get and cancel." }
+                "task_id": { "type": "string", "description": "Required for get and cancel." },
+                "limit": {
+                    "type": "integer", "minimum": 1, "maximum": MAX_OUTPUT_LINES,
+                    "description": "For get only. Return up to this many most recent lines in recent_output, without the full result_preview. Omit for the usual 20-line preview and final result."
+                }
             },
             "required": ["action"]
         })
@@ -823,12 +934,17 @@ impl Tool for ToolTasksTool {
             Ok(ToolResult::Output(
                 stream! {
                     use crate::runtime::collaboration::failure;
+                    let limit = arguments.get("limit").filter(|v| !v.is_null());
+                    let lines = limit.and_then(|v| v.as_u64()).and_then(|n| usize::try_from(n).ok())
+                        .filter(|n| (1..=MAX_OUTPUT_LINES).contains(n));
                     let value = match action.as_str() {
+                        _ if limit.is_some() && (action != "get" || lines.is_none()) =>
+                            failure(format!("limit requires action=get and an integer from 1 to {MAX_OUTPUT_LINES}.")),
                         "list" => serde_json::to_value(manager.list_session_background(&thread_id).await)
                             .unwrap_or_else(|_| serde_json::json!([])),
                         "get" | "cancel" => {
                             let id = arguments["task_id"].as_str().unwrap_or_default().trim();
-                            let task = manager.get(id).await.filter(|t| t.thread_id == thread_id && t.background);
+                            let task = manager.get_with_limit(id, lines).await.filter(|t| t.thread_id == thread_id && t.background);
                             let task = if action == "cancel" && task.is_some() {
                                 manager.cancel(id).await
                             } else {
@@ -895,12 +1011,21 @@ mod tests {
         task_id: &str,
         action: &str,
     ) -> serde_json::Value {
+        call_tool(
+            tool,
+            thread_id,
+            serde_json::json!({"action": action, "task_id": task_id}),
+        )
+        .await
+    }
+
+    async fn call_tool(
+        tool: &ToolTasksTool,
+        thread_id: &str,
+        args: serde_json::Value,
+    ) -> serde_json::Value {
         let result = tool
-            .execute(
-                serde_json::json!({"action": action, "task_id": task_id}),
-                None,
-                tool_context(thread_id),
-            )
+            .execute(args, None, tool_context(thread_id))
             .await
             .expect("tool_tasks get should succeed");
         let ToolResult::Output(mut stream) = result else {
@@ -922,8 +1047,30 @@ mod tests {
         dir
     }
 
+    #[tokio::test]
+    async fn last_task_wakes_owner_and_is_claimed_only_once() {
+        let manager = ToolTaskManager::load(temp_data_dir("last-task")).unwrap();
+        let mut rx = manager.subscribe_completed("s").await;
+        for cancel in [false, true] {
+            let id = manager.start("s".into(), "r".into(), "c".into(), "bash".into(),
+                serde_json::json!({}), CancellationToken::new()).await.unwrap();
+            manager.enable_completion_notification(&id).await;
+            assert!(manager.poll_completion("s").await.1);
+            if cancel {
+                manager.cancel(&id).await.unwrap();
+            } else {
+                manager.finish(&id, true, 1, "done".into()).await.unwrap();
+            }
+            assert_eq!(rx.try_recv().unwrap().task_id, id);
+            assert_eq!(manager.poll_completion("s").await.0.unwrap().task_id, id);
+            assert!(!manager.claim_completion_notification(&id).await);
+            assert!(matches!(manager.poll_completion("s").await, (None, false)));
+        }
+    }
+
     fn stored_task(task_id: &str, thread_id: &str) -> ToolTaskRecord {
         ToolTaskRecord {
+            output_hidden: false,
             task_id: task_id.to_string(),
             thread_id: thread_id.to_string(),
             run_id: "run-a".to_string(),
@@ -1003,6 +1150,78 @@ mod tests {
         assert_eq!(cancelled[0].status, TOOL_TASK_CANCELLED);
         assert!(second_cancel.is_cancelled());
         assert!(!manager.is_thread_running("thread-b").await);
+    }
+
+    #[tokio::test]
+    async fn get_limit_reads_a_tail_without_expanding_other_task_responses() {
+        use serde_json::json;
+        let dir = temp_data_dir("limit");
+        let manager = ToolTaskManager::load(&dir).unwrap();
+        let tool = ToolTasksTool::new(manager.clone());
+        let id = manager
+            .start(
+                "s".into(),
+                "run".into(),
+                "call".into(),
+                "bash".into(),
+                json!({}),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let get = |limit| json!({"action":"get", "task_id":id, "limit":limit});
+        let lines: Vec<_> = (1..=550).map(|n| format!("line-{n}")).collect();
+        for line in &lines {
+            manager.append_output(&id, line.clone()).await;
+        }
+        assert_eq!(call_tool(&tool, "s", get(50)).await["success"], false);
+        manager.promote_to_background(&id, true).await.unwrap();
+        assert_eq!(call_tool(&tool, "other", get(50)).await["success"], false);
+        for n in [1, 20, 50, 500] {
+            let reply = call_tool(&tool, "s", get(n)).await;
+            assert_eq!(reply["recent_output"], json!(&lines[550 - n..]));
+        }
+        assert_eq!(
+            get_with_tool(&tool, "s", &id).await.recent_output,
+            lines[530..]
+        );
+        assert_eq!(
+            manager.list_session_timeline("s").await[0].recent_output,
+            lines[530..]
+        );
+        let saved = std::fs::read_to_string(thread_store_path(&dir.join(STORE_DIR), "s")).unwrap();
+        assert!(!saved.contains("line-500"));
+        for bad in [json!(0), json!(-1), json!(501), json!(1.5), json!("20")] {
+            let args = json!({"action":"get","task_id":id,"limit":bad});
+            assert_eq!(call_tool(&tool, "s", args).await["success"], false);
+        }
+        let cancel = json!({"action":"cancel","task_id":id,"limit":1});
+        assert_eq!(call_tool(&tool, "s", cancel).await["success"], false);
+        assert!(manager.is_thread_running("s").await);
+        manager.replace_output(&id, lines[..40].to_vec()).await;
+        assert_eq!(
+            call_tool(&tool, "s", get(50)).await["recent_output"],
+            json!(&lines[..40])
+        );
+        manager
+            .finish(&id, false, 100, lines.join("\n"))
+            .await
+            .unwrap();
+        let reloaded = ToolTasksTool::new(ToolTaskManager::load(&dir).unwrap());
+        for reader in [&tool, &reloaded] {
+            let result = call_tool(reader, "s", get(50)).await;
+            assert_eq!(result["recent_output"], json!(&lines[500..]));
+            assert_eq!(result["task_success"], false);
+            assert_eq!(result["success"], true);
+            assert!(result["result_preview"].is_null());
+            assert_eq!(
+                get_with_tool(reader, "s", &id)
+                    .await
+                    .result_preview
+                    .unwrap(),
+                lines.join("\n")
+            );
+        }
     }
 
     #[tokio::test]
@@ -1491,6 +1710,7 @@ mod tests {
         let dir = temp_data_dir("thread-hash");
         let legacy_path = dir.join(STORE_DIR).join("team_a.json");
         let legacy = ToolTaskStore {
+            older_output: HashMap::new(),
             tasks: HashMap::from([
                 (
                     "task-slash".to_string(),

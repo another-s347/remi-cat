@@ -703,7 +703,8 @@ async fn handle_permissions_command(
         "" | "status" => restore_approval_mode(runtime, session_id).await,
         "smart" | "智能审批" => ApprovalSessionPolicy::Smart,
         "strict" | "严格审批" => ApprovalSessionPolicy::Strict,
-        _ => return Ok("用法：/permissions smart | strict | status".into()),
+        "allow-all" | "无权限模式" => ApprovalSessionPolicy::AllowAll,
+        _ => return Ok("用法：/permissions smart | strict | allow-all | status".into()),
     };
     if !matches!(rest, "" | "status") {
         anyhow::ensure!(runtime.sessions.lock().await.set_metadata_string(
@@ -711,7 +712,7 @@ async fn handle_permissions_command(
         )?, "session not found: {session_id}");
         manager.set_session_policy(session_id, policy).await;
     }
-    Ok(format!("当前会话使用{}\n切换模式：/permissions smart 或 /permissions strict", policy.description()))
+    Ok(format!("当前会话使用{}\n切换模式：/permissions smart、/permissions strict 或 /permissions allow-all", policy.description()))
 }
 
 pub(crate) async fn restore_approval_mode(runtime: &Runtime, session_id: &str) -> bot_core::approval::ApprovalSessionPolicy {
@@ -720,6 +721,7 @@ pub(crate) async fn restore_approval_mode(runtime: &Runtime, session_id: &str) -
     let stored = runtime.sessions.lock().await.metadata_string(session_id, ApprovalSessionPolicy::METADATA_KEY);
     let mode = match stored.as_deref() {
         Some("smart") => ApprovalSessionPolicy::Smart,
+        Some("allow-all") => ApprovalSessionPolicy::AllowAll,
         Some(_) => ApprovalSessionPolicy::Strict,
         None => return manager.session_policy(session_id).await,
     };
@@ -1700,6 +1702,7 @@ mod tests {
 
     fn test_task() -> ToolTaskRecord {
         ToolTaskRecord {
+            output_hidden: false,
             task_id: "task-1".to_string(),
             thread_id: "session-1".to_string(),
             run_id: "run-1".to_string(),

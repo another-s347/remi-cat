@@ -99,6 +99,7 @@ impl Tool for WorkspaceBashTool {
     fn parameters_schema(&self) -> serde_json::Value {
         let mut props = serde_json::json!({
             "command":    { "type": "string",  "description": "Shell command to execute" },
+            "write_dirs": { "type": "array", "items": {"type":"string"}, "description": "When this command or a child needs to write outside the workspace, request approval before running it by listing the minimal existing absolute directories. Include destinations computed by scripts. If a sandbox write was denied, check for partial changes before requesting a retry. Never request the filesystem root." },
             "named":      { "type": "string",  "description": "Optional named shell session. Calls with the same name preserve shell state." }
         });
         if !super::async_agent_enabled() {
@@ -112,8 +113,8 @@ impl Tool for WorkspaceBashTool {
                 "description": "Experimental: run in a PTY and return the rendered VT100 screen instead of raw terminal control bytes. Named sessions automatically use standard Bash execution."
             });
             props["pty_rows"] = serde_json::json!({
-                "type": "integer", "minimum": 5, "maximum": 100, "default": 24,
-                "description": "PTY screen height when experimental_pty is enabled"
+                "type": "integer", "minimum": 5, "maximum": 1000, "default": 80,
+                "description": "PTY screen height when experimental_pty is enabled (stream snapshots; the final result falls back to raw output)"
             });
             props["pty_cols"] = serde_json::json!({
                 "type": "integer", "minimum": 20, "maximum": 300, "default": 80,
@@ -172,7 +173,7 @@ impl Tool for WorkspaceBashTool {
             let experimental_pty =
                 experimental_pty_enabled(&arguments, named.as_deref(), experimental_pty_default);
             #[cfg(feature = "experimental-pty")]
-            let pty_rows = arguments["pty_rows"].as_u64().unwrap_or(24).clamp(5, 100) as u16;
+            let pty_rows = arguments["pty_rows"].as_u64().unwrap_or(80).clamp(5, 1000) as u16;
             #[cfg(feature = "experimental-pty")]
             let pty_cols = arguments["pty_cols"].as_u64().unwrap_or(80).clamp(20, 300) as u16;
             Ok(ToolResult::Output(stream! {
@@ -200,6 +201,7 @@ impl Tool for WorkspaceBashTool {
                         }
                         Ok(mut process) => {
                             let mut parser = vt100::Parser::new(pty_rows, pty_cols, 0);
+                            let mut raw = PtyCapture::default();
                             let mut last_screen = String::new();
                             let mut last_screen_emitted_at = Instant::now()
                                 - std::time::Duration::from_millis(50);
@@ -211,6 +213,7 @@ impl Tool for WorkspaceBashTool {
                                         match chunk {
                                             Some(chunk) => {
                                                 parser.process(&chunk);
+                                                raw.push(&chunk);
                                                 let screen = parser.screen().contents();
                                                 let screen = redactor.read().unwrap().redact(&screen);
                                                 if screen != last_screen
@@ -257,17 +260,21 @@ impl Tool for WorkspaceBashTool {
                                 tokio::select! {
                                     chunk = process.output_rx.recv() => {
                                         match chunk {
-                                            Some(chunk) => parser.process(&chunk),
+                                            Some(chunk) => {
+                                                parser.process(&chunk);
+                                                raw.push(&chunk);
+                                            }
                                             None => output_open = false,
                                         }
                                     }
                                     _ = tokio::time::sleep_until(drain_deadline) => break,
                                 }
                             }
+                            let rendered = parser.screen().contents();
                             let screen = redactor
                                 .read()
                                 .unwrap()
-                                .redact(&parser.screen().contents());
+                                .redact(&raw.finish(&rendered, pty_rows));
                             if screen != last_screen {
                                 yield ToolOutput::custom(
                                     "remi.experimental_pty.screen",
@@ -447,12 +454,133 @@ impl Tool for WorkspaceBashTool {
     }
 }
 
+#[cfg(any(feature = "experimental-pty", test))]
+const PTY_RAW_CAP: usize = 256 * 1024;
+
+/// Keep a bounded prefix and a rolling suffix even for an indefinitely noisy PTY.
+#[cfg(any(feature = "experimental-pty", test))]
+#[derive(Default)]
+struct PtyCapture {
+    head: Vec<u8>,
+    tail: std::collections::VecDeque<u8>,
+    truncated: bool,
+}
+
+#[cfg(any(feature = "experimental-pty", test))]
+impl PtyCapture {
+    fn push(&mut self, chunk: &[u8]) {
+        let half = PTY_RAW_CAP / 2;
+        let (prefix, rest) = chunk.split_at(chunk.len().min(half - self.head.len()));
+        self.head.extend_from_slice(prefix);
+        let drop = (self.tail.len() + rest.len()).saturating_sub(half);
+        self.truncated |= drop > 0;
+        self.tail.drain(..drop.min(self.tail.len()));
+        self.tail.extend(&rest[rest.len().saturating_sub(half)..]);
+    }
+
+    fn finish(mut self, rendered: &str, rows: u16) -> String {
+        if self.truncated {
+            self.head.extend_from_slice("\n…[output elided]…\n".as_bytes());
+        }
+        self.head.extend(self.tail);
+        pick_pty_output(&self.head, rendered, rows)
+    }
+}
+
+/// Prefer the exact rendered grid for full-screen TUI output. For ordinary
+/// command output return the ANSI-stripped raw stream so long results are not
+/// lost to the fixed-size terminal grid.
+#[cfg(any(feature = "experimental-pty", test))]
+fn pick_pty_output(raw: &[u8], rendered: &str, rows: u16) -> String {
+    let plain = strip_ansi(raw);
+    let tui = raw.windows(6).any(|w| w == b"\x1b[?25l")
+        || raw.windows(4).any(|w| w == b"\x1b[2J");
+    if tui || plain.lines().count() <= usize::from(rows) {
+        return rendered.to_owned();
+    }
+    if plain.len() <= PTY_RAW_CAP {
+        return plain;
+    }
+    let half = PTY_RAW_CAP / 2;
+    let mut head = half;
+    while head > 0 && !plain.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = plain.len() - half;
+    while tail < plain.len() && !plain.is_char_boundary(tail) {
+        tail += 1;
+    }
+    format!("{}\n…[output elided]…\n{}", &plain[..head], &plain[tail..])
+}
+
+#[cfg(any(feature = "experimental-pty", test))]
+fn strip_ansi(raw: &[u8]) -> String {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        match raw[i] {
+            0x1b if i + 1 < raw.len() && raw[i + 1] == b'[' => {
+                i += 2;
+                while i < raw.len() && !matches!(raw[i], 0x40..=0x7e) {
+                    i += 1;
+                }
+                i += 1;
+            }
+            0x1b if i + 1 < raw.len() && raw[i + 1] == b']' => {
+                i += 2;
+                while i < raw.len() && raw[i] != 0x07 {
+                    if raw[i] == 0x1b {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                }
+                i += 1;
+            }
+            0x1b | b'\r' => i += 1,
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::bash_timeout_ms;
 
     #[cfg(feature = "experimental-pty")]
     use super::experimental_pty_enabled;
+
+    #[test]
+    fn pty_capture_bounds_input_before_process_exit() {
+        use super::{PtyCapture, PTY_RAW_CAP};
+        let mut capture = PtyCapture::default();
+        capture.push(b"first\n");
+        for _ in 0..10 {
+            capture.push(&vec![b'x'; PTY_RAW_CAP + 1]);
+            assert!(capture.head.len() + capture.tail.len() <= PTY_RAW_CAP);
+        }
+        capture.push(b"\nlast");
+        let output = capture.finish("", 2);
+        assert!(output.starts_with("first") && output.ends_with("last"));
+    }
+
+    #[test]
+    fn pty_output_prefers_raw_for_long_plain_output() {
+        use super::{pick_pty_output, strip_ansi};
+        // Short output renders exactly from the grid.
+        assert_eq!(pick_pty_output(b"a\nb\n", "rendered", 2), "rendered");
+        // Plain output that overflows the grid keeps the full raw text.
+        assert_eq!(pick_pty_output(b"a\nb\nc\nd\n", "rendered", 2), "a\nb\nc\nd\n");
+        // Full-screen TUI output stays on the rendered grid.
+        let tui = b"\x1b[?25l\x1b[2Ja\nb\nc\nd\n";
+        assert_eq!(pick_pty_output(tui, "rendered", 2), "rendered");
+        assert_eq!(strip_ansi(b"\x1b[31mred\x1b[0m ok"), "red ok");
+        assert_eq!(strip_ansi(b"line1\r\nline2"), "line1\nline2");
+    }
 
     #[test]
     fn timeout_accepts_number_and_numeric_string() {

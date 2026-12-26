@@ -83,6 +83,8 @@ impl LearnedRules {
         let threshold = self.threshold;
         let risk = review.risk;
         let safe = risk == ToolRiskLevel::Safe && !review.requires_human_approval;
+        // A learned shortcut would lose the per-call display decision.
+        let learnable = safe && review.decision != Some(ModelDecision::AllowRedacted);
         let tool = tool.to_string();
         let cache = Arc::clone(&self.active);
         let result = tokio::task::spawn_blocking(move || {
@@ -108,7 +110,7 @@ impl LearnedRules {
             c.seen = c.seen.saturating_add(1);
             let counter = if safe { &mut c.safe } else { &mut c.risky };
             *counter = counter.saturating_add(1);
-            c.consecutive_safe = if safe {
+            c.consecutive_safe = if learnable {
                 c.consecutive_safe.saturating_add(1)
             } else {
                 0

@@ -14,7 +14,7 @@ mod launch;
 mod session;
 pub use session::{ShellSession, HostShellPermit};
 pub use access::{workspace_access, WorkspaceAccess};
-pub use launch::{set_shell_launcher, shell_grant, ShellLaunch};
+pub use launch::{set_shell_launcher, shell_grant, shell_write_dirs, ShellLaunch};
 pub(crate) use launch::{bind_reviewed, for_shell};
 mod bash;
 pub mod managed;
@@ -160,7 +160,7 @@ impl DockerSandboxConfig {
 
 pub trait Sandbox: Send + Sync {
     fn kind(&self) -> &'static str;
-    fn for_workspace(&self, _root: &Path, _grant: Option<PathBuf>) -> Option<Arc<dyn Sandbox>> { None }
+    fn for_workspace(&self, _root: &Path, _grant: Option<PathBuf>, _write_dirs: Vec<PathBuf>) -> Option<Arc<dyn Sandbox>> { None }
     fn workspace_root_label(&self) -> String;
     /// Resolve an existing inspection target without creating the workspace.
     /// Unsupported environments never fall back to the local filesystem.
@@ -211,7 +211,7 @@ pub(crate) fn for_execution(
         .map(Path::new)
         .and_then(|root| {
             let grant = workspace_access(metadata).map(|scope| scope.root().to_owned());
-            default.for_workspace(root, grant)
+            default.for_workspace(root, grant, Vec::new())
         })
         .unwrap_or_else(|| Arc::clone(default))
 }
@@ -247,6 +247,7 @@ pub enum ReplaceResult {
 pub struct NoSandbox {
     host_permit: Option<HostShellPermit>,
     grant: Option<PathBuf>,
+    write_dirs: Vec<PathBuf>,
     root: PathBuf,
     workspaces: Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, Arc<NoSandbox>>>>,
     sessions: Arc<Mutex<std::collections::HashMap<String, Arc<Mutex<BashSession>>>>>,
@@ -259,6 +260,7 @@ impl NoSandbox {
             root,
             host_permit: None,
             grant: None,
+            write_dirs: Vec::new(),
             workspaces: Default::default(),
             sessions: Arc::new(Mutex::new(std::collections::HashMap::new())),
             tasks: BashTaskRegistry::new(),
@@ -292,7 +294,7 @@ impl NoSandbox {
             .await
             .context("creating sandbox root")?;
         let shell = user_shell();
-        let plan = launch::plan(self.host_permit.as_ref(), &self.root, self.grant.as_deref(), command, &shell, shell_command_args(&shell, command))?;
+        let plan = launch::plan(self.host_permit.as_ref(), &self.root, self.grant.as_deref(), &self.write_dirs, command, &shell, shell_command_args(&shell, command))?;
         let mut cmd = Command::new(plan.executable);
         cmd.args(plan.args);
         cmd.current_dir(&self.root);
@@ -311,7 +313,7 @@ impl NoSandbox {
             .context("creating sandbox root")?;
         let shell = user_shell();
         let args = bash::shell_session_args(&shell).into_iter().map(str::to_owned).collect();
-        let plan = launch::plan(self.host_permit.as_ref(), &self.root, self.grant.as_deref(), command, &shell, args)?;
+        let plan = launch::plan(self.host_permit.as_ref(), &self.root, self.grant.as_deref(), &self.write_dirs, command, &shell, args)?;
         // Never reuse an existing named process under a different policy.
         let key = bash::session_key(named, &plan)?;
         run_named_bash(
@@ -332,9 +334,10 @@ impl Sandbox for NoSandbox {
         "no_sandbox"
     }
 
-    fn for_workspace(&self, root: &Path, grant: Option<PathBuf>) -> Option<Arc<dyn Sandbox>> {
+    fn for_workspace(&self, root: &Path, grant: Option<PathBuf>, write_dirs: Vec<PathBuf>) -> Option<Arc<dyn Sandbox>> {
         let mut scoped = self.local_workspace(root);
         scoped.grant = grant;
+        scoped.write_dirs = write_dirs;
         Some(Arc::new(scoped))
     }
 
@@ -511,7 +514,7 @@ impl Sandbox for NoSandbox {
                 .await
                 .context("creating sandbox root")?;
             let shell = user_shell();
-            let plan = launch::plan(self.host_permit.as_ref(), &self.root, self.grant.as_deref(), command, &shell, shell_command_args(&shell, command))?;
+            let plan = launch::plan(self.host_permit.as_ref(), &self.root, self.grant.as_deref(), &self.write_dirs, command, &shell, shell_command_args(&shell, command))?;
             #[cfg(windows)]
             {
                 let mut cmd = std::process::Command::new(&plan.executable);

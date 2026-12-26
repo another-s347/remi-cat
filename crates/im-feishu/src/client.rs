@@ -211,6 +211,8 @@ impl ContactUserIdType {
 /// Cheaply cloneable — all state (including the token) is shared via `Arc`.
 #[derive(Clone)]
 pub struct FeishuClient {
+    #[cfg(feature = "test-server")]
+    pub(crate) message_server: Option<String>,
     app_id: String,
     app_secret: String,
     http: Client,
@@ -223,6 +225,8 @@ pub struct FeishuClient {
 impl FeishuClient {
     pub fn new(app_id: impl Into<String>, app_secret: impl Into<String>) -> Self {
         Self {
+            #[cfg(feature = "test-server")]
+            message_server: None,
             app_id: app_id.into(),
             app_secret: app_secret.into(),
             http: Client::builder()
@@ -233,6 +237,14 @@ impl FeishuClient {
             bot_open_id: Arc::new(RwLock::new(None)),
             bot_name: Arc::new(RwLock::new(None)),
         }
+    }
+
+    fn message_api(&self) -> &str {
+        #[cfg(feature = "test-server")]
+        if let Some(base) = &self.message_server {
+            return base;
+        }
+        FEISHU_BASE
     }
 
     /// Copy visible Feishu history as native forwarded records, never replay it.
@@ -394,11 +406,12 @@ impl FeishuClient {
         origin_message_id: &str,
         reply_in_thread: bool,
     ) -> Result<CotMessage> {
+        let base = self.message_api();
         let token = self.token().await;
         let resp: CotResponse = self
             .http
             .post(format!(
-                "{FEISHU_BASE}/im/v1/message_cot?receive_id_type=chat_id"
+                "{base}/im/v1/message_cot?receive_id_type=chat_id"
             ))
             .bearer_auth(&token)
             .json(&serde_json::json!({
@@ -436,10 +449,11 @@ impl FeishuClient {
     }
 
     async fn append_cot_events_once(&self, cot: &CotMessage, events: &[CotEvent]) -> Result<()> {
+        let base = self.message_api();
         let token = self.token().await;
         let resp: ApiResponse = self
             .http
-            .put(format!("{FEISHU_BASE}/im/v1/message_cot"))
+            .put(format!("{base}/im/v1/message_cot"))
             .bearer_auth(&token)
             .json(&serde_json::json!({
                 "message_id": cot.message_id,
@@ -470,11 +484,12 @@ impl FeishuClient {
     }
 
     async fn complete_cot_once(&self, cot: &CotMessage, reason: &str) -> Result<()> {
+        let base = self.message_api();
         let token = self.token().await;
         let resp: ApiResponse = self
             .http
             .post(format!(
-                "{FEISHU_BASE}/im/v1/message_cot/complete/{}",
+                "{base}/im/v1/message_cot/complete/{}",
                 cot.cot_id
             ))
             .query(&[("message_id", cot.message_id.as_str()), ("reason", reason)])
@@ -1188,7 +1203,7 @@ impl FeishuClient {
             .part("image", part);
         let resp: ImageResponse = self
             .http
-            .post(format!("{FEISHU_BASE}/im/v1/images"))
+            .post(format!("{}/im/v1/images", self.message_api()))
             .bearer_auth(self.token().await)
             .multipart(form)
             .send()
@@ -1493,11 +1508,12 @@ impl FeishuClient {
 
     async fn update_card_raw_once(&self, message_id: &str, card: serde_json::Value) -> Result<()> {
         let content = card.to_string();
+        let base = self.message_api();
         let token = self.token().await;
 
         let resp: ApiResponse = self
             .http
-            .patch(format!("{FEISHU_BASE}/im/v1/messages/{message_id}"))
+            .patch(format!("{base}/im/v1/messages/{message_id}"))
             .bearer_auth(&token)
             .json(&serde_json::json!({ "content": content }))
             .send()
@@ -1564,11 +1580,12 @@ impl FeishuClient {
         reply_in_thread: bool,
     ) -> Result<String> {
         let content = card.to_string();
+        let base = self.message_api();
         let token = self.token().await;
 
         let resp: MessageResponse = self
             .http
-            .post(format!("{FEISHU_BASE}/im/v1/messages/{message_id}/reply"))
+            .post(format!("{base}/im/v1/messages/{message_id}/reply"))
             .bearer_auth(&token)
             .json(&serde_json::json!({
                 "msg_type": "interactive",

@@ -129,7 +129,23 @@ pub enum TodoEvent {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum SteerControl {
+    Get,
+    Edit { expected: String, text: String },
+    Cancel,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct SteerQueuedEvent {
+    #[serde(default)]
+    pub platform: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cancelled: bool,
+    #[serde(default)]
+    pub next_turn: bool,
     pub steer_id: String,
     pub session_id: String,
     pub preview: String,
@@ -137,6 +153,9 @@ pub struct SteerQueuedEvent {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct SteerInjectedEvent {
+    /// For in-process channel delivery only. Never serialize the private message body.
+    #[serde(skip)]
+    pub user_input: Option<(String, String)>,
     pub steer_ids: Vec<String>,
     pub session_id: String,
     pub preview: String,
@@ -151,6 +170,7 @@ pub struct SteerInjectedEvent {
 impl SteerInjectedEvent {
     pub fn from_batch(batch: &bot_runtime_core::CoreSteerBatch, session_id: String) -> Self {
         Self {
+            user_input: batch.user_input.clone(),
             steer_ids: batch.ids.clone(),
             session_id,
             preview: batch.preview.clone(),
@@ -172,10 +192,15 @@ impl SteerInjectedEvent {
 /// All events emitted by `CatBot::stream()`.
 #[derive(Debug, Clone)]
 pub enum CatEvent {
+    ModelRetry(remi_agentloop::types::ModelRetry),
+    /// Private control event; never journal or replay as a tool request.
+    NeedToolExecution(std::sync::Arc<bot_runtime_core::providers::ExternalStep>),
     /// Streaming text delta from the assistant.
     Text(String),
     /// Full message history + user_state captured at run completion.
     History(Vec<Message>, serde_json::Value),
+    /// Internal only: journal the current assistant's continuation before tool dispatch.
+    AssistantProviderState(serde_json::Value),
     /// A skill tool mutated the skill store.
     Skill(SkillEvent),
     /// A todo tool mutated the todo list.
@@ -214,6 +239,7 @@ pub enum CatEvent {
     /// A tool is being called (name + JSON arguments).
     ToolCall {
         id: String,
+        output_hidden: bool,
         name: String,
         args: serde_json::Value,
     },
@@ -244,6 +270,7 @@ pub enum CatEvent {
     /// A tool returned its foreground result.
     ToolCallResult {
         id: String,
+        output_hidden: bool,
         /// Set on promotion. The eventual ToolTaskCompleted carries the same ID.
         background_task_id: Option<String>,
         name: String,
@@ -283,6 +310,7 @@ mod steer_tests {
     #[test]
     fn injected_event_carries_the_source_message_anchor() {
         let batch = CoreSteerBatch {
+            user_input: None,
             ids: vec!["steer-1".into()],
             content: Content::text("follow-up"),
             preview: "follow-up".into(),

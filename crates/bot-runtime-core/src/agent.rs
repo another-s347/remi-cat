@@ -70,6 +70,8 @@ pub struct CoreSteerInput {
 
 #[derive(Debug, Clone)]
 pub struct CoreSteerBatch {
+    /// Source and original text, before adding model-only steer prefixes.
+    pub user_input: Option<(String, String)>,
     pub ids: Vec<String>,
     pub content: Content,
     pub preview: String,
@@ -112,6 +114,19 @@ impl CoreSteerQueue {
             .expect("steer queue lock poisoned")
             .push_back(input);
         self.notify.notify_one();
+    }
+
+    /// Serialize an update with both normal injection and end-of-run recovery.
+    /// The callback returns true to remove the entry without disturbing its neighbors.
+    pub fn update_user<T>(&self, id: &str, update: impl FnOnce(&mut CoreSteerInput) -> (T, bool)) -> Option<T> {
+        let mut pending = self.pending.lock().expect("steer queue lock poisoned");
+        let index = pending.iter().position(|input| input.id == id
+            && input.source != CoreSteerSource::BackgroundToolCompletion)?;
+        let (result, remove) = update(&mut pending[index]);
+        if remove {
+            pending.remove(index);
+        }
+        Some(result)
     }
 
     pub async fn notified(&self) {
@@ -197,7 +212,15 @@ fn merge_steer_inputs(inputs: Vec<CoreSteerInput>) -> CoreSteerBatch {
         .and_then(|input| input.user_name.clone())
         .or_else(|| inputs.last().and_then(|input| input.user_name.clone()));
     let sources = inputs.iter().map(|input| input.source).collect();
+    let user_input = match inputs.as_slice() {
+        [input] if input.source != CoreSteerSource::BackgroundToolCompletion =>
+            message_metadata.as_ref().and_then(|metadata| {
+                Some((metadata["platform"].as_str()?.into(), input.content.text_content()))
+            }),
+        _ => None,
+    };
     CoreSteerBatch {
+        user_input,
         ids,
         content,
         preview,
@@ -528,6 +551,67 @@ You are a markdown agent.
             explicit.base_url.as_deref(),
             Some("https://explicit.example/v1")
         );
+    }
+
+    #[test]
+    fn cancelling_a_queued_user_message_and_draining_it_are_mutually_exclusive() {
+        for _ in 0..32 {
+            let queue = CoreSteerQueue::new();
+            queue.push(CoreSteerInput {
+                id: "race".into(),
+                content: Content::text("original"),
+                preview: "original".into(),
+                message_metadata: None,
+                user_name: None,
+                source: CoreSteerSource::User,
+            });
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                let consumer = scope.spawn(|| {
+                    start.wait();
+                    queue.drain_batch()
+                });
+                start.wait();
+                let cancelled = queue.update_user("race", |_| ((), true)).is_some();
+                assert_ne!(cancelled, consumer.join().unwrap().is_some());
+                assert!(queue.drain_pending().is_empty());
+            });
+        }
+    }
+
+    #[test]
+    fn queued_user_update_preserves_order() {
+        let queue = CoreSteerQueue::new();
+        for (id, source) in [
+            ("first", CoreSteerSource::User),
+            ("next", CoreSteerSource::UserNextTurn),
+            ("remove", CoreSteerSource::User),
+            ("task", CoreSteerSource::BackgroundToolCompletion),
+        ] {
+            queue.push(CoreSteerInput {
+                id: id.into(),
+                content: Content::text(id),
+                preview: id.into(),
+                message_metadata: Some(serde_json::json!({"platform":"desktop"})),
+                user_name: None,
+                source,
+            });
+        }
+        assert_eq!(queue.update_user("task", |_| ((), true)), None);
+        assert_eq!(queue.update_user("remove", |_| ((), true)), Some(()));
+        queue.update_user("next", |input| {
+            input.content = Content::text("edited");
+            input.preview = "edited".into();
+            ((), false)
+        }).unwrap();
+        assert_eq!(queue.drain_batch().unwrap().ids, ["first"]);
+        let next = queue.drain_batch().unwrap();
+        assert_eq!(next.ids, ["next"]);
+        assert_eq!(next.user_input.unwrap().1, "edited");
+        assert_eq!(next.content.text_content(), "edited");
+        assert_eq!(queue.update_user("next", |_| ((), true)), None);
+        assert!(queue.drain_batch().unwrap().is_background_only());
+        assert!(queue.drain_pending().is_empty());
     }
 
     #[test]

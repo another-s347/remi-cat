@@ -191,6 +191,11 @@ impl LocalTraceRecorder {
             .cloned();
         let Some(span) = span else { return };
         let mut payload = serde_json::to_value(request).unwrap_or(Value::Null);
+        for message in payload.get_mut("messages").and_then(Value::as_array_mut).into_iter().flatten() {
+            if let Some(metadata) = message.get_mut("metadata").and_then(Value::as_object_mut) {
+                metadata.remove("provider_state");
+            }
+        }
         if let Some(object) = payload.as_object_mut() {
             let input_id = RUN_USERS
                 .get_or_init(|| Mutex::new(HashMap::new()))
@@ -606,11 +611,13 @@ mod tests {
         );
         assert!(trace_root(temp.path(), "agentloop-thread", "new-message").is_none());
         assert!(trace_root(temp.path(), "session", "old-message").is_none());
+        let mut message = Message::user("actual request");
+        message.metadata = Some(json!({"provider_state":{"openai_responses":"private-continuation"}}));
         recorder.record_actual_request(
             "run",
             &ModelRequest {
                 model: "model".into(),
-                messages: vec![Message::user("actual request")],
+                messages: vec![message],
                 tools: None,
                 temperature: None,
                 max_tokens: None,
@@ -624,6 +631,7 @@ mod tests {
         let lines = fs::read_to_string(recorder.trace_path(&span)).unwrap();
         assert!(lines.contains("model_request"));
         assert!(lines.contains("actual request"));
+        assert!(!lines.contains("private-continuation"));
         // A resumed run may underreport output and repeat the last prompt.
         for (call_index, prompt_tokens) in [(0, 11), (1, 13)] {
             Tracer::on_model_end(&recorder, &ModelEndTrace {

@@ -282,6 +282,16 @@ impl<'de> Deserialize<'de> for ContextCompactionMode {
 }
 
 impl ModelProfileConfig {
+    /// GPT-6 agents need Responses to combine reasoning with function tools.
+    /// A custom endpoint must never be redirected to OpenAI with its credential.
+    pub(crate) fn uses_openai_responses(&self) -> bool {
+        self.provider
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case("openai"))
+            && self.model.trim().starts_with("gpt-6")
+            && model_api_base_url(self).trim_end_matches('/') == crate::chatgpt::API_BASE
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.provider.as_deref() == Some("chatgpt") {
             if self
@@ -351,18 +361,30 @@ impl ModelProfileConfig {
                 | "gpt-5.4-mini"
                 | "gpt-5.4-nano"
                 | "gpt-5.5"
-        ) {
-            // The ChatGPT Responses adapter maps this to reasoning.effort.
+        ) || provider.eq_ignore_ascii_case("chatgpt")
+            || self.uses_openai_responses()
+        {
+            // Reviews must not reason about risk. The ChatGPT Responses adapter
+            // maps this to reasoning.effort; chat-completions backends read the
+            // field directly.
             options.insert("reasoning_effort".into(), serde_json::json!("none"));
         } else if self.extra_options.contains_key("enable_thinking") {
             options.insert("enable_thinking".into(), false.into());
-        } else if !provider.eq_ignore_ascii_case("chatgpt") {
+        } else {
             // Reuse the DeepSeek, GLM and Kimi adapters. Models that always
             // reason or have no known switch must not receive guessed fields.
-            if apply_reasoning_options(self, Some(ThinkingMode::Disabled), None, &mut options)
-                .is_err()
+            let mut attempt = serde_json::Map::new();
+            if apply_reasoning_options(self, Some(ThinkingMode::Disabled), None, &mut attempt).is_ok()
             {
-                options.clear();
+                options = attempt;
+            } else {
+                // OpenAI families reject `thinking` but accept effort controls.
+                let mut attempt = serde_json::Map::new();
+                if apply_reasoning_options(self, None, Some(ReasoningEffort::None), &mut attempt)
+                    .is_ok()
+                {
+                    options = attempt;
+                }
             }
         }
         options
@@ -443,9 +465,9 @@ fn apply_reasoning_options(
         return apply_kimi_reasoning_options(profile, thinking, effort, options);
     }
 
-    if provider == "chatgpt" {
+    if provider == "chatgpt" || profile.uses_openai_responses() {
         if thinking.is_some_and(|v| v != ThinkingMode::Auto) {
-            bail!("ChatGPT uses reasoning_effort rather than thinking.type");
+            bail!("Responses uses reasoning_effort rather than thinking.type");
         }
         if let Some(value) = effort.and_then(ReasoningEffort::request_value) {
             options.insert("reasoning".into(), serde_json::json!({"effort": value}));
@@ -1429,7 +1451,21 @@ context_compaction: hard
                 "gpt-6-luna",
                 serde_json::json!({"reasoning_effort":"none"}),
             ),
-            ("chatgpt", "gpt-6.1-sol", serde_json::json!({})),
+            (
+                "chatgpt",
+                "gpt-6.1-sol",
+                serde_json::json!({"reasoning_effort":"none"}),
+            ),
+            (
+                "openai",
+                "gpt-5-codex",
+                serde_json::json!({"reasoning":{"effort":"none"}}),
+            ),
+            (
+                "openai",
+                "o4-mini",
+                serde_json::json!({"reasoning_effort":"none"}),
+            ),
             ("openai", "gpt-4o", serde_json::json!({})),
         ] {
             let mut profile = test_profile(Some(provider), model, None);

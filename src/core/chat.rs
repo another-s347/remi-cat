@@ -573,6 +573,7 @@ mod tests {
         );
         assert_eq!(responses.observe(&CoreChatEvent::Done), None);
         let injected = SteerInjectedEvent {
+            user_input: None,
             steer_ids: vec!["next".into()],
             session_id: "thread".into(),
             preview: "second question".into(),

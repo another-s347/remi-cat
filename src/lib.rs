@@ -45,6 +45,10 @@ pub use application::{
     EffectiveSessionConfig, HookMutationResult, HookReloadReport, RunControl, RunHandle,
     RunOptions, RunRequest, SentryAgentTracingOptions, SessionPatch, SubSessionEventPage, TurnSubmission,
 };
+pub use channel::feishu::{
+    feishu_inline_images, parse_feishu_card_action, upload_feishu_image, FeishuCardAction,
+    FeishuRun, MAX_OUTPUT_IMAGE_BYTES,
+};
 pub use im_feishu as feishu;
 pub use bot_core::{
     AgentError, AgentProfile, BuiltinSkill, CatEvent, Content, DynamicTool, DynamicToolRisk,

@@ -128,7 +128,10 @@ impl Tool for AcpChatTool {
     > {
         let backend = Arc::clone(&self.backend);
         let approval_manager = Arc::clone(&self.approval_manager);
-        let reviewer = self.reviewer.clone();
+        let reviewer = self.reviewer.as_ref().map(|base| match crate::approval::current_review_history() {
+            Some(history) => Arc::new(base.with_history(history)),
+            None => base.clone(),
+        });
         let review_metadata = crate::approval::current_review_metadata();
         let tool_name = self.name.clone();
         let ctx = ctx.clone();
@@ -149,7 +152,8 @@ impl Tool for AcpChatTool {
                 if action != "poll" {
                     return Err(AgentError::tool(&tool_name, "unsupported ACP task action"));
                 }
-                let status = backend.poll_tool_task(task_id).await;
+                let channel = current_bound_channel(&tool_name, &ctx)?;
+                let status = backend.poll_channel_task(task_id, Some(&channel)).await;
                 let preview = serde_json::to_string_pretty(&status)
                     .map_err(|err| AgentError::tool(&tool_name, err.to_string()))?;
                 return Ok(ToolResult::Output(status_stream(status, preview)));
@@ -271,17 +275,7 @@ impl Tool for AcpChatTool {
                                     decision,
                                 );
                                 if decision == ToolApprovalDecision::Deny {
-                                    backend.abort_tool_task(&spawned.task_id).await;
-                                    yield ToolOutput::SubSession(SubSessionEvent::new(
-                                        "",
-                                        sub_thread_id.clone(),
-                                        sub_run_id.clone(),
-                                        "acp",
-                                        title.clone(),
-                                        1,
-                                        ProtocolEvent::Done,
-                                    ));
-                                    return;
+                                    yield ToolOutput::text(crate::approval::USER_TOOL_DENIAL);
                                 }
                             }
                             event => {
@@ -559,7 +553,7 @@ async fn finish_acp_approval_request(
         ApprovalWait::Immediate(ApprovalResolution::Approved) => {
             ToolApprovalDecision::AllowOnce
         }
-        ApprovalWait::Immediate(ApprovalResolution::Denied) => ToolApprovalDecision::Deny,
+        ApprovalWait::Immediate(ApprovalResolution::Denied | ApprovalResolution::ApprovedHidden) => ToolApprovalDecision::Deny,
         ApprovalWait::Pending(rx) => approval_manager
             .wait_for_decision(&current_request.id, rx, Some(cancel))
             .await?,
@@ -578,6 +572,9 @@ async fn finish_acp_approval_request(
             outputs.push(crate::tool_approval_resolved_marker(
                 sub_thread_id, sub_run_id, &request, decision,
             ));
+            if decision == ToolApprovalDecision::Deny {
+                outputs.push(ToolOutput::text(crate::approval::USER_TOOL_DENIAL));
+            }
         }
     }
 
@@ -654,8 +651,8 @@ fn current_bound_channel(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or("cli");
-    let thread_id = ctx.thread_id();
-    let channel_id = thread_id.0.trim();
+    let thread_id = crate::agent::outer_thread_id_from_metadata(&ctx.thread_id().0, metadata.as_ref());
+    let channel_id = thread_id.trim();
     if channel_id.is_empty() {
         return Err(AgentError::tool(
             tool_name,
@@ -706,6 +703,15 @@ mod tests {
 
         assert_eq!(channel.platform, "feishu");
         assert_eq!(channel.channel_id, "thread-1");
+    }
+
+    #[test]
+    fn polling_keeps_the_conversation_id_across_agent_turns() {
+        let ctx = tool_context(Some(serde_json::json!({"thread_id":"conversation"})));
+        assert_eq!(
+            current_bound_channel("codex", &ctx).unwrap().channel_id,
+            "conversation"
+        );
     }
 
     #[test]
@@ -808,6 +814,12 @@ mod tests {
 
     #[tokio::test]
     async fn approval_marker_is_ready_before_waiting_for_decision() {
+        for decision in [ToolApprovalDecision::AllowOnce, ToolApprovalDecision::Deny] {
+            check_approval_delivery(decision).await;
+        }
+    }
+
+    async fn check_approval_delivery(decision: ToolApprovalDecision) {
         let manager = ToolApprovalManager::new();
         let (decision_tx, mut decision_rx) = tokio::sync::mpsc::unbounded_channel();
         let sub_thread_id = ThreadId("sub-1".into());
@@ -844,7 +856,7 @@ mod tests {
         assert!(matches!(approval.wait, Some(ApprovalWait::Pending(_))));
 
         manager
-            .decide("approval-1", ToolApprovalDecision::AllowOnce)
+            .decide("approval-1", decision)
             .await
             .unwrap();
         let initial = std::mem::take(&mut approval.initial_outputs);
@@ -860,10 +872,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(!resolved.is_empty());
+        assert_eq!(resolved.len(), if decision == ToolApprovalDecision::Deny { 2 } else { 1 });
         let delivered = decision_rx.recv().await.unwrap();
         assert_eq!(delivered.approval_id, "approval-1");
-        assert_eq!(delivered.decision, ToolApprovalDecision::AllowOnce);
+        assert_eq!(delivered.decision, decision);
     }
 
     #[test]
