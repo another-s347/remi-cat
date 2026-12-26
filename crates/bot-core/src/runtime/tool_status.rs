@@ -6,7 +6,7 @@ pub(crate) fn builtin_tool_catalog() -> &'static [(&'static str, &'static str)] 
         ),
         (
             "apply_patch",
-            "Apply a unified diff patch inside the workspace.",
+            "Add, update, move or delete workspace files with a patch.",
         ),
         (
             "bash",

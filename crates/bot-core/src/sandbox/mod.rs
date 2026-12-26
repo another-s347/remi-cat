@@ -170,6 +170,21 @@ pub trait Sandbox: Send + Sync {
     fn read<'a>(&'a self, path: &'a str) -> SandboxFuture<'a, Vec<u8>>;
     fn metadata<'a>(&'a self, path: &'a str) -> SandboxFuture<'a, SandboxMetadata>;
     fn write<'a>(&'a self, path: &'a str, content: &'a [u8]) -> SandboxFuture<'a, ()>;
+    /// Create a new patch destination without overwriting an existing file.
+    /// A move must authorize both paths before removing the original.
+    fn create_patched_file<'a>(
+        &'a self,
+        path: &'a str,
+        content: &'a [u8],
+        move_from: Option<&'a str>,
+    ) -> SandboxFuture<'a, ()> {
+        Box::pin(async move {
+            if move_from.is_some() {
+                anyhow::bail!("this sandbox does not support moving files");
+            }
+            self.write(path, content).await
+        })
+    }
     fn replace<'a>(
         &'a self,
         path: &'a str,
@@ -196,6 +211,49 @@ pub trait Sandbox: Send + Sync {
         cols: u16,
         cancel: CancellationToken,
     ) -> SandboxFuture<'a, SandboxPtyProcess>;
+}
+
+async fn create_patch_destination(
+    dest: &Path,
+    content: &[u8],
+    source: Option<&Path>,
+) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    if let Some(source) = source {
+        let meta = tokio::fs::symlink_metadata(source).await?;
+        anyhow::ensure!(meta.is_file(), "can only move a regular file");
+        managed::check_read(source)?;
+        managed::check_write(source, false)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            options.mode(meta.permissions().mode() & 0o777);
+        }
+    }
+    managed::check_file_write(dest)?;
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let mut file = options.open(dest).await?;
+    let written = async {
+        file.write_all(content).await?;
+        file.flush().await
+    }
+    .await;
+    drop(file);
+    if let Err(err) = written {
+        let _ = tokio::fs::remove_file(dest).await;
+        return Err(err.into());
+    }
+    if let Some(source) = source {
+        tokio::fs::remove_file(source)
+            .await
+            .context("destination created but could not remove source")?;
+    }
+    Ok(())
 }
 
 pub(crate) fn execution_metadata(metadata: Option<&serde_json::Value>) -> Option<&serde_json::Value> {
@@ -387,6 +445,23 @@ impl Sandbox for NoSandbox {
             tokio::fs::write(full, content)
                 .await
                 .context("writing local file")
+        })
+    }
+
+    fn create_patched_file<'a>(
+        &'a self, path: &'a str, content: &'a [u8], move_from: Option<&'a str>,
+    ) -> SandboxFuture<'a, ()> {
+        Box::pin(async move {
+            let source = if let Some(from) = move_from {
+                let full = resolve_local_path(&self.root, from).await?;
+                self.check_source(&full)?;
+                Some(full)
+            } else {
+                None
+            };
+            let dest = resolve_local_path(&self.root, path).await?;
+            self.check_source(&dest)?;
+            create_patch_destination(&dest, content, source.as_deref()).await
         })
     }
 
@@ -717,6 +792,27 @@ impl Sandbox for DockerSandbox {
             tokio::fs::write(full, content)
                 .await
                 .context("writing sandbox file")
+        })
+    }
+
+    fn create_patched_file<'a>(
+        &'a self, path: &'a str, content: &'a [u8], move_from: Option<&'a str>,
+    ) -> SandboxFuture<'a, ()> {
+        Box::pin(async move {
+            let root = &self.config.host_dir;
+            let label = &self.config.container_dir;
+            let source = if let Some(from) = move_from {
+                resolve_workspace_existing_path(root, label, from).await?;
+                Some(root.join(path::clean_workspace_path(from, label)?))
+            } else {
+                None
+            };
+            let relative = path::clean_workspace_path(path, label)?;
+            if let Some(parent) = relative.parent().filter(|p| !p.as_os_str().is_empty()) {
+                self.mkdir(&parent.to_string_lossy(), true).await?;
+            }
+            let dest = resolve_workspace_writable_file_path(root, label, path).await?;
+            create_patch_destination(&dest, content, source.as_deref()).await
         })
     }
 

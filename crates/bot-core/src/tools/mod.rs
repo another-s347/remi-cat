@@ -640,6 +640,8 @@ impl Tool for RootedFsWriteTool {
 
 // ── RootedFsApplyPatchTool ────────────────────────────────────────────────────
 
+mod codex_patch;
+
 pub struct RootedFsApplyPatchTool {
     pub sandbox: Arc<dyn Sandbox>,
 }
@@ -649,32 +651,11 @@ impl Tool for RootedFsApplyPatchTool {
         "apply_patch"
     }
     fn description(&self) -> &str {
-        match self.sandbox.kind() {
-            "docker" => {
-                "Apply a focused multi-file patch in the workspace. Prefer this for edits to \
-                 existing files. The patch must be a standard unified diff, such as output \
-                 from `git diff` or `diff -u`, with `---` / `+++` file headers and `@@` \
-                 hunks. Every context line, including a blank one, starts with a space. \
-                 `diff --git` headers are accepted. Patch file paths may be workspace-relative \
-                 or under the container workspace root such as /workspace/file. Each old hunk must match exactly once."
-            }
-            "no_sandbox" => {
-                "Apply a focused multi-file patch in the workspace. Prefer this for edits to \
-                 existing files. The patch must be a standard unified diff, such as output \
-                 from `git diff` or `diff -u`, with `---` / `+++` file headers and `@@` \
-                 hunks. Every context line, including a blank one, starts with a space. \
-                 `diff --git` headers are accepted. Patch file paths may be workspace-relative \
-                 or host absolute paths. Each old hunk must match exactly once."
-            }
-            _ => {
-                "Apply a focused multi-file patch in the workspace. Prefer this for edits to \
-                 existing files. The patch must be a standard unified diff, such as output \
-                 from `git diff` or `diff -u`, with `---` / `+++` file headers and `@@` \
-                 hunks. Every context line, including a blank one, starts with a space. \
-                 `diff --git` headers are accepted. Patch file paths should be workspace-relative. \
-                 Each old hunk must match exactly once."
-            }
-        }
+        "Edit one or more files. Prefer Codex format (no line numbers):\n\
+         *** Begin Patch\n*** Update File: path\n@@\n-old\n+new\n*** End Patch\n\
+         Use a space for context, - for removals and + for additions. Provide unique context. \
+         Use @@ anchor line to search after that exact line, or end a hunk with *** End of File to match EOF. \
+         Use *** Add File: path with + lines, *** Delete File: path, or *** Move to: new_path directly after Update File."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         serde_json::json!({
@@ -682,11 +663,11 @@ impl Tool for RootedFsApplyPatchTool {
             "properties": {
                 "patch": {
                     "type": "string",
-                    "description": "Standard unified diff text, such as output from git diff or diff -u. Prefix blank context lines with a space."
+                    "description": workspace_path_description(self.sandbox.as_ref(), "Patch text using the format in the tool description")
                 },
                 "workdir": {
                     "type": "string",
-                    "description": "Optional workspace-relative directory that patch paths are relative to, e.g. `repo` for a diff generated inside repo/"
+                    "description": "Optional workspace-relative base directory for the patch paths, e.g. `repo`"
                 }
             },
             "required": ["patch"]
@@ -748,9 +729,18 @@ impl Tool for RootedFsApplyPatchTool {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ParsedPatchOp {
-    Add { path: String, content: String },
-    Delete { path: String },
-    Update { path: String, hunks: Vec<PatchHunk> },
+    Add {
+        path: String,
+        content: String,
+    },
+    Delete {
+        path: String,
+    },
+    Update {
+        path: String,
+        hunks: Vec<PatchHunk>,
+        move_to: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -758,6 +748,7 @@ struct PatchHunk {
     old: String,
     new: String,
     at_eof: bool,
+    anchors: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -804,91 +795,53 @@ async fn apply_patch_to_sandbox(
     patch: &str,
     workdir: Option<&str>,
 ) -> anyhow::Result<ApplyPatchSummary> {
-    let mut ops = parse_apply_patch(patch).map_err(|err| anyhow::anyhow!(err))?;
-    if let Some(raw_workdir) = workdir {
-        if let Some(workdir) = normalize_patch_workdir(raw_workdir)? {
-            for op in &mut ops {
-                prefix_patch_op_path(op, &workdir);
-            }
-        }
-    }
+    let ops = patch_operations(patch, workdir)?;
+    let codex = codex_patch::recognizes(patch);
     let mut seen_paths = HashSet::new();
-    let mut staged: HashMap<String, Option<String>> = HashMap::new();
+    let mut staged: HashMap<String, String> = HashMap::new();
 
     for op in &ops {
-        let path = patch_op_path(op);
-        if !seen_paths.insert(path.to_string()) {
-            anyhow::bail!("patch contains multiple operations for {path}");
+        for path in op.paths() {
+            if !seen_paths.insert(path) {
+                anyhow::bail!("patch contains multiple operations for {path}");
+            }
+        }
+        if let ParsedPatchOp::Add { path, .. }
+        | ParsedPatchOp::Update {
+            move_to: Some(path),
+            ..
+        } = op
+        {
+            match sandbox.metadata(path).await {
+                Ok(_) => anyhow::bail!("cannot add {path}: file already exists"),
+                Err(err)
+                    if err
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {}
+                Err(err) => return Err(err.context(format!("checking new file {path}"))),
+            }
         }
         match op {
-            ParsedPatchOp::Add { path, content } => {
-                if sandbox.read(path).await.is_ok() {
-                    anyhow::bail!("cannot add {path}: file already exists");
-                }
-                staged.insert(path.clone(), Some(content.clone()));
-            }
+            ParsedPatchOp::Add { .. } => {}
             ParsedPatchOp::Delete { path } => {
                 sandbox
                     .read(path)
                     .await
                     .with_context(|| format!("cannot delete {path}"))?;
-                staged.insert(path.clone(), None);
             }
-            ParsedPatchOp::Update { path, hunks } => {
+            ParsedPatchOp::Update { path, hunks, .. } => {
                 let bytes = sandbox
                     .read(path)
                     .await
                     .with_context(|| format!("cannot update {path}"))?;
-                let mut content = String::from_utf8(bytes)
+                let content = String::from_utf8(bytes)
                     .with_context(|| format!("cannot update {path}: file is not UTF-8 text"))?;
-                for hunk in hunks {
-                    if hunk.old.is_empty() {
-                        anyhow::bail!("update hunk for {path} has no old content");
-                    }
-                    if hunk.at_eof {
-                        let prefix = content
-                            .strip_suffix(&hunk.old)
-                            .filter(|prefix| prefix.is_empty() || prefix.ends_with('\n'))
-                            .with_context(|| format!("update hunk did not match EOF in {path}"))?;
-                        content.replace_range(prefix.len().., &hunk.new);
-                        continue;
-                    }
-                    // Generated diffs sometimes omit both EOF markers. Only tolerate
-                    // this for an exact whole-file replacement, preserving the missing LF.
-                    if !content.ends_with('\n')
-                        && !content.is_empty()
-                        && hunk.old.strip_suffix('\n') == Some(content.as_str())
-                    {
-                        content = hunk.new.strip_suffix('\n').unwrap_or(&hunk.new).to_owned();
-                        continue;
-                    }
-                    let count = content.matches(&hunk.old).count();
-                    if count > 1 {
-                        anyhow::bail!(
-                            "update hunk matched {count} times in {path}; add more context"
-                        );
-                    }
-                    if count == 1 {
-                        content = content.replacen(&hunk.old, &hunk.new, 1);
-                        continue;
-                    }
-                    // Retry tolerating CRLF vs LF and trailing whitespace:
-                    // invisible differences are the usual cause of a failed
-                    // hunk after the file moved on from the read copy.
-                    if let Some(updated) = fuzzy_replace(&content, &hunk.old, &hunk.new) {
-                        content = updated;
-                        continue;
-                    }
-                    let anchor = hunk
-                        .old
-                        .lines()
-                        .find(|line| !line.trim().is_empty())
-                        .unwrap_or("");
-                    anyhow::bail!(
-                        "update hunk did not match {path}; expected block starts {anchor:?}. Re-read the file and retry with fresh context"
-                    );
-                }
-                staged.insert(path.clone(), Some(content));
+                let updated = if codex {
+                    codex_patch::apply(path, &content, hunks)?
+                } else {
+                    apply_unified_hunks(path, content, hunks)?
+                };
+                staged.insert(path.clone(), updated);
             }
         }
     }
@@ -896,13 +849,9 @@ async fn apply_patch_to_sandbox(
     let mut summary = ApplyPatchSummary::default();
     for op in ops {
         match op {
-            ParsedPatchOp::Add { path, .. } => {
-                let content = staged
-                    .remove(&path)
-                    .and_then(|value| value)
-                    .unwrap_or_default();
+            ParsedPatchOp::Add { path, content } => {
                 sandbox
-                    .write(&path, content.as_bytes())
+                    .create_patched_file(&path, content.as_bytes(), None)
                     .await
                     .with_context(|| format!("adding {path}"))?;
                 summary.added.push(path);
@@ -912,19 +861,23 @@ async fn apply_patch_to_sandbox(
                     .remove(&path, false)
                     .await
                     .with_context(|| format!("deleting {path}"))?;
-                let _ = staged.remove(&path);
                 summary.deleted.push(path);
             }
-            ParsedPatchOp::Update { path, .. } => {
-                let content = staged
-                    .remove(&path)
-                    .and_then(|value| value)
-                    .unwrap_or_default();
-                sandbox
-                    .write(&path, content.as_bytes())
-                    .await
-                    .with_context(|| format!("updating {path}"))?;
-                summary.updated.push(path);
+            ParsedPatchOp::Update { path, move_to, .. } => {
+                let content = staged.remove(&path).context("missing staged update")?;
+                if let Some(to) = move_to {
+                    sandbox
+                        .create_patched_file(&to, content.as_bytes(), Some(&path))
+                        .await
+                        .with_context(|| format!("moving {path} to {to}"))?;
+                    summary.updated.push(format!("{path} -> {to}"));
+                } else {
+                    sandbox
+                        .write(&path, content.as_bytes())
+                        .await
+                        .with_context(|| format!("updating {path}"))?;
+                    summary.updated.push(path);
+                }
             }
         }
     }
@@ -932,10 +885,66 @@ async fn apply_patch_to_sandbox(
     Ok(summary)
 }
 
+fn apply_unified_hunks(
+    path: &str,
+    mut content: String,
+    hunks: &[PatchHunk],
+) -> anyhow::Result<String> {
+    for hunk in hunks {
+        if hunk.old.is_empty() {
+            anyhow::bail!("update hunk for {path} has no old content");
+        }
+        if hunk.at_eof {
+            let prefix = content
+                .strip_suffix(&hunk.old)
+                .filter(|prefix| prefix.is_empty() || prefix.ends_with('\n'))
+                .with_context(|| format!("update hunk did not match EOF in {path}"))?;
+            content.replace_range(prefix.len().., &hunk.new);
+            continue;
+        }
+        // Generated diffs sometimes omit both EOF markers. Only tolerate
+        // this for an exact whole-file replacement, preserving the missing LF.
+        if !content.ends_with('\n')
+            && !content.is_empty()
+            && hunk.old.strip_suffix('\n') == Some(content.as_str())
+        {
+            content = hunk.new.strip_suffix('\n').unwrap_or(&hunk.new).to_owned();
+            continue;
+        }
+        let count = content.matches(&hunk.old).count();
+        if count > 1 {
+            anyhow::bail!("update hunk matched {count} times in {path}; add more context");
+        }
+        if count == 1 {
+            content = content.replacen(&hunk.old, &hunk.new, 1);
+            continue;
+        }
+        // Retry tolerating CRLF vs LF and trailing whitespace:
+        // invisible differences are the usual cause of a failed
+        // hunk after the file moved on from the read copy.
+        if let Some(updated) = fuzzy_replace(&content, &hunk.old, &hunk.new) {
+            content = updated;
+            continue;
+        }
+        let anchor = hunk
+            .old
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("");
+        anyhow::bail!(
+            "update hunk did not match {path}; expected block starts {anchor:?}. Re-read the file and retry with fresh context"
+        );
+    }
+    Ok(content)
+}
+
 /// Replace `old` with `new` in `content`, tolerating CRLF vs LF and trailing
 /// whitespace differences. Returns `None` unless the fuzzy match is unique.
 fn fuzzy_replace(content: &str, old: &str, new: &str) -> Option<String> {
-    let target: Vec<String> = old.lines().map(|line| line.trim_end().to_string()).collect();
+    let target: Vec<String> = old
+        .lines()
+        .map(|line| line.trim_end().to_string())
+        .collect();
     if target.is_empty() {
         return None;
     }
@@ -980,23 +989,37 @@ fn fuzzy_replace(content: &str, old: &str, new: &str) -> Option<String> {
     Some(out)
 }
 
-fn patch_op_path(op: &ParsedPatchOp) -> &str {
-    match op {
-        ParsedPatchOp::Add { path, .. }
-        | ParsedPatchOp::Delete { path }
-        | ParsedPatchOp::Update { path, .. } => path,
+impl ParsedPatchOp {
+    fn paths(&self) -> impl Iterator<Item = &str> {
+        let (source, target) = match self {
+            Self::Add { path, .. } | Self::Delete { path } => (path, None),
+            Self::Update { path, move_to, .. } => (path, move_to.as_deref()),
+        };
+        std::iter::once(source.as_str()).chain(target)
     }
 }
 
-fn prefix_patch_op_path(op: &mut ParsedPatchOp, workdir: &str) {
-    let path = match op {
-        ParsedPatchOp::Add { path, .. }
-        | ParsedPatchOp::Delete { path }
-        | ParsedPatchOp::Update { path, .. } => path,
-    };
-    if !path.starts_with(&format!("{workdir}/")) {
-        *path = format!("{workdir}/{path}");
+fn patch_operations(patch: &str, workdir: Option<&str>) -> anyhow::Result<Vec<ParsedPatchOp>> {
+    let mut ops = parse_apply_patch(patch).map_err(anyhow::Error::msg)?;
+    if let Some(dir) = normalize_patch_workdir(workdir.unwrap_or(""))? {
+        let prefix = |path: &mut String| {
+            if !path.starts_with(&format!("{dir}/")) {
+                *path = format!("{dir}/{path}");
+            }
+        };
+        for op in &mut ops {
+            match op {
+                ParsedPatchOp::Add { path, .. } | ParsedPatchOp::Delete { path } => prefix(path),
+                ParsedPatchOp::Update { path, move_to, .. } => {
+                    prefix(path);
+                    if let Some(to) = move_to {
+                        prefix(to);
+                    }
+                }
+            }
+        }
     }
+    Ok(ops)
 }
 
 fn normalize_patch_workdir(workdir: &str) -> anyhow::Result<Option<String>> {
@@ -1016,32 +1039,42 @@ fn normalize_patch_workdir(workdir: &str) -> anyhow::Result<Option<String>> {
 /// Use the execution parser so all files, including operations beyond the
 /// UI preview, contribute to the review. Do not send patch text to a provider.
 pub(crate) fn patch_review_summary(args: &serde_json::Value) -> Option<serde_json::Value> {
-    let mut ops = parse_apply_patch(args["patch"].as_str()?).ok()?;
-    if let Some(dir) = normalize_patch_workdir(args["workdir"].as_str().unwrap_or("")).ok()? {
-        for op in &mut ops {
-            prefix_patch_op_path(op, &dir);
-        }
+    let ops = patch_operations(args["patch"].as_str()?, args["workdir"].as_str()).ok()?;
+    let mut files = Vec::new();
+    for op in ops {
+        let file = match op {
+            ParsedPatchOp::Add { path, content } => serde_json::json!({
+                "path":path, "action":"add", "new_lines":content.lines().count()
+            }),
+            ParsedPatchOp::Delete { path } => serde_json::json!({"path":path,"action":"delete"}),
+            ParsedPatchOp::Update {
+                path,
+                move_to: Some(to),
+                ..
+            } => {
+                files.push(serde_json::json!({"path":path,"action":"delete","move_to":to}));
+                serde_json::json!({"path":to,"action":"add","move_from":path})
+            }
+            ParsedPatchOp::Update { path, hunks, .. } => {
+                let old_lines: usize = hunks.iter().map(|h| h.old.lines().count()).sum();
+                let new_lines: usize = hunks.iter().map(|h| h.new.lines().count()).sum();
+                let old_bytes: usize = hunks.iter().map(|h| h.old.len()).sum();
+                let new_bytes: usize = hunks.iter().map(|h| h.new.len()).sum();
+                serde_json::json!({"path":path, "action":"update", "old_hunk_lines":old_lines,
+                    "net_bytes_removed":old_bytes.saturating_sub(new_bytes),
+                    "removes_content":hunks.iter().all(|h| h.new.trim().is_empty()), "old_hunk_bytes":old_bytes,
+                    "new_hunk_lines":new_lines, "net_lines_removed":old_lines.saturating_sub(new_lines)})
+            }
+        };
+        files.push(file);
     }
-    let files: Vec<_> = ops.into_iter().map(|op| match op {
-        ParsedPatchOp::Add {path, content} => serde_json::json!({
-            "path":path, "action":"add", "new_lines":content.lines().count()
-        }),
-        ParsedPatchOp::Delete {path} => serde_json::json!({"path":path,"action":"delete"}),
-        ParsedPatchOp::Update {path,hunks} => {
-            let old_lines: usize = hunks.iter().map(|h| h.old.lines().count()).sum();
-            let new_lines: usize = hunks.iter().map(|h| h.new.lines().count()).sum();
-            let old_bytes: usize = hunks.iter().map(|h| h.old.len()).sum();
-            let new_bytes: usize = hunks.iter().map(|h| h.new.len()).sum();
-            serde_json::json!({"path":path, "action":"update", "old_hunk_lines":old_lines,
-                "net_bytes_removed":old_bytes.saturating_sub(new_bytes),
-                "removes_content":hunks.iter().all(|h| h.new.trim().is_empty()), "old_hunk_bytes":old_bytes,
-                "new_hunk_lines":new_lines, "net_lines_removed":old_lines.saturating_sub(new_lines)})
-        }
-    }).collect();
     (!files.is_empty()).then(|| serde_json::json!({"files":files}))
 }
 
 fn parse_apply_patch(patch: &str) -> Result<Vec<ParsedPatchOp>, String> {
+    if codex_patch::recognizes(patch) {
+        return codex_patch::parse(patch).map_err(|err| err.to_string());
+    }
     parse_unified_patch(patch)
 }
 
@@ -1063,7 +1096,7 @@ fn parse_unified_patch(patch: &str) -> Result<Vec<ParsedPatchOp>, String> {
         }
 
         let Some(old_path_raw) = line.strip_prefix("--- ") else {
-            return Err(format!("expected unified diff file header, got: {line}"));
+            return Err("expected *** Begin Patch followed by a file operation".to_string());
         };
         index += 1;
         if index >= lines.len() {
@@ -1158,6 +1191,7 @@ fn parse_unified_patch(patch: &str) -> Result<Vec<ParsedPatchOp>, String> {
                 old,
                 new,
                 at_eof: old_eof || new_eof,
+                anchors: Vec::new(),
             });
         }
 
@@ -1170,7 +1204,11 @@ fn parse_unified_patch(patch: &str) -> Result<Vec<ParsedPatchOp>, String> {
                 ops.push(ParsedPatchOp::Add { path, content });
             }
             (Some(_), None) => ops.push(ParsedPatchOp::Delete { path }),
-            (Some(_), Some(_)) => ops.push(ParsedPatchOp::Update { path, hunks }),
+            (Some(_), Some(_)) => ops.push(ParsedPatchOp::Update {
+                path,
+                hunks,
+                move_to: None,
+            }),
             (None, None) => unreachable!("handled above"),
         }
     }
@@ -2868,10 +2906,12 @@ deleted file mode 100644
             ops,
             vec![ParsedPatchOp::Update {
                 path: "note.txt".to_string(),
+                move_to: None,
                 hunks: vec![PatchHunk {
                     old: "alpha\n\nomega\n".to_string(),
                     new: "ALPHA\n\nomega\n".to_string(),
                     at_eof: false,
+                    anchors: Vec::new(),
                 }],
             }]
         );

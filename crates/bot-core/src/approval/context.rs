@@ -521,7 +521,9 @@ pub(crate) fn sensitive_call(tool: &str, args: &Value) -> bool {
                     sensitive_content(patch)
                         || patch
                             .lines()
-                            .filter(|line| line.starts_with("+++ ") || line.starts_with("--- "))
+                            .filter(|line| line.starts_with("+++ ") || line.starts_with("--- ")
+                                || line.starts_with("*** Add File: ") || line.starts_with("*** Delete File: ")
+                                || line.starts_with("*** Update File: ") || line.starts_with("*** Move to: "))
                             .any(sensitive_target)
                 })
         }

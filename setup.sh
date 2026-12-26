@@ -31,7 +31,7 @@ tools:
   - manage_yourself
   - fs_read
   - fs_write
-  - fs_replace
+  - apply_patch
   - fs_mkdir
   - fs_remove
   - fs_ls
@@ -59,10 +59,7 @@ memory.
 
 When editing files, prefer apply_patch for focused changes to existing files.
 Use fs_write only to create a new file or when you intentionally replace a whole
-file after reading it. apply_patch accepts standard unified diffs, such as
-output from git diff or diff -u, with "---" / "+++" file headers and "@@" hunks.
-If the diff was generated inside a subdirectory, pass that subdirectory as
-workdir.
+file after reading it. Follow the patch format in the tool description.
 EOF
     echo "==> Created .remi-cat/agents/default.md"
 fi
