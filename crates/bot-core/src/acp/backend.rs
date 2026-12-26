@@ -798,8 +798,11 @@ impl AcpBackend {
         let handle = if self.uses_inprocess_local_runner() {
             drop(event_tx);
             tokio::task::spawn_blocking(move || {
+                // In-process agents use spawn_local for tracked tools. The
+                // blocking worker does not inherit the caller's LocalSet.
+                let local = tokio::task::LocalSet::new();
                 tokio::runtime::Handle::current()
-                    .block_on(async move { backend.run_prepared_tool_turn(prepared).await })
+                    .block_on(local.run_until(backend.run_prepared_tool_turn(prepared)))
             })
         } else {
             tokio::spawn(async move {
@@ -2245,7 +2248,20 @@ mod tests {
         let backend = with_acp_client_env(Some("remi"), || {
             Arc::new(AcpBackend::new(dir.path().to_path_buf(), None))
         });
-        backend.set_local_runner(Arc::new(EchoLocalRunner));
+        struct LocalToolRunner;
+        impl super::AcpLocalRunner for LocalToolRunner {
+            fn run<'a>(
+                &'a self,
+                _: &'a str,
+                message: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<String>> + 'a>> {
+                let text = std::rc::Rc::new(message.to_owned());
+                Box::pin(async move {
+                    Ok(tokio::task::spawn_local(async move { format!("message={text}") }).await?)
+                })
+            }
+        }
+        backend.set_local_runner(Arc::new(LocalToolRunner));
 
         let prepared = backend
             .prepare_tool_turn(AcpToolRequest {
